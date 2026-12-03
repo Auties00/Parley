@@ -1,0 +1,293 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Parley interop peer</title>
+<!--
+  The browser side of the interop tests, the same page for every browser. It runs the scripts the test hands it, one
+  at a time: GET /cmd/<n> returns the body of an async function of `ctx`, which the page runs and whose result it
+  POSTs to /result/<n> as "ok" or "error" on the first line and the value (a string, or JSON) after it.
+
+  As it loads, the page POSTs its user agent to /ready. Query: browser=<name> (the name the data channels greet with), media=fake (getUserMedia, the browser's fake
+  devices) or media=synthetic (a canvas drawn every frame and a WebAudio oscillator, for a browser without fake
+  devices; any browser can be asked for it).
+
+  `ctx` keeps the state across scripts: the current peer connection, every data channel by label with the messages it
+  received, and helpers to create a connection, offer, answer, wait, and read stats. Every data channel whose label
+  starts with "chat" greets with "hello from <browser>" as it opens; every channel echoes text as "echo:<text>" and
+  answers a binary message with "sha256:<length>:<hex digest>". The current connection's state is POSTed to /report
+  every 500 ms as key=value lines, and the number of the script it starts to /running, for the test's diagnostics.
+-->
+<audio id="audio" autoplay></audio>
+<video id="video" autoplay muted playsinline></video>
+<script>
+const params = new URLSearchParams(location.search);
+const AsyncFunction = (async () => {}).constructor;
+const post = (path, body) => fetch(path, {method: 'POST', body}).catch(() => {});
+const log = text => post('/log', String(text));
+// A result the test waits for is posted until the server takes it: a connection refused or reset on a loaded host
+// would otherwise lose it, and the test would report a script that never finished
+const deliver = async (path, body) => {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      const response = await fetch(path, {method: 'POST', body});
+      if (response.ok) return;
+    } catch (error) {
+    }
+    await sleep(200);
+  }
+};
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+
+function syntheticMedia(constraints) {
+  const tracks = [];
+  if (constraints.video) {
+    const width = (constraints.video.width && (constraints.video.width.exact || constraints.video.width)) || 320;
+    const height = (constraints.video.height && (constraints.video.height.exact || constraints.video.height)) || 240;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const g = canvas.getContext('2d');
+    let frame = 0;
+    const draw = () => {
+      g.fillStyle = `hsl(${(frame * 7) % 360}, 70%, 50%)`;
+      g.fillRect(0, 0, width, height);
+      g.fillStyle = '#fff';
+      g.fillRect((frame * 5) % width, height / 3, width / 8, height / 6);
+      frame++;
+    };
+    draw();
+    ctx.timers.push(setInterval(draw, 33));
+    tracks.push(...canvas.captureStream(30).getVideoTracks());
+  }
+  if (constraints.audio) {
+    const audio = new (window.AudioContext || window.webkitAudioContext)();
+    const oscillator = audio.createOscillator();
+    oscillator.frequency.value = 440;
+    const destination = audio.createMediaStreamDestination();
+    oscillator.connect(destination);
+    oscillator.start();
+    audio.resume().catch(error => log('audio resume: ' + error));
+    tracks.push(...destination.stream.getAudioTracks());
+  }
+  return new MediaStream(tracks);
+}
+
+const ctx = {
+  browser: params.get('browser') || 'browser',
+  synthetic: params.get('media') === 'synthetic',
+  pc: null,
+  channels: {},
+  received: {},
+  timers: [],
+  state: {dcOpen: 0, dcReceived: '', tracks: 0},
+  log, sleep, post, hex,
+
+  async waitFor(condition, timeoutMs = 20000, what = 'a condition') {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const value = await condition();
+      if (value) return value;
+      if (Date.now() > deadline) throw new Error('timed out waiting for ' + what);
+      await sleep(50);
+    }
+  },
+
+  async media(constraints = {audio: true, video: {width: 320, height: 240}}) {
+    return this.synthetic ? syntheticMedia(constraints) : navigator.mediaDevices.getUserMedia(constraints);
+  },
+
+  create(configuration = {}) {
+    const pc = new RTCPeerConnection(configuration);
+    pc.ontrack = event => {
+      this.state.tracks++;
+      const element = document.getElementById(event.track.kind);
+      if (element) {
+        element.srcObject = new MediaStream([event.track]);
+        element.play().catch(error => log('play: ' + error));
+      }
+    };
+    pc.ondatachannel = event => this.setupChannel(event.channel);
+    pc.onconnectionstatechange = () => log('connection ' + pc.connectionState);
+    pc.onicecandidateerror = event => log('candidate error ' + event.url + ' ' + event.errorCode + ' '
+        + event.errorText);
+    this.pc = pc;
+    return pc;
+  },
+
+  setupChannel(channel) {
+    channel.binaryType = 'arraybuffer';
+    this.channels[channel.label] = channel;
+    this.received[channel.label] = [];
+    const opened = () => {
+      if (channel.greeted) return;
+      channel.greeted = true;
+      this.state.dcOpen++;
+      if (channel.label.startsWith('chat')) this.greet(channel, 0);
+    };
+    channel.onopen = opened;
+    channel.onmessage = async message => {
+      if (typeof message.data === 'string') {
+        this.received[channel.label].push(message.data);
+        this.state.dcReceived = message.data;
+        channel.send('echo:' + message.data);
+      } else {
+        const digest = hex(await crypto.subtle.digest('SHA-256', message.data));
+        this.received[channel.label].push('binary:' + message.data.byteLength);
+        channel.send('sha256:' + message.data.byteLength + ':' + digest);
+      }
+    };
+    channel.onerror = event => log('channel ' + channel.label + ' error: ' + (event.error || event));
+    if (channel.readyState === 'open') opened();
+    return channel;
+  },
+
+  // Chrome announces a channel the peer opened as open before its network side has finished opening it, and
+  // silently drops a message sent in that window (its own data-channel stats keep messagesSent at 0): the greeting
+  // goes out one asynchronous step after the open event, and again every 200 ms while the stats show nothing sent
+  async greet(channel, attempt) {
+    if (channel.readyState !== 'open' || attempt > 50) return;
+    const sent = (await this.stats()).filter(s => s.type === 'data-channel' && s.dataChannelIdentifier === channel.id)
+        .reduce((sum, s) => sum + (s.messagesSent || 0), 0);
+    if (sent > 0) return;
+    if (attempt > 0) log('greeting on ' + channel.label + ' dropped by the browser, sending it again');
+    channel.send('hello from ' + this.browser);
+    setTimeout(() => this.greet(channel, attempt + 1), 200);
+  },
+
+  // Resolves once `channel` is open and one asynchronous step later, when a send is no longer dropped (see greet)
+  async afterOpen(channel) {
+    if (channel.readyState !== 'open') {
+      await new Promise(resolve => channel.addEventListener('open', resolve, {once: true}));
+    }
+    await this.stats();
+  },
+
+  async gathered(pc = this.pc, wait = 5000) {
+    // After an ICE restart the state reads 'complete' from the previous generation until the new one starts, so
+    // the description must also carry candidates; a connection that gathers none returns after `wait` milliseconds
+    const deadline = Date.now() + wait;
+    while (Date.now() < deadline) {
+      if (pc.iceGatheringState === 'complete' && pc.localDescription
+          && pc.localDescription.sdp.includes('\na=candidate:')) return;
+      await sleep(20);
+    }
+  },
+
+  async offer(pc = this.pc, wait = 5000) {
+    await pc.setLocalDescription(await pc.createOffer());
+    await this.gathered(pc, wait);
+    return pc.localDescription.sdp;
+  },
+
+  async answer(sdp, stream, pc = this.pc) {
+    await pc.setRemoteDescription({type: 'offer', sdp});
+    if (stream) {
+      for (const transceiver of pc.getTransceivers()) {
+        const track = stream.getTracks().find(t => t.kind === transceiver.receiver.track.kind);
+        if (track && !transceiver.stopped) {
+          await transceiver.sender.replaceTrack(track);
+          transceiver.direction = 'sendrecv';
+        }
+      }
+    }
+    await pc.setLocalDescription(await pc.createAnswer());
+    await this.gathered(pc);
+    return pc.localDescription.sdp;
+  },
+
+  async accept(sdp, pc = this.pc) {
+    await pc.setRemoteDescription({type: 'answer', sdp});
+  },
+
+  async stats(pc = this.pc) {
+    const all = [];
+    (await pc.getStats()).forEach(value => all.push(value));
+    return all;
+  },
+
+  async inbound(kind, pc = this.pc) {
+    const all = await this.stats(pc);
+    const codecs = Object.fromEntries(all.filter(s => s.type === 'codec').map(s => [s.id, s.mimeType]));
+    return all.filter(s => s.type === 'inbound-rtp' && s.kind === kind)
+        .map(s => Object.assign({}, s, {mimeType: codecs[s.codecId] || ''}));
+  },
+
+  async selectedPair(pc = this.pc) {
+    const all = await this.stats(pc);
+    const byId = Object.fromEntries(all.map(s => [s.id, s]));
+    const transport = all.find(s => s.type === 'transport');
+    let pair = transport && transport.selectedCandidatePairId ? byId[transport.selectedCandidatePairId] : null;
+    if (!pair) pair = all.find(s => s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded');
+    if (!pair) pair = all.find(s => s.type === 'candidate-pair' && s.selected);
+    if (!pair) return null;
+    return {local: byId[pair.localCandidateId], remote: byId[pair.remoteCandidateId], transport};
+  },
+
+  async report(pc = this.pc) {
+    const lines = ['connectionState=' + pc.connectionState, 'iceConnectionState=' + pc.iceConnectionState,
+      'signalingState=' + pc.signalingState, 'dcOpen=' + this.state.dcOpen, 'dcReceived=' + this.state.dcReceived,
+      'tracks=' + this.state.tracks];
+    for (const [label, channel] of Object.entries(this.channels)) {
+      lines.push('channel.' + label + '=' + channel.readyState + ' received ' + this.received[label].length);
+    }
+    const all = await this.stats(pc);
+    const codecs = Object.fromEntries(all.filter(s => s.type === 'codec').map(s => [s.id, s.mimeType]));
+    for (const s of all) {
+      if (s.type === 'inbound-rtp') {
+        lines.push(s.kind + '.packetsReceived=' + (s.packetsReceived || 0));
+        lines.push(s.kind + '.codec=' + (codecs[s.codecId] || ''));
+        if (s.kind === 'video') {
+          lines.push('video.framesDecoded=' + (s.framesDecoded || 0));
+          lines.push('video.keyFramesDecoded=' + (s.keyFramesDecoded || 0));
+          lines.push('video.frameWidth=' + (s.frameWidth || 0));
+          lines.push('video.decoderImplementation=' + (s.decoderImplementation || ''));
+        } else {
+          lines.push('audio.totalSamplesReceived=' + (s.totalSamplesReceived || 0));
+          lines.push('audio.concealedSamples=' + (s.concealedSamples || 0));
+        }
+      } else if (s.type === 'outbound-rtp') {
+        lines.push(s.kind + (s.rid ? '.' + s.rid : '') + '.packetsSent=' + (s.packetsSent || 0));
+      } else if (s.type === 'transport') {
+        lines.push('transport.dtlsState=' + (s.dtlsState || ''));
+        lines.push('transport.tlsVersion=' + (s.tlsVersion || ''));
+        lines.push('transport.srtpCipher=' + (s.srtpCipher || ''));
+      }
+    }
+    return lines.join('\n');
+  },
+};
+
+setInterval(async () => {
+  if (!ctx.pc) return;
+  try {
+    post('/report', await ctx.report());
+  } catch (error) {
+    log('report: ' + error);
+  }
+}, 500);
+
+(async () => {
+  await post('/ready', navigator.userAgent);
+  for (let n = 1; ; n++) {
+    let source = null;
+    while (source === null) {
+      try {
+        const response = await fetch('/cmd/' + n);
+        if (response.status === 200) source = await response.text();
+      } catch (error) {
+        await sleep(200);
+      }
+    }
+    post('/running', String(n));
+    let outcome;
+    try {
+      const value = await new AsyncFunction('ctx', source)(ctx);
+      outcome = 'ok\n' + (value === undefined || value === null ? '' : typeof value === 'string' ? value
+          : JSON.stringify(value));
+    } catch (error) {
+      outcome = 'error\n' + error + '\n' + (error && error.stack || '');
+    }
+    await deliver('/result/' + n, outcome);
+  }
+})();
+</script>
