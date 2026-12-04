@@ -1,0 +1,12 @@
+{
+  "com.github.auties00.parley.cc.IdleWakeUpBenchmark.idle": 0.06,
+  "com.github.auties00.parley.datachannel.DataChannelBenchmark.binary[size=1000]": 0.44,
+  "com.github.auties00.parley.datachannel.DataChannelBenchmark.binary[size=16384]": 2.02,
+  "com.github.auties00.parley.datachannel.DataChannelBenchmark.text[size=1000]": 0.33,
+  "com.github.auties00.parley.datachannel.DataChannelBenchmark.text[size=16384]": 2.0,
+  "com.github.auties00.parley.datachannel.DataChannelDtlsBenchmark.binary[size=1000,version=DTLS_1_2]": 0.59,
+  "com.github.auties00.parley.datachannel.DataChannelDtlsBenchmark.binary[size=1000,version=DTLS_1_3]": 0.53,
+  "com.github.auties00.parley.datachannel.DataChannelDtlsBenchmark.binary[size=16384,version=DTLS_1_2]": 3.17,
+  "com.github.auties00.parley.datachannel.DataChannelDtlsBenchmark.binary[size=16384,version=DTLS_1_3]": 3.44,
+  "com.github.auties00.parley.datachannel.DataChannelDtlsLatencyBenchmark.oneWay": 0.61
+}
