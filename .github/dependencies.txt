@@ -1,0 +1,7 @@
+# The commits of srtp and sctp that build the versions pom.xml pins while they are -SNAPSHOT versions, which Maven
+# Central does not serve. .github/scripts/install-dependencies.sh builds and installs each pinned -SNAPSHOT from here;
+# a release version is resolved from Maven Central and its line here is ignored.
+#
+# artifact  property      repository                               commit
+srtp        srtp.version  https://github.com/Auties00/srtp.git     e6cce0cc0d6491aa34cf58fb8826f5556632f9c9
+sctp        sctp.version  https://github.com/Auties00/sctp.git     8fb45f2ef44d04da02f83eaa690df33e73c15e5b

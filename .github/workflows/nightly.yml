@@ -1,0 +1,196 @@
+# Every night, and on demand: the fuzz tests as a campaign on a new seed at a larger scale, which the pushes never
+# run (they replay the fixed seeds), and the browser interop scenarios against the current Chrome and Firefox
+# releases, which report drift from the versions ci.yml pins without gating any change.
+name: Nightly
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: The fuzz campaign seed to replay (a non-zero long); empty for a new one
+        required: false
+        default: ''
+      scale:
+        description: The factor the fuzz iteration counts are multiplied by
+        required: false
+        default: '50'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The fuzz tests feed generated and mutated input to the attacker-facing parsers and receive paths (STUN and
+  # TURN, the username of a request on a shared ICE port, STUN and TURN URIs, DTLS records, flights, handshake
+  # reassembly and fingerprints, the SRTP replay guard and receive path, RTCP, RTP header extensions, the AV1, VP8,
+  # VP9, H.264 and H.265 depacketizers, RED, DCEP, data channel text, SDP attributes and descriptions, SDES keys and
+  # codec parameters, mDNS) and the jitter buffers; the randomized model checks run with them (the vector byte
+  # kernels against their scalar definitions, the DTLS replay window, the congestion control estimators, the RTCP
+  # and NACK bookkeeping). parley.fuzz.seed mixes the
+  # campaign seed into every test's fixed seed (test/.../fuzz/FuzzInputs), so each night explores inputs no earlier
+  # run saw; the seed is printed first, and a failure prints the command that replays it exactly
+  fuzz:
+    name: fuzz campaign on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    env:
+      FUZZ_TESTS: RemoteDescriptionFuzzTest,RtpPacketTest,RtcpPacketTest,HeaderExtensionTest,DependencyDescriptorTest,FecTest,FlexfecMaskTest,SequenceAndTimeTest,ReceivePathFuzzTest,AssemblerFuzzTest,RtpCodecFuzzTest,StunMessageTest,RecordCodecTest,RtcpBoundsTest,DcepMessageTest,HandshakeReassemblerTest,ExtensionBoundsTest,MdnsTest,Av1PayloadTest,Vp8PayloadTest,Vp9PayloadTest,NalPayloadTest,H265DecodingOrderTest,TurnReceivePathTest,DataChannelEdgesTest,VideoLayersAllocationTest,H265DeinterleaverCostTest,H265DeinterleaverMemoryTest,IceCandidateTest,FecSchemesTest,DtlsHardeningTest,PrimitiveCollectionsTest,DtlsSpoofedHelloTest,TelephoneEventTest,ParseContractFuzzTest,DataChannelValuesTest,DtlsFlightTest,DtlsValuesTest,IceServerDeploymentTest,IceMuxHardeningTest,VideoParseTest,JsepConformanceTest,SdesCryptoTest,SdpPropertyTest,SdpAttributeLineBreakFuzzTest,SdpModelRoundTripFuzzTest,SrtpTransportTest,TurnClientTest,NalParameterSetCapTest,NalParameterSetIdTest,NalParameterSetCostTest,ByteKernelsTest,H265DeinterleavingTest,EstimatorComponentsTest,FeedbackGeneratorsTest,CryptoVectorsTest,DtlsSecurityTest,DtlsTransportTest,MdnsHardeningTest,VideoRoundTripTest,DependencyDescriptorRewriterTest,NackSplitTest,ReferenceFinderTest,SessionComponentsTest,MediaTransportTest,SrtpRetireTest,DepacketizerContractTest,RemoteAddressesTest,InterleavedAssemblyTest,BitrateAllocatorTest,VideoFrameAssemblerTest,ReportedLossCounterTest,PacketHistoryTest,SsrcMapTest,SendIndicationTest,IdentifierRoundTripTest,SdpMidGrammarFuzzTest,SdpAttributeReadBackFuzzTest,IceCandidateReadBackFuzzTest,HostLiteralFuzzTest,CharScansTest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+          cache: maven
+
+      - name: Install the pinned dependencies
+        run: bash .github/scripts/install-dependencies.sh
+
+      # The run id and attempt, unless a seed to replay was given; never 0, which replays the fixed seeds
+      - name: Choose the campaign seed
+        env:
+          INPUT_SEED: ${{ inputs.seed }}
+          INPUT_SCALE: ${{ inputs.scale }}
+        run: |
+          seed="${INPUT_SEED:-$(( ${{ github.run_id }} * 10 + ${{ github.run_attempt }} ))}"
+          scale="${INPUT_SCALE:-50}"
+          echo "FUZZ_SEED=$seed" >> "$GITHUB_ENV"
+          echo "FUZZ_SCALE=$scale" >> "$GITHUB_ENV"
+          echo "fuzz campaign: -Dparley.fuzz.seed=$seed -Dparley.fuzz.scale=$scale"
+
+      - name: Fuzz
+        run: mvn -B -ntp test "-Dtest=$FUZZ_TESTS" -Dsurefire.failIfNoSpecifiedTests=false "-Dparley.fuzz.seed=$FUZZ_SEED" "-Dparley.fuzz.scale=$FUZZ_SCALE"
+
+      - name: Print the command that replays the failure
+        if: failure()
+        run: |
+          echo "::error::fuzz campaign failed with seed $FUZZ_SEED at scale $FUZZ_SCALE"
+          echo "replay: mvn test -Dtest=<failing class> -Dparley.fuzz.seed=$FUZZ_SEED -Dparley.fuzz.scale=$FUZZ_SCALE"
+
+      - name: Upload the test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-reports-${{ matrix.os }}
+          path: target/surefire-reports/
+          retention-days: 30
+
+  # The interop scenarios against the current Chrome for Testing release; a failure here, with ci.yml green, means
+  # a browser release changed something, and the pinned version in ci.yml and the README is due for an update
+  chrome-latest:
+    name: Chrome interop, current release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+          cache: maven
+
+      - name: Install the pinned dependencies
+        run: bash .github/scripts/install-dependencies.sh
+
+      - name: Install Chrome for Testing
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+          install-dependencies: true
+
+      - name: Test against Chrome
+        env:
+          PARLEY_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          "$PARLEY_CHROME" --version || true
+          mvn -B -ntp test -Dgroups=chrome -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}"
+
+      - name: Upload the test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-chrome-latest
+          path: |
+            target/surefire-reports/
+            ${{ runner.temp }}/interop-*.txt
+          retention-days: 14
+
+  # The same against the current Firefox release, with the OpenH264 plugin its update service names
+  firefox-latest:
+    name: Firefox interop, current release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+          cache: maven
+
+      - name: Install the pinned dependencies
+        run: bash .github/scripts/install-dependencies.sh
+
+      - name: Install Firefox
+        id: firefox
+        uses: browser-actions/setup-firefox@v1
+        with:
+          firefox-version: latest
+
+      - name: Locate Firefox
+        env:
+          FIREFOX_PATH: ${{ steps.firefox.outputs.firefox-path }}
+        run: |
+          firefox="${FIREFOX_PATH:-$(command -v firefox)}"
+          firefox="$(readlink -f "$firefox")"
+          "$firefox" --version
+          echo "PARLEY_FIREFOX=$firefox" >> "$GITHUB_ENV"
+
+      - name: Fetch the OpenH264 plugin
+        run: |
+          ini="$(dirname "$PARLEY_FIREFOX")/application.ini"
+          version="$(sed -n 's/^Version=//p' "$ini" | tr -d '\r')"
+          build="$(sed -n 's/^BuildID=//p' "$ini" | tr -d '\r')"
+          update="https://aus5.mozilla.org/update/3/GMP/$version/$build/Linux_x86_64-gcc3/en-US/release/Linux/default/default/update.xml"
+          addon="$(curl -fsSL "$update" | tr -s ' \n' ' ' | grep -o '<addon id="gmp-gmpopenh264"[^>]*>')"
+          url="$(echo "$addon" | sed -n 's/.* URL="\([^"]*\)".*/\1/p')"
+          hash="$(echo "$addon" | sed -n 's/.* hashValue="\([^"]*\)".*/\1/p')"
+          plugin="$(echo "$addon" | sed -n 's/.* version="\([^"]*\)".*/\1/p')"
+          curl -fsSL -o "$RUNNER_TEMP/openh264.zip" "$url"
+          echo "$hash  $RUNNER_TEMP/openh264.zip" | sha512sum -c -
+          directory="$RUNNER_TEMP/gmp-gmpopenh264/$plugin"
+          mkdir -p "$directory"
+          unzip -q "$RUNNER_TEMP/openh264.zip" -d "$directory"
+          echo "PARLEY_FIREFOX_OPENH264=$directory" >> "$GITHUB_ENV"
+
+      - name: Test against Firefox
+        run: mvn -B -ntp test -Dgroups=firefox -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}"
+
+      - name: Upload the test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-firefox-latest
+          path: |
+            target/surefire-reports/
+            ${{ runner.temp }}/interop-*.txt
+          retention-days: 14
