@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /// with two sockets, as a browser on a Wi-Fi and a cellular interface: the agent validates both pairs and selects
 /// the first, which the peer nominates.
 ///
-/// The first path blacks out for twelve seconds, so the agent gives its pair up and the peer moves to the second
+/// The first path blacks out until the agent gives its pair up and the peer moves to the second
 /// pair and nominates it. When the first path comes back the peer moves back and nominates it again, as a browser
 /// moves back to its better interface: the agent's new check of the first pair succeeds, which gives the pair its
 /// consent back, so the agent selects it again instead of staying on the pair the peer left.
@@ -52,7 +52,9 @@ class ExpiredPairNeverReselectedTest {
 
             // the first path blacks out; the peer moves to the second one and nominates it
             peer.answerWhen((socket, _) -> socket != 0);
-            for (var second = 0; second < 12; second++) {
+            // the agent gives the pair up at its first consent check ten seconds after the last answer, and consent
+            // checks leave four to six seconds apart, so that takes up to sixteen seconds of the blackout
+            for (var second = 0; second < 20 && !selectedOn(agent, peer, 1); second++) {
                 if (second >= 3) {
                     nominate(peer, agent, 1, target);
                 }
