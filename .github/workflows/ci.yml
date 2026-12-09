@@ -60,7 +60,13 @@ jobs:
       - name: Test and install the pinned dependencies
         run: bash .github/scripts/install-dependencies.sh --test
 
+      # The two-route tests bind 127.0.0.2, which macOS leaves off the loopback interface
+      - name: Add a second loopback address
+        if: runner.os == 'macOS'
+        run: sudo ifconfig lo0 alias 127.0.0.2 up
+
       # The loopback end-to-end tests depend on timers and the runner's scheduler; one rerun absorbs a slow runner.
+      # The tests of real-time pacing skip themselves on a host whose short sleeps overshoot (the macOS runners)
       # On Ubuntu the coverage profile also measures the suite with JaCoCo and fails below the pom's floors
       - name: Test
         run: mvn -B -ntp verify -Dsurefire.rerunFailingTestsCount=1 ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }}

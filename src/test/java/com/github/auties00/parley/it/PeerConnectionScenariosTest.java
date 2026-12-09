@@ -274,8 +274,11 @@ class PeerConnectionScenariosTest {
             var track = LocalTrack.video("cam");
             a.pc.addTransceiver(track, TransceiverInit.builder()
                     .direction(TransceiverDirection.SENDONLY)
-                    .sendEncodings(List.of(Encoding.ofRid("h"), Encoding.ofRid("m").withScaleResolutionDownBy(2),
-                            Encoding.ofRid("l").withScaleResolutionDownBy(4)))
+                    // the allocator fills a smaller layer to its maximum before it enables the next one, so low
+                    // maximums let the largest layer start once the estimate passes about 300 kbit/s
+                    .sendEncodings(List.of(Encoding.ofRid("h"),
+                            Encoding.ofRid("m").withScaleResolutionDownBy(2).withMaxBitrate(150_000),
+                            Encoding.ofRid("l").withScaleResolutionDownBy(4).withMaxBitrate(100_000)))
                     .build());
             connect(a, b);
             var receiver = b.await(PeerConnectionEvent.Track.class, event -> true).receiver();
@@ -894,6 +897,7 @@ class PeerConnectionScenariosTest {
     @Test
     @DisplayName("reports the DTMF tones the peer sends as track events in jitter-buffered mode")
     void dtmfReceived() throws Exception {
+        RealtimeTimer.assumeRealtime();
         try (var a = peer(); var b = peer()) {
             var sender = a.pc.addTrack(LocalTrack.audio("mic"), List.of());
             connect(a, b);

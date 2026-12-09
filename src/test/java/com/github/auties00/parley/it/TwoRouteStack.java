@@ -24,6 +24,12 @@ final class TwoRouteStack implements NetworkStack {
     private volatile BiPredicate<InetSocketAddress, InetSocketAddress> drop = (from, to) -> false;
 
     TwoRouteStack() {
+        // macOS gives the loopback interface 127.0.0.1 only, unless an alias adds 127.0.0.2 (the CI job adds it)
+        try (var probe = new java.net.DatagramSocket(new InetSocketAddress(InetAddress.ofLiteral("127.0.0.2"), 0))) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(probe.getLocalPort() > 0);
+        } catch (java.net.SocketException exception) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "127.0.0.2 cannot be bound on this host: " + exception);
+        }
         interfaces = List.of(
                 new NetworkInterfaceAddress("route1", InetAddress.ofLiteral("127.0.0.1"), 8, false, false, false),
                 new NetworkInterfaceAddress("route2", InetAddress.ofLiteral("127.0.0.2"), 8, false, false, false));

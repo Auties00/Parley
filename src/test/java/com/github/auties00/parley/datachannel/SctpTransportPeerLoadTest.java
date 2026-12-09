@@ -107,6 +107,7 @@ class SctpTransportPeerLoadTest {
     @Test
     @DisplayName("recovers from a loss and an outage on a loaded ordered channel and closes it within seconds")
     void outageDuringFastRecovery() throws Exception {
+        com.github.auties00.parley.it.RealtimeTimer.assumeRealtime();
         var pipe = LoopbackDatagramTransport.pair();
         var pair = connectedPair(SctpConfig.defaults(), pipe);
         var sender = pair[0].createDataChannel("bulk", DataChannelInit.reliable());

@@ -1,5 +1,7 @@
 {
   "com.github.auties00.parley.cc.IdleWakeUpBenchmark.idle": 0.06,
+  "com.github.auties00.parley.datachannel.DataChannelBenchmark.binaryTimed[size=1000]": 0.51,
+  "com.github.auties00.parley.datachannel.DataChannelBenchmark.binaryTimed[size=16384]": 2.11,
   "com.github.auties00.parley.datachannel.DataChannelBenchmark.binary[size=1000]": 0.44,
   "com.github.auties00.parley.datachannel.DataChannelBenchmark.binary[size=16384]": 2.02,
   "com.github.auties00.parley.datachannel.DataChannelBenchmark.text[size=1000]": 0.33,

@@ -158,6 +158,7 @@ class RetransmissionHistoryShorterThanRoundTripTest {
     @ValueSource(ints = {600, 1400})
     @DisplayName("answers the NACKs of lost video packets with retransmissions")
     void retransmitted(int roundTripMillis) throws Exception {
+        com.github.auties00.parley.it.RealtimeTimer.assumeRealtime();
         var codecs = new ArrayList<Codec>();
         for (var codec : Configuration.builder().build().codecs()) {
             var subtype = codec.mimeType().toLowerCase(Locale.ROOT);

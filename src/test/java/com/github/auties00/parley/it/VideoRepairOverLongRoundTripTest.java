@@ -34,6 +34,7 @@ class VideoRepairOverLongRoundTripTest {
     @ValueSource(ints = {100, 350, 600, 800})
     @DisplayName("repairs lost video packets with NACK and RTX")
     void repaired(int roundTripMillis) throws Exception {
+        RealtimeTimer.assumeRealtime();
         var half = Duration.ofMillis(roundTripMillis).dividedBy(2);
         // Without FEC, which would hide the loss NACK and RTX have to repair
         var codecs = new ArrayList<Codec>();

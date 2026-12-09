@@ -49,6 +49,7 @@ class DtmfInterToneGapTest {
     @CsvSource({"100, 70", "100, 30", "40, 30"})
     @DisplayName("the second tone starts one gap after the first ends")
     void gap(int durationMillis, int gapMillis) throws Exception {
+        com.github.auties00.parley.it.RealtimeTimer.assumeRealtime();
         var mic = LocalTrack.audio("mic");
         var stop = new AtomicBoolean();
         var writer = Thread.ofVirtual().start(() -> {

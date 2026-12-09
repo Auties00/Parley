@@ -68,6 +68,7 @@ class AudioPlayoutsTest {
     @Test
     @DisplayName("reports a tone whose end packets are all lost within three packet intervals, once")
     void lostToneEnd() throws Exception {
+        com.github.auties00.parley.it.RealtimeTimer.assumeRealtime();
         try (var stream = new Stream(Optional.empty())) {
             // '#' at 8 kHz: updates every 50 ms, then the three end copies are lost
             for (var i = 1; i <= 4; i++) {
