@@ -9,7 +9,8 @@
 [sctp]: https://central.sonatype.com/artifact/com.github.auties00/sctp
 
 [badge-ci]: https://img.shields.io/github/actions/workflow/status/Auties00/Parley/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=0b0e14
-[badge-version]: https://img.shields.io/badge/VERSION-0.1.0--SNAPSHOT-a371f7?style=for-the-badge&labelColor=0b0e14
+[central]: https://central.sonatype.com/artifact/com.github.auties00/parley
+[badge-central]: https://img.shields.io/maven-central/v/com.github.auties00/parley?style=for-the-badge&label=MAVEN%20CENTRAL&color=a371f7&labelColor=0b0e14
 [badge-java]: https://img.shields.io/badge/JAVA-26-f89820?style=for-the-badge&logo=openjdk&logoColor=white&labelColor=0b0e14
 [badge-license]: https://img.shields.io/badge/LICENSE-MIT-2f81f7?style=for-the-badge&labelColor=0b0e14
 
@@ -20,7 +21,7 @@
 <br/>
 
 [![CI][badge-ci]][ci]
-[![Version 0.1.0-SNAPSHOT][badge-version]](#install)
+[![Maven Central][badge-central]][central]
 [![Java 26][badge-java]][java26]
 [![License: MIT][badge-license]][license]
 
@@ -38,14 +39,18 @@ Parley needs [Java 26][java26] and uses no preview feature. Its two dependencies
 <dependency>
     <groupId>com.github.auties00</groupId>
     <artifactId>parley</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.1.0</version>
 </dependency>
 ```
 
-> [!IMPORTANT]
-> Not on Maven Central yet; install it locally: `git clone https://github.com/Auties00/Parley.git && cd Parley && mvn -DskipTests install`.
->
-> The API may still change.
+With Gradle:
+
+```kotlin
+implementation("com.github.auties00:parley:0.1.0")
+```
+
+> [!NOTE]
+> Parley is at `0.1`: the API may still change between minor versions.
 
 Parley is one module; a modular application adds `requires com.github.auties00.parley;` to its `module-info.java`.
 
