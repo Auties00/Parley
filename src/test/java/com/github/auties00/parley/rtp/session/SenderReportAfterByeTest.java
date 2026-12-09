@@ -48,12 +48,14 @@ class SenderReportAfterByeTest {
                 }
             }
         };
-        timerThread[0] = Thread.ofPlatform().start(() -> {
+        // assigned before it starts, so its first report already finds itself in timerThread
+        timerThread[0] = Thread.ofPlatform().unstarted(() -> {
             for (var step = 0; step < 300 && timer.get(); step++) {
                 net.clock.advanceMillis(10);
                 session.tick();
             }
         });
+        timerThread[0].start();
         assertTrue(inside.await(10, TimeUnit.SECONDS), "no regular report was sent");
         // the BYE may wait for the report in flight, so the stream leaves on a thread of its own, and the report is
         // released once that thread is done or blocked

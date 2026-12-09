@@ -29,7 +29,8 @@ jobs:
   test:
     name: test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # The suite takes about 30 minutes on the Linux and Windows runners and longer on macOS
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -73,17 +74,47 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      # The same suite on the scalar byte kernels (the step above runs the vectorized ones, surefire resolving
-      # jdk.incubator.vector); once per architecture is enough, the kernels are pure Java
+      - name: Upload the test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-${{ matrix.os }}
+          path: target/surefire-reports/
+          retention-days: 14
+
+  # The same suite on the scalar byte kernels (the test job runs the vectorized ones, surefire resolving
+  # jdk.incubator.vector), in a job of its own so it runs beside the test job; once per architecture is enough, the
+  # kernels are pure Java
+  scalar:
+    name: scalar kernels on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+          cache: maven
+
+      - name: Install the pinned dependencies
+        run: bash .github/scripts/install-dependencies.sh
+
       - name: Test on the scalar kernels
-        if: startsWith(matrix.os, 'ubuntu')
         run: mvn -B -ntp test -Dparley.vector=false -Dsurefire.rerunFailingTestsCount=1
 
       - name: Upload the test reports
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: reports-${{ matrix.os }}
+          name: reports-scalar-${{ matrix.os }}
           path: target/surefire-reports/
           retention-days: 14
 
@@ -129,7 +160,8 @@ jobs:
       - name: Test against Chrome
         env:
           PARLEY_CHROME: ${{ steps.chrome.outputs.chrome-path }}
-        run: mvn -B -ntp test -Dgroups=chrome -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}"
+        # windows-exclusive-bind adds a surefire execution of untagged tests, which -Dgroups=chrome leaves empty
+        run: mvn -B -ntp test -Dgroups=chrome '-P!windows-exclusive-bind' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}"
 
       # The surefire reports and the diagnostics a failed interop test writes (thread dump, Parley's statistics,
       # the page's log and report, the browser's log)

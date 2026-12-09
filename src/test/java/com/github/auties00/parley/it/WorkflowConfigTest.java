@@ -77,10 +77,11 @@ class WorkflowConfigTest {
     @Test
     @DisplayName("test on Linux aarch64 with both kernel paths")
     void aarch64() throws IOException {
-        var test = job(read("ci.yml"), "test");
-        assertTrue(test.contains("ubuntu-24.04-arm"), "an aarch64 runner");
-        var scalar = test.substring(test.indexOf("- name: Test on the scalar kernels"));
-        assertTrue(scalar.contains("if: startsWith(matrix.os, 'ubuntu')"), "the scalar kernels on each Linux runner");
+        var ci = read("ci.yml");
+        assertTrue(job(ci, "test").contains("ubuntu-24.04-arm"), "an aarch64 runner");
+        var scalar = job(ci, "scalar");
+        assertTrue(scalar.contains("os: [ubuntu-latest, ubuntu-24.04-arm]"), "the scalar kernels on each Linux runner");
+        assertTrue(scalar.contains("-Dparley.vector=false"), "the scalar kernels selected");
     }
 
     @Test

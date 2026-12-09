@@ -291,6 +291,11 @@ final class JsepEngine {
     /// stream, by identification tag, under the keys of [#streamPayloadTypes(String)]: the first mapping of a number
     /// holds for the rest of the session (RFC 3264 section 8.3.2), even once no description lists it.
     private final Map<String, Map<Integer, String>> streamHistory = new HashMap<>();
+    /// The descriptions [#describedPayloadTypes] indexed, in the order current local, pending local, current remote,
+    /// pending remote, or `null` before the first index.
+    private Description[] indexedDescriptions;
+    /// The configuration the RTP sections of [#indexedDescriptions] give each payload type, by identification tag.
+    private Map<String, Map<Integer, String>> describedPayloadTypes = Map.of();
     /// The payload type of each codec configuration, session-wide.
     private Map<String, Integer> payloadTypes = new HashMap<>();
     /// The identifier of each header extension, session-wide.
@@ -556,6 +561,7 @@ final class JsepEngine {
         var sharing = sharingSections(description, transportOf);
         var sections = new ArrayList<MediaDescription>();
         var written = new HashSet<String>();
+        var defaults = new HashMap<String, Optional<IceCandidate>>();
         var changed = false;
         for (var section : description.media()) {
             var mid = section.mid().orElse(null);
@@ -567,7 +573,7 @@ final class JsepEngine {
                 continue;
             }
             var updated = section;
-            var endpoint = defaultCandidate(transport);
+            var endpoint = defaults.computeIfAbsent(transport, this::defaultCandidate);
             if (endpoint.isPresent()) {
                 var address = endpoint.get().address();
                 var connectionAddress = (address.indexOf(':') >= 0 ? "IN IP6 " : "IN IP4 ") + address;
@@ -4629,20 +4635,40 @@ final class JsepEngine {
     /// remote, give each payload type, then each earlier description of the session gave it, under the keys of
     /// [#payloadType(String, Codec)], or an empty key for a format that names no configuration this side can match}
     private Map<Integer, String> streamPayloadTypes(String mid) {
-        var result = new HashMap<Integer, String>();
-        for (var description : Arrays.asList(currentLocal, pendingLocal, currentRemote, pendingRemote)) {
+        var result = new HashMap<>(describedPayloadTypes().getOrDefault(mid, Map.of()));
+        streamHistory.getOrDefault(mid, Map.of()).forEach(result::putIfAbsent);
+        return result;
+    }
+
+    /// {@return the configuration the RTP sections of the current and pending descriptions, local and remote, give
+    /// each payload type, by identification tag, as [#describeSection(MediaDescription, Map)] adds them}
+    ///
+    /// The index is rebuilt only when one of the four descriptions changes, so an offer of many sections reads each
+    /// description once instead of once per section.
+    private Map<String, Map<Integer, String>> describedPayloadTypes() {
+        var descriptions = new Description[]{currentLocal, pendingLocal, currentRemote, pendingRemote};
+        if (indexedDescriptions != null && Arrays.equals(indexedDescriptions, descriptions,
+                (left, right) -> left == right ? 0 : 1)) {
+            return describedPayloadTypes;
+        }
+        var index = new HashMap<String, Map<Integer, String>>();
+        for (var description : descriptions) {
             if (description == null) {
                 continue;
             }
             for (var section : description.sdp().media()) {
-                if (section.media().equals("application") || !section.mid().equals(Optional.of(mid))) {
+                if (section.media().equals("application")) {
                     continue;
                 }
-                describeSection(section, result);
+                var mid = section.mid();
+                if (mid.isPresent()) {
+                    describeSection(section, index.computeIfAbsent(mid.get(), _ -> new HashMap<>()));
+                }
             }
         }
-        streamHistory.getOrDefault(mid, Map.of()).forEach(result::putIfAbsent);
-        return result;
+        indexedDescriptions = descriptions;
+        describedPayloadTypes = index;
+        return index;
     }
 
     /// Adds to `result` the configuration an RTP section gives each payload type it lists, under the keys of

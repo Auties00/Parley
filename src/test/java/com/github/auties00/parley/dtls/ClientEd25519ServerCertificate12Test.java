@@ -64,7 +64,7 @@ class ClientEd25519ServerCertificate12Test {
         var link = new MemoryLink();
         var server = new Ed25519Server(keyPair, encoded);
         var result = new AtomicReference<Object>();
-        Thread.ofVirtual().start(() -> {
+        var serverThread = Thread.ofVirtual().start(() -> {
             try {
                 result.set(new DTLSServerProtocol().accept(server, side(link.right)));
             } catch (Throwable throwable) {
@@ -77,6 +77,8 @@ class ClientEd25519ServerCertificate12Test {
                     Duration.ofSeconds(5));
             assertEquals(SrtpProfile.AES128_CM_HMAC_SHA1_80, keys.profile());
             assertEquals(DtlsState.CONNECTED, client.state());
+            // the server's accept returns after the client's handshake does, on its own thread
+            assertTrue(serverThread.join(Duration.ofSeconds(5)), "BouncyCastle's handshake returned");
         } finally {
             client.close();
             link.close();
