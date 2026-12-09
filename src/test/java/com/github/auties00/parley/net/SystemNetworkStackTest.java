@@ -441,7 +441,12 @@ class SystemNetworkStackTest {
         try (member) {
             var port = member.localAddress().getPort();
             assertTrue(port > 0);
-            member.send(ByteBuffer.wrap(new byte[]{1, 2, 3}), new InetSocketAddress(group.getAddress(), port));
+            try {
+                member.send(ByteBuffer.wrap(new byte[]{1, 2, 3}), new InetSocketAddress(group.getAddress(), port));
+            } catch (java.net.NoRouteToHostException exception) {
+                // the macOS runners join the group but have no route to send to it
+                assumeTrue(false, "no route to the multicast group: " + exception);
+            }
             var received = new java.util.concurrent.LinkedBlockingQueue<Integer>();
             var reader = Thread.ofVirtual().start(() -> {
                 try {

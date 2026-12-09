@@ -5,6 +5,7 @@ import com.github.auties00.parley.jitter.VideoAssemblerConfig;
 import com.github.auties00.parley.jitter.VideoFrameAssembler;
 import com.github.auties00.parley.media.Codec;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.lang.management.ManagementFactory;
@@ -51,6 +52,8 @@ class AggregatedUnitsHeapBoundTest {
     }
 
     @Test
+
+    @Tag("heap")
     @DisplayName("AV1 packets of 599 one-byte OBU elements stay within the documented byte bound")
     void av1() throws Exception {
         // W=0: every element has a one-byte length; each element is the header of an OBU_METADATA
@@ -64,6 +67,8 @@ class AggregatedUnitsHeapBoundTest {
     }
 
     @Test
+
+    @Tag("heap")
     @DisplayName("H.264 STAP-A packets of 399 one-byte NAL units stay within the documented byte bound")
     void h264() throws Exception {
         var payload = new byte[1 + 399 * 3];

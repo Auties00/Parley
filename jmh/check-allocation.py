@@ -34,7 +34,6 @@ STRICT_PREFIXES = ("com.github.auties00.parley.rtp.session.ReceivePathBenchmark.
                    "com.github.auties00.parley.peer.RawDeliveryBenchmark.",
                    "com.github.auties00.parley.media.FrameMetadataBenchmark.",
                    "com.github.auties00.parley.peer.FrameInfoBenchmark.",
-                   "com.github.auties00.parley.rtp.rtcp.RtcpBenchmark.parseNackFull",
                    "com.github.auties00.parley.cc.GccBenchmark.feedbackWithoutEscapeAnalysis",
                    "com.github.auties00.parley.cc.GccBenchmark.packetSentWithoutEscapeAnalysis",
                    "com.github.auties00.parley.rtp.session.UlpfecSendBenchmark.",

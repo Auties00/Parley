@@ -3,6 +3,7 @@ package com.github.auties00.parley.payload;
 import com.github.auties00.parley.fuzz.FuzzInputs;
 import com.github.auties00.parley.media.EncodedFrame;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
@@ -50,6 +51,8 @@ class H265DeinterleaverMemoryTest {
     }
 
     @Test
+
+    @Tag("heap")
     @DisplayName("retains well under 64 MiB for 20,000 aggregation packets of 2-byte units in one unending access unit")
     void smallUnitsHeap() throws Exception {
         var deinterleaver = InterleavedH265.format(1, 1, 0).deinterleaver(DepacketizerConfig.none()).orElseThrow();
@@ -76,6 +79,8 @@ class H265DeinterleaverMemoryTest {
     }
 
     @Test
+
+    @Tag("heap")
     @DisplayName("retains a few MiB, not tens, for a million fragmentation units of one byte")
     void oneByteFragmentsHeap() throws Exception {
         var deinterleaver = InterleavedH265.format(2, 2, 0).deinterleaver(DepacketizerConfig.none()).orElseThrow();

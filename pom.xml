@@ -276,6 +276,46 @@
             </build>
         </profile>
         <!--
+            The tests tagged heap measure the heap the whole JVM uses, which threads other tests left running would
+            add to, so they run in an execution of their own with a fresh JVM per class. Off when -Dtest picks the
+            tests to run, which then run in the one JVM.
+        -->
+        <profile>
+            <id>isolated-heap-tests</id>
+            <activation>
+                <property>
+                    <name>!test</name>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>default-test</id>
+                                <configuration>
+                                    <excludedGroups>heap</excludedGroups>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>heap</id>
+                                <goals>
+                                    <goal>test</goal>
+                                </goals>
+                                <configuration>
+                                    <groups>heap</groups>
+                                    <reuseForks>false</reuseForks>
+                                    <reportNameSuffix>heap</reportNameSuffix>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!--
             Measures the line and branch coverage of the test suite with JaCoCo: the report lands in target/site/jacoco
             (HTML, XML and CSV), and verify fails when the whole library, or any one of its packages, falls below
             its floor. Every package has a floor of its own (CoverageGatingTest fails when a new package has none),

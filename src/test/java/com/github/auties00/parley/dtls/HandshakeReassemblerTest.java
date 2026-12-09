@@ -3,6 +3,7 @@ package com.github.auties00.parley.dtls;
 import com.github.auties00.parley.fuzz.FuzzInputs;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.lang.management.ManagementFactory;
@@ -49,6 +50,8 @@ class HandshakeReassemblerTest {
     }
 
     @Test
+
+    @Tag("heap")
     @DisplayName("retains a few hundred KiB, not tens of MiB, for a million 1-byte fragments over 16 messages")
     void floodHeap() throws Exception {
         var before = usedHeap();
