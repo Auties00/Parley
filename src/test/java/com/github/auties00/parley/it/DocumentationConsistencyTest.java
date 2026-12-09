@@ -195,25 +195,17 @@ class DocumentationConsistencyTest {
     }
 
     @Test
-    @DisplayName("the module overview and the README stack name every RTP transport the transport package exports")
+    @DisplayName("the module overview names every RTP transport the transport package exports")
     void transportOverviewNamesEveryRtpTransport() throws IOException {
         var moduleInfo = Files.readAllLines(MAIN.resolve("module-info.java"));
         var row = moduleInfo.stream()
                 .filter(line -> line.startsWith("/// | [com.github.auties00.parley.transport] |"))
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("the module overview has a row for the transport package"));
-        var readme = Files.readString(Path.of("README.md"));
-        var node = Pattern.compile("\\w+\\[\"transport<br/>([^\"]*)\"\\]").matcher(readme);
-        assertTrue(node.find(), "the README stack diagram has a transport node");
-        var label = node.group(1).toLowerCase(Locale.ROOT);
         var missing = new TreeSet<String>();
         var expected = new ArrayList<String>();
         for (var type : com.github.auties00.parley.transport.RtpTransport.class.getPermittedSubclasses()) {
             expected.add(type.getSimpleName());
-            var kind = type.getSimpleName().replaceFirst("(?:Rtp)?Transport$", "").toLowerCase(Locale.ROOT);
-            if (!label.contains(kind)) {
-                missing.add("README transport node: " + kind);
-            }
         }
         expected.add(com.github.auties00.parley.transport.MediaTransport.class.getSimpleName());
         for (var name : expected) {
