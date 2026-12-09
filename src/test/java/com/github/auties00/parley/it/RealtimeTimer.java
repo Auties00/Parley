@@ -4,8 +4,8 @@ import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-/// Whether this host wakes sleeping threads on time, which the tests of real-time pacing need: DTMF packet spacing,
-/// retransmission within a round trip, SCTP recovery within a deadline.
+/// Whether this host wakes sleeping threads on time, which the tests of real-time pacing need (DTMF packet spacing,
+/// retransmission within a round trip, SCTP recovery within a deadline), as do the tests comparing wall-clock timings.
 ///
 /// The virtual macOS runners of GitHub Actions overshoot a 20 ms sleep by 40 to 160 ms, so a sender paced by sleeps
 /// leaves gaps a receiver rightly reads as loss. Those tests skip there and still run on every other system. The

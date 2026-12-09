@@ -150,6 +150,8 @@ class PeerContractsTest {
         @ValueSource(booleans = {false, true})
         @DisplayName("processes a remote description in time linear in its sections, tagged-only or not")
         void linearTime(boolean tagged) {
+            // wall-clock timings compare only on a host that schedules threads on time
+            com.github.auties00.parley.it.RealtimeTimer.assumeRealtime();
             // the time of an offer and its answer for 250 and 1000 sections; quadratic growth would be 16 times
             var small = time(250, tagged);
             var large = time(1000, tagged);
