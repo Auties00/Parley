@@ -50,6 +50,18 @@ class CheckParksTest(unittest.TestCase):
             self.check([result("a.B.c", 4.1, size=1000)], {"a.B.c[size=1000]": 0.4})
         self.assertIn("a.B.c[size=1000]", str(failure.exception.code))
 
+    def test_tight_path_fails_one_more_hand_off(self):
+        name = "com.github.auties00.parley.datachannel.RelayPathBenchmark.send"
+        self.check([result(name, 0.55)], {name: 0.3})
+        with self.assertRaises(SystemExit) as failure:
+            self.check([result(name, 1.3)], {name: 0.3})
+        self.assertIn(name, str(failure.exception.code))
+
+    def test_tight_path_has_a_ceiling(self):
+        name = "com.github.auties00.parley.datachannel.RelayPathBenchmark.receive"
+        with self.assertRaises(SystemExit):
+            self.check([result(name, 0.97)], {name: 0.9})
+
     def test_missing_baseline_fails(self):
         with self.assertRaises(SystemExit) as failure:
             self.check([result("a.B.c", 0.4), result("a.D.e", 1.0)], {"a.B.c": 0.4})

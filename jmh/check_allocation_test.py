@@ -86,6 +86,14 @@ class CheckAllocationTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.check([result(name, baseline + 48)], {name: baseline})
 
+    def test_strict_relay_layers(self):
+        # The layers above a datagram view, each way, without SCTP: one 48-byte slice per packet fails them
+        for direction in ("receive", "send"):
+            name = "com.github.auties00.parley.rtp.session.RelayLayersBenchmark." + direction + "WithoutEscapeAnalysis"
+            self.check([result(name, 400.0, payloadSize=160)], {name + "[payloadSize=160]": 400.0})
+            with self.assertRaises(SystemExit):
+                self.check([result(name, 448.0, payloadSize=160)], {name + "[payloadSize=160]": 400.0})
+
     def test_zero_slack(self):
         name = "com.github.auties00.parley.datachannel.SctpRtoBenchmark.observeAndUpdate"
         self.check([result(name, 0.0001)], {name: 0.0})

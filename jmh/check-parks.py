@@ -10,12 +10,26 @@ baseline by more than TOLERANCE (relative) plus SLACK parks per operation, which
 and a pipeline of threads in place of the calls of one thread does not. A benchmark the run measured but the baseline
 lacks fails the check; a baseline the run did not measure is reported. --write replaces the baseline with the run's
 figures.
+
+The benchmarks of a path that must hand no packet to another thread (TIGHT_PREFIXES: the relay path, both ways)
+fail beyond TIGHT_SLACK parks per operation over their baseline, and beyond TIGHT_CEILING whatever their baseline:
+the parks they record come from the threads that run beside the path, not from the path, so one more hand-off per
+packet, a whole park per operation, fails them.
 """
 import json
 import sys
 
 TOLERANCE = 0.50
 SLACK = 0.75
+TIGHT_SLACK = 0.35
+TIGHT_CEILING = 0.95
+TIGHT_PREFIXES = ("com.github.auties00.parley.datachannel.RelayPathBenchmark.",)
+
+
+def limit_of(name, expected):
+    if name.startswith(TIGHT_PREFIXES):
+        return min(expected + TIGHT_SLACK, TIGHT_CEILING)
+    return expected * (1 + TOLERANCE) + SLACK
 
 
 def key(result):
@@ -58,7 +72,7 @@ def main():
             print(f"  MISSING   {name}: {value:.2f} parks/op (no baseline)")
             unrecorded.append(name)
             continue
-        limit = expected * (1 + TOLERANCE) + SLACK
+        limit = limit_of(name, expected)
         status = "REGRESSED" if value > limit else "OK"
         print(f"  {status:9} {name}: {value:.2f} parks/op (baseline {expected:.2f}, limit {limit:.2f})")
         if value > limit:

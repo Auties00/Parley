@@ -43,9 +43,13 @@ STRICT_PREFIXES = ("com.github.auties00.parley.rtp.session.ReceivePathBenchmark.
                    "com.github.auties00.parley.event.RetainedEventsBenchmark.publish[",
                    "com.github.auties00.parley.rtp.session.ArrivalObserverBenchmark.",
                    "com.github.auties00.parley.dtls.DtlsReceiveBenchmark.",
-                   "com.github.auties00.parley.turn.TurnStreamSendBenchmark.sendChannelData")
+                   "com.github.auties00.parley.turn.TurnStreamSendBenchmark.sendChannelData",
+                   "com.github.auties00.parley.rtp.session.RelayLayersBenchmark.")
 ZERO_SLACK = 1
-ZERO_PREFIXES = ("com.github.auties00.parley.datachannel.SctpRtoBenchmark.observeAndUpdate",)
+ZERO_PREFIXES = ("com.github.auties00.parley.datachannel.SctpRtoBenchmark.observeAndUpdate",
+                 "com.github.auties00.parley.net.DatagramDemuxBenchmark.",
+                 "com.github.auties00.parley.cc.PacerBenchmark.audioInline",
+                 "com.github.auties00.parley.cc.PacerBenchmark.audioThreaded")
 STALE_FRACTION = 0.70
 TIMED_STALE_FRACTION = 0.60
 LOOSE_STALE_FRACTION = 0.50

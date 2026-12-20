@@ -331,12 +331,15 @@ jobs:
       - name: Check the allocation per operation against the baseline
         run: python3 jmh/check-allocation.py jmh-smoke.json jmh/allocation-baseline.json
 
-      # The thread parks of idle pacers and feedback generators, near zero while they wait without a deadline, and
-      # the thread parks per data channel message, which count its hand-offs between threads and, like the
-      # allocation, depend on how the threads interleave rather than on the runner's speed
+      # The thread parks of idle pacers and feedback generators, near zero while they wait without a deadline, of
+      # audio scheduled on a running pacer, which leaves inline without a hand-off to the pacer's thread, and the
+      # thread parks per data channel message and per datagram of a channel's datagram view, and per packet of the
+      # relay path (SRTP in a data channel, both ways, through the demultiplexer, an RTP session and the pacer), which
+      # count their hand-offs between threads and, like the allocation, depend on how the threads interleave rather
+      # than on the runner's speed
       - name: Check the thread parks per data channel message against the baseline
         run: |
-          java -jar jmh/target/benchmarks.jar 'datachannel\.DataChannel(Dtls|DtlsLatency)?Benchmark\.|cc\.IdleWakeUpBenchmark\.' -f 1 -wi 2 -w 1s -i 2 -r 1s -prof com.github.auties00.parley.jmh.ThreadParkProfiler -foe true -rf json -rff jmh-parks.json
+          java -jar jmh/target/benchmarks.jar 'datachannel\.(DataChannel(Dtls|DtlsLatency|Datagram)?|RelayPath)Benchmark\.|cc\.(IdleWakeUp|Pacer)Benchmark\.' -f 1 -wi 2 -w 1s -i 2 -r 1s -prof com.github.auties00.parley.jmh.ThreadParkProfiler -foe true -rf json -rff jmh-parks.json
           python3 jmh/check-parks.py jmh-parks.json jmh/park-baseline.json
 
       - name: Upload the benchmark report

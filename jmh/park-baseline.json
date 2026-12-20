@@ -1,14 +1,24 @@
 {
   "com.github.auties00.parley.cc.IdleWakeUpBenchmark.idle": 0.06,
+  "com.github.auties00.parley.cc.PacerBenchmark.audioInline": 0.0,
+  "com.github.auties00.parley.cc.PacerBenchmark.audioThreaded": 0.0,
+  "com.github.auties00.parley.cc.PacerBenchmark.frameAt20Mbps": 0.0,
+  "com.github.auties00.parley.cc.PacerBenchmark.scheduleAndSend": 0.0,
   "com.github.auties00.parley.datachannel.DataChannelBenchmark.binaryTimed[size=1000]": 0.51,
   "com.github.auties00.parley.datachannel.DataChannelBenchmark.binaryTimed[size=16384]": 2.11,
   "com.github.auties00.parley.datachannel.DataChannelBenchmark.binary[size=1000]": 0.44,
   "com.github.auties00.parley.datachannel.DataChannelBenchmark.binary[size=16384]": 2.02,
   "com.github.auties00.parley.datachannel.DataChannelBenchmark.text[size=1000]": 0.33,
   "com.github.auties00.parley.datachannel.DataChannelBenchmark.text[size=16384]": 2.0,
+  "com.github.auties00.parley.datachannel.DataChannelDatagramBenchmark.sendAndDeliver[path=dtls,size=1000]": 0.28,
+  "com.github.auties00.parley.datachannel.DataChannelDatagramBenchmark.sendAndDeliver[path=dtls,size=200]": 0.35,
+  "com.github.auties00.parley.datachannel.DataChannelDatagramBenchmark.sendAndDeliver[path=memory,size=1000]": 0.5,
+  "com.github.auties00.parley.datachannel.DataChannelDatagramBenchmark.sendAndDeliver[path=memory,size=200]": 0.46,
   "com.github.auties00.parley.datachannel.DataChannelDtlsBenchmark.binary[size=1000,version=DTLS_1_2]": 0.59,
   "com.github.auties00.parley.datachannel.DataChannelDtlsBenchmark.binary[size=1000,version=DTLS_1_3]": 0.53,
   "com.github.auties00.parley.datachannel.DataChannelDtlsBenchmark.binary[size=16384,version=DTLS_1_2]": 3.17,
   "com.github.auties00.parley.datachannel.DataChannelDtlsBenchmark.binary[size=16384,version=DTLS_1_3]": 3.44,
-  "com.github.auties00.parley.datachannel.DataChannelDtlsLatencyBenchmark.oneWay": 0.61
+  "com.github.auties00.parley.datachannel.DataChannelDtlsLatencyBenchmark.oneWay": 0.61,
+  "com.github.auties00.parley.datachannel.RelayPathBenchmark.receive[payloadSize=160]": 0.58,
+  "com.github.auties00.parley.datachannel.RelayPathBenchmark.send[payloadSize=160]": 0.58
 }
