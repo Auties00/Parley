@@ -25,6 +25,10 @@
 /// [java.util.concurrent.ThreadFactory]; each received message reaches its channel on the thread that received its
 /// last packet, which never waits for a channel, so a channel nobody reads cannot hold up the others.
 ///
+/// A channel turned into a [DataChannelDatagramTransport] with [DataChannel#asDatagramTransport(long)] is pushed rather
+/// than pulled: its receiver runs on that receiving thread, shared with the association's acknowledgements, so it must
+/// not block, and a datagram the send buffer has no room for is dropped and counted rather than refused.
+///
 /// Unless otherwise noted, passing `null` to a method or constructor of a type in this package throws
 /// [NullPointerException].
 ///

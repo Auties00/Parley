@@ -309,8 +309,8 @@ class SctpTransportLifecycleTest {
         @DisplayName("refuses a negotiated id in use or beyond the streams as the W3C OperationError")
         void negotiatedIdErrors() throws Exception {
             var pipe = LoopbackDatagramTransport.pair();
-            var client = SctpTransport.overDatagrams(pipe[0], SctpConfig.defaults(), 4);
-            var server = SctpTransport.overDatagrams(pipe[1], SctpConfig.defaults(), 4);
+            var client = SctpTransport.overDatagrams(pipe[0], SctpConfig.defaults().withAnnouncedStreams(4));
+            var server = SctpTransport.overDatagrams(pipe[1], SctpConfig.defaults().withAnnouncedStreams(4));
             opened.add(client);
             opened.add(server);
             client.createDataChannel("taken", DataChannelInit.reliable().withNegotiatedId(2));

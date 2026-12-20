@@ -60,7 +60,7 @@ public class DataChannelMessageBenchmark {
     /// Decodes a received text message from a read-only buffer, as the dispatcher does for every one.
     @Benchmark
     public Object decodeText() {
-        return transport.decode(PayloadProtocol.STRING, received);
+        return transport.decode(PayloadProtocol.STRING, received, 0);
     }
 
     /// Wraps a received binary payload in a message without copying it, as the dispatcher does for every one.

@@ -10,11 +10,14 @@ import com.github.auties00.parley.event.EventSource;
 import com.github.auties00.parley.event.EventStream;
 import com.github.auties00.parley.event.Subscription;
 import com.github.auties00.parley.net.DatagramTransport;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.timeout.Timeouts;
 import com.github.auties00.sctp.Message;
 import com.github.auties00.sctp.MessageHandler;
 import com.github.auties00.sctp.Metrics;
 import com.github.auties00.sctp.PayloadProtocolId;
+import com.github.auties00.sctp.SctpImplementation;
 import com.github.auties00.sctp.SctpSocket;
 import com.github.auties00.sctp.SctpStream;
 import com.github.auties00.sctp.SocketEvent;
@@ -34,6 +37,7 @@ import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -109,7 +113,8 @@ import java.util.function.Supplier;
 /// long, Duration)], [#acceptDataChannel()] and [#close()] (for at most 500 milliseconds). The association
 /// processes each packet on the thread the DTLS transport received it on, writes the acknowledgement it answers with
 /// from there, and hands each message it completes to its channel on that thread too (the delivery, one message at a
-/// time, in order), so a message crosses no thread between the network and the channel's [DataChannel#receive()].
+/// time, in order), so a message crosses no thread between the network and the channel's [DataChannel#receive()], or
+/// the receiver of a channel's [datagram view][DataChannel#asDatagramTransport(long)], which runs on that thread.
 /// Every other thread the transport and its association run comes from the configured
 /// [java.util.concurrent.ThreadFactory]: the association's timer, its writer, which writes the packets of the calls
 /// that wait for room in its send buffer, one per
@@ -119,7 +124,10 @@ import java.util.function.Supplier;
 /// `DATA_CHANNEL_OPEN` and `DATA_CHANNEL_ACK` messages it had no room for, in order; at most
 /// [#MAX_PENDING_ACKNOWLEDGEMENTS] acknowledgements wait, and a `DATA_CHANNEL_OPEN` beyond them is refused by
 /// resetting its stream. The delivery never waits for a channel, so a channel the application does not read fails
-/// on its own (see [DataChannel]) and never stalls the others, nor the DTLS transport's receiving thread.
+/// on its own (see [DataChannel]) and never stalls the others, nor the DTLS transport's receiving thread. A factory
+/// taken from a [ParleyRuntime] (see [SctpConfig#withRuntime(ParleyRuntime)]) starts the association's timer and
+/// writer from the runtime's [ParleyThreadRole#TIMER] role, the listener threads from [ParleyThreadRole#LISTENER] and
+/// the others, which end on their own, from [ParleyThreadRole#SHORT_LIVED].
 ///
 /// A factory may refuse a thread by returning `null`. The method that needed it then throws an
 /// [IllegalStateException], after leaving everything it started consistent, except a close, which never throws: a
@@ -128,9 +136,10 @@ import java.util.function.Supplier;
 ///
 /// @implNote This implementation runs the association on `com.github.auties00.sctp`, a pure Java port of the
 /// dcSCTP library browsers use, through its blocking socket over a one-datagram-per-call adapter of the DTLS
-/// application data. No type of that library appears in this API. The association offers the RFC 9653 zero
-/// checksum with DTLS as the alternate error detection method, since its packets always travel inside DTLS records
-/// whose authentication already catches every corruption the CRC32C would.
+/// application data. No type of that library appears in this API. By default the association offers the RFC 9653
+/// zero checksum with DTLS as the alternate error detection method, since its packets always travel inside DTLS
+/// records whose authentication already catches every corruption the CRC32C would; [SctpConfig] turns it off, and
+/// sets the implementation identity, the packet size and the stream counts the `INIT` carries.
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc9653.html RFC 9653: Zero Checksum for the Stream Control Transmission Protocol
 /// @spec https://www.rfc-editor.org/rfc/rfc8261.html RFC 8261: Datagram Transport Layer Security (DTLS) Encapsulation of SCTP Packets
@@ -155,10 +164,10 @@ public final class SctpTransport implements AutoCloseable {
     public static final long DEFAULT_REMOTE_MAX_MESSAGE_SIZE = 65536;
 
     /// The largest SCTP packet, chosen to fit an IPv6 minimum MTU after DTLS, UDP and IP headers.
-    static final int DEFAULT_MTU = 1191;
+    static final int DEFAULT_MTU = SctpConfig.DEFAULT_MTU;
 
     /// The smallest SCTP packet the transport is willing to be limited to.
-    static final int MIN_MTU = 500;
+    static final int MIN_MTU = SctpConfig.MIN_MTU;
 
     /// How long a graceful shutdown may take before [#close()] aborts the association.
     static final Duration SHUTDOWN_TIMEOUT = Duration.ofMillis(500);
@@ -270,6 +279,16 @@ public final class SctpTransport implements AutoCloseable {
     /// Whether [#pendingResets] may hold a reset; written with [#lock] held, read by the delivery without it.
     private volatile boolean resetsPending;
 
+    /// Whether a channel of the association ever switched to a datagram view; until one does, the delivery hands every
+    /// message to its channel without looking for one.
+    private volatile boolean datagramViews;
+
+    /// The channel each stream's messages go to when it has a datagram view: every stream of [#channels] that is not
+    /// in [#parked], or `null` once either changed. Cleared under [#lock] by every change, which so costs nothing
+    /// however many channels there are, and rebuilt whole by the delivery the first time it looks a view up after one;
+    /// in between, looking up the view of a message takes no lock and allocates nothing.
+    private volatile ChannelRoutes routes;
+
     /// The messages the delivery took from the association and handled; written by the delivery only.
     private volatile long dispatchedMessages;
 
@@ -303,7 +322,10 @@ public final class SctpTransport implements AutoCloseable {
     private final EventSource<SctpTransportState> stateEvents = new EventSource<>();
     private boolean starting;
     private DtlsRole role;
-    private long maxMessageSize;
+
+    /// The largest message a channel may send, `0` before a remote description set it; written under [#lock], volatile
+    /// because [#maxMessageSize()] reads it without it for every message a channel sends.
+    private volatile long maxMessageSize;
 
     /// The largest message the association was built to send, `0` before it starts; a later description may lower
     /// [#maxMessageSize] but not raise it past this.
@@ -343,10 +365,10 @@ public final class SctpTransport implements AutoCloseable {
     /// Whether the reset worker, which takes every reset in [#resetQueue] as one batch, runs; guarded by [#lock].
     private boolean resetWorkerRunning;
 
-    private SctpTransport(Supplier<DatagramTransport> lower, SctpConfig config, int announcedStreams) {
+    private SctpTransport(Supplier<DatagramTransport> lower, SctpConfig config) {
         this.lower = lower;
         this.config = config;
-        this.announcedStreams = announcedStreams;
+        this.announcedStreams = config.announcedStreams();
         this.streamLimit = STREAM_IDS;
         this.lock = new ReentrantLock();
         this.changed = lock.newCondition();
@@ -374,7 +396,7 @@ public final class SctpTransport implements AutoCloseable {
     public static SctpTransport over(DtlsTransport dtls, SctpConfig config) {
         Objects.requireNonNull(dtls, "dtls");
         Objects.requireNonNull(config, "config");
-        return new SctpTransport(dtls::applicationData, config, STREAM_IDS);
+        return new SctpTransport(dtls::applicationData, config);
     }
 
     /// Creates a transport directly over a datagram transport that already provides DTLS, such as the application
@@ -387,23 +409,9 @@ public final class SctpTransport implements AutoCloseable {
     /// @param config          the configuration
     /// @return the transport, [SctpTransportState#CONNECTING] and not started
     public static SctpTransport overDatagrams(DatagramTransport applicationData, SctpConfig config) {
-        return overDatagrams(applicationData, config, STREAM_IDS);
-    }
-
-    /// Creates a transport over a datagram transport that announces `announcedStreams` incoming and outgoing streams
-    /// instead of the 65,535 WebRTC endpoints announce, so tests can reach the stream limit.
-    ///
-    /// @param applicationData  the datagram transport
-    /// @param config           the configuration
-    /// @param announcedStreams the streams to announce, `1` to `65535`
-    /// @return the transport, [SctpTransportState#CONNECTING] and not started
-    static SctpTransport overDatagrams(DatagramTransport applicationData, SctpConfig config, int announcedStreams) {
         Objects.requireNonNull(applicationData, "applicationData");
         Objects.requireNonNull(config, "config");
-        if (announcedStreams < 1 || announcedStreams > 0xFFFF) {
-            throw new IllegalArgumentException("announcedStreams must be in 1..65535: " + announcedStreams);
-        }
-        return new SctpTransport(() -> applicationData, config, announcedStreams);
+        return new SctpTransport(() -> applicationData, config);
     }
 
     /// Establishes the association and opens the channels created so far, blocking until it is established, for a
@@ -490,8 +498,8 @@ public final class SctpTransport implements AutoCloseable {
         } finally {
             lock.unlock();
         }
-        var mtu = transport.maxDatagramSize() > 0
-                ? Math.clamp(transport.maxDatagramSize(), MIN_MTU, DEFAULT_MTU)
+        var mtu = config.mtu().isPresent() ? config.mtu().getAsInt()
+                : transport.maxDatagramSize() > 0 ? Math.clamp(transport.maxDatagramSize(), MIN_MTU, DEFAULT_MTU)
                 : DEFAULT_MTU;
         // The window bounds the bytes in flight, so its 5 MiB floor keeps throughput up whatever the message limit;
         // the association drops a message past the limit as its fragments arrive, so a small limit needs no smaller
@@ -503,7 +511,7 @@ public final class SctpTransport implements AutoCloseable {
         try {
             connected = SctpSocket.builder(channel)
                     .name("parley-sctp")
-                    .threadFactory(config.threadFactory())
+                    .threadFactory(ParleyRuntime.roleThreads(config.threadFactory(), ParleyThreadRole.TIMER))
                     .announcedMaximumIncomingStreams(announcedStreams)
                     .announcedMaximumOutgoingStreams(announcedStreams)
                     .onBufferedAmountLow(this::onBufferedAmountLow)
@@ -518,7 +526,10 @@ public final class SctpTransport implements AutoCloseable {
                     .maxTransmissionUnit(mtu)
                     .partialReliability(true)
                     .messageInterleaving(config.messageInterleaving())
-                    .zeroChecksumMethod(ZeroChecksumMethod.LOWER_LAYER_DTLS)
+                    .zeroChecksumMethod(config.zeroChecksum() ? ZeroChecksumMethod.LOWER_LAYER_DTLS
+                            : ZeroChecksumMethod.NONE)
+                    .implementation(SctpImplementation.of(config.identity().name(),
+                            config.identity().cookieSignature()))
                     // No number of retransmissions or missed heartbeats ends the association, as in browsers: a
                     // path that returns, by itself or through an ICE restart, finds its channels open
                     .maxRetransmissions(Integer.MAX_VALUE)
@@ -579,6 +590,7 @@ public final class SctpTransport implements AutoCloseable {
                 channels.put(assigned, created);
                 toOpen.add(created);
             }
+            routes = null;
             clearPendingLocked();
             toReset = new ArrayList<>();
             for (var streamId : deferredResets) {
@@ -732,6 +744,7 @@ public final class SctpTransport implements AutoCloseable {
                 removeChannelLocked(id, closed);
             }
             channels.put(id, channel);
+            routes = null;
             var early = takeUnclaimedLocked(id);
             if (early != null) {
                 channel.deliver(early.messages);
@@ -806,12 +819,8 @@ public final class SctpTransport implements AutoCloseable {
     ///
     /// @spec https://www.w3.org/TR/webrtc/#sctp-transport-update-mms WebRTC: Real-Time Communication in Browsers, update the data max message size
     public long maxMessageSize() {
-        lock.lock();
-        try {
-            return maxMessageSize == 0 ? effectiveMaxMessageSize(DEFAULT_REMOTE_MAX_MESSAGE_SIZE) : maxMessageSize;
-        } finally {
-            lock.unlock();
-        }
+        var max = maxMessageSize;
+        return max == 0 ? effectiveMaxMessageSize(DEFAULT_REMOTE_MAX_MESSAGE_SIZE) : max;
     }
 
     /// {@return the largest message a channel may send under the peer's `a=max-message-size` of `remoteMax` (`0` for
@@ -836,9 +845,13 @@ public final class SctpTransport implements AutoCloseable {
         }
     }
 
-    /// {@return the messages dropped because they arrived with a payload protocol identifier no data channel accepts:
-    /// an unknown one, or one of the deprecated partial-message identifiers 52 and 54, which RFC 8831 section 6.6
-    /// replaced by the explicit EOR mode}
+    /// {@return the messages dropped because they arrived for a pulled channel with a payload protocol identifier it
+    /// does not accept: an unknown one, or one of the deprecated partial-message identifiers 52 and 54, which RFC 8831
+    /// section 6.6 replaced by the explicit EOR mode}
+    ///
+    /// Such a message for a stream whose channel does not exist yet is kept, as any other is, for a channel that may
+    /// take it through its [datagram view][DataChannel#asDatagramTransport(long)]; a pulled channel that claims it
+    /// drops it and counts it in [DataChannelStatistics#messagesDropped()].
     ///
     /// @spec https://www.rfc-editor.org/rfc/rfc8831.html RFC 8831: WebRTC Data Channels
     public long refusedMessages() {
@@ -1043,6 +1056,7 @@ public final class SctpTransport implements AutoCloseable {
             }
             parked.clear();
             channels.clear();
+            routes = null;
             peerChannelMetadata.clear();
             peerChannelMetadataTotal = 0;
             clearPendingLocked();
@@ -1487,11 +1501,12 @@ public final class SctpTransport implements AutoCloseable {
         }
     }
 
-    /// Starts a thread of the configured factory that runs `task` with the association's diagnostic context.
+    /// Starts a thread of the configured factory, or of its runtime's [ParleyThreadRole#SHORT_LIVED] role, that runs
+    /// `task` with the association's diagnostic context.
     ///
     /// @throws IllegalStateException if the factory refuses to create the thread
     private void startThread(Runnable task) {
-        logContext.start(config.threadFactory(), task);
+        logContext.start(ParleyRuntime.roleThreads(config.threadFactory(), ParleyThreadRole.SHORT_LIVED), task);
     }
 
     /// A reset of one outgoing stream waiting for the reset worker.
@@ -1605,6 +1620,7 @@ public final class SctpTransport implements AutoCloseable {
                     // It stays parked until openParked has delivered its messages, so those that arrive meanwhile
                     // queue behind them
                     channels.put(streamId, next.channel);
+                    routes = null;
                 } else {
                     next = null;
                 }
@@ -1640,6 +1656,7 @@ public final class SctpTransport implements AutoCloseable {
                 }
                 if (next.messages.isEmpty()) {
                     parked.remove(streamId);
+                    routes = null;
                     break;
                 }
                 queued = new ArrayList<>(next.messages);
@@ -2020,10 +2037,13 @@ public final class SctpTransport implements AutoCloseable {
         /// The association whose messages this takes.
         private final SctpSocket current = socket;
 
+        /// The adapter that pushes the association's datagrams, whose last arrival time each message takes.
+        private final DatagramChannelAdapter source = adapter;
+
         @Override
         public void onMessage(Message message) {
             try {
-                handleMessage(current, message);
+                handleMessage(current, message, source.arrivalNanos());
             } catch (RuntimeException exception) {
                 LOGGER.log(System.Logger.Level.ERROR, "SCTP message delivery failed", exception);
                 closeReason = "the message delivery failed: " + exception;
@@ -2066,7 +2086,7 @@ public final class SctpTransport implements AutoCloseable {
 
     /// Hands one message of the association to its channel, or to the DCEP handler, or keeps it for a stream without a
     /// channel yet.
-    private void handleMessage(SctpSocket current, Message message) {
+    private void handleMessage(SctpSocket current, Message message, long arrivalNanos) {
         var streamId = message.streamId().value();
         var ppid = message.payloadProtocol().value();
         var payload = message.payload();
@@ -2074,38 +2094,113 @@ public final class SctpTransport implements AutoCloseable {
             handleControl(current, streamId, payload);
             return;
         }
-        var decoded = decode(ppid, payload);
-        if (decoded.isEmpty()) {
-            LOGGER.log(System.Logger.Level.DEBUG, "Refusing a message with PPID {0} on stream {1}", ppid, streamId);
-            lock.lock();
-            try {
-                refusedMessages++;
-            } finally {
-                lock.unlock();
+        if (datagramViews) {
+            var view = datagramViewOf(streamId);
+            if (view != null) {
+                view.deliver(ppid, payload, arrivalNanos);
+                return;
             }
-            return;
         }
+        var decoded = decode(ppid, payload, arrivalNanos);
         DataChannel channel;
         lock.lock();
         try {
             var waiting = parked.isEmpty() ? null : parked.get(streamId);
+            // A message no pulled channel accepts is kept all the same for a stream whose channel is still to come,
+            // which may take it through a datagram view
             if (waiting != null && !waiting.reset) {
-                keepParkedLocked(waiting, decoded.get());
+                keepParkedLocked(waiting, decoded);
                 return;
             }
             channel = channels.get(streamId);
             // A channel whose stream the peer reset receives nothing more: what follows is for the stream's next
             // channel
             if (channel == null || waiting != null || channel.remoteResetSeen()) {
-                keepUnclaimedLocked(streamId, decoded.get());
+                keepUnclaimedLocked(streamId, decoded);
+                return;
+            }
+            if (decoded.foreign() && channel.datagramView() == null) {
+                refusedMessages++;
+                LOGGER.log(System.Logger.Level.DEBUG, "Refusing a message with PPID {0} on stream {1}", ppid,
+                        streamId);
                 return;
             }
         } finally {
             lock.unlock();
         }
         // Only a message joining a channel makes room: the kept ones stay within the budget or are dropped
-        makeRoom(decoded.get().cost());
-        channel.deliver(List.of(decoded.get()));
+        makeRoom(decoded.cost());
+        channel.deliver(List.of(decoded));
+    }
+
+    /// {@return the datagram view of the channel that holds `streamId` and receives on it, or `null` when the stream has
+    /// no such channel or its channel is pulled}: a message for a channel waiting for its stream, or for one the peer
+    /// reset, takes the path of every other message. Runs on the delivery only.
+    ///
+    /// @param streamId the stream a message arrived on
+    private DataChannelDatagramTransport datagramViewOf(int streamId) {
+        var current = routes;
+        if (current == null) {
+            lock.lock();
+            try {
+                current = routes;
+                if (current == null) {
+                    current = routesLocked();
+                    routes = current;
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+        var channel = current.channelOf(streamId);
+        return channel == null || channel.remoteResetSeen() ? null : channel.datagramView();
+    }
+
+    /// {@return the routes of [#channels] and [#parked] as they are}; the caller holds [#lock]
+    private ChannelRoutes routesLocked() {
+        var count = 0;
+        for (var streamId : channels.keySet()) {
+            if (!parked.containsKey(streamId)) {
+                count++;
+            }
+        }
+        if (count == 0) {
+            return ChannelRoutes.EMPTY;
+        }
+        var streams = new int[count];
+        var index = 0;
+        for (var streamId : channels.keySet()) {
+            if (!parked.containsKey(streamId)) {
+                streams[index++] = streamId;
+            }
+        }
+        Arrays.sort(streams);
+        var targets = new DataChannel[count];
+        for (var at = 0; at < count; at++) {
+            targets[at] = channels.get(streams[at]);
+        }
+        return new ChannelRoutes(streams, targets);
+    }
+
+    /// An immutable map from stream id to channel, searched without a lock.
+    ///
+    /// @param streams  the stream ids, sorted
+    /// @param channels the channel of each stream id, at the same index
+    private record ChannelRoutes(int[] streams, DataChannel[] channels) {
+        /// The map without a stream.
+        static final ChannelRoutes EMPTY = new ChannelRoutes(new int[0], new DataChannel[0]);
+
+        /// {@return the channel of `streamId`, or `null` when the map has none}
+        DataChannel channelOf(int streamId) {
+            var index = Arrays.binarySearch(streams, streamId);
+            return index < 0 ? null : channels[index];
+        }
+    }
+
+    /// Records that a channel of the association switched to a datagram view, so the delivery looks for views from now
+    /// on.
+    void onDatagramView() {
+        datagramViews = true;
     }
 
     /// Makes room in the receive budget for a message of `bytes` about to join a channel: while it would not fit,
@@ -2346,12 +2441,14 @@ public final class SctpTransport implements AutoCloseable {
                 if (waits) {
                     var waiting = new Parked(channel);
                     parked.put(streamId, waiting);
+                    routes = null;
                     for (var message : early) {
                         keepParkedLocked(waiting, message);
                     }
                     return;
                 }
                 channels.put(streamId, channel);
+                routes = null;
             }
         } finally {
             lock.unlock();
@@ -2406,6 +2503,7 @@ public final class SctpTransport implements AutoCloseable {
     /// [#MAX_PEER_CHANNEL_METADATA] if the peer opened it; the caller holds [#lock].
     private void removeChannelLocked(int streamId, DataChannel channel) {
         channels.remove(streamId);
+        routes = null;
         idFreedLocked(streamId);
         var metadata = peerChannelMetadata.remove(channel);
         if (metadata != null) {
@@ -2698,36 +2796,37 @@ public final class SctpTransport implements AutoCloseable {
     private record PendingReset(long position, List<Integer> streams) {
     }
 
-    /// {@return the message a payload carries, with its size on the wire, or empty for a payload protocol identifier no
-    /// data channel accepts}; called by the delivery only, since a text message is decoded through [#textScratch].
-    /// A binary message keeps the payload itself and a text message copies it once, into its string.
+    /// {@return the message a payload carries, with its size on the wire}; called by the delivery only, since a text
+    /// message is decoded through [#textScratch]. A binary message keeps the payload itself and a text message copies
+    /// it once, into its string.
     ///
-    /// The deprecated partial identifiers 52 and 54 are refused: each such message is a fragment of a larger one,
-    /// which a channel would deliver as a whole message of its own.
+    /// A payload protocol identifier no data channel accepts gives a [foreign][ReceivedMessage#foreign()] message
+    /// holding the payload as binary, which only a datagram view of that identifier takes; a pulled channel refuses
+    /// it. Among them are the deprecated partial identifiers 52 and 54: each such message is a fragment of a larger
+    /// one, which a pulled channel would deliver as a whole message of its own.
     ///
-    /// @param payload the payload, a read-only buffer the association hands over and never writes to again
+    /// @param ppid         the payload protocol identifier, any but `50`
+    /// @param payload      the payload, a read-only buffer the association hands over and never writes to again
+    /// @param arrivalNanos the arrival time of the datagram that completed the message
     /// @spec https://www.rfc-editor.org/rfc/rfc8831.html RFC 8831: WebRTC Data Channels
-    Optional<ReceivedMessage> decode(long ppid, ByteBuffer payload) {
+    ReceivedMessage decode(long ppid, ByteBuffer payload, long arrivalNanos) {
         var size = payload.remaining();
         if (ppid == PayloadProtocol.STRING) {
             // A read-only buffer gives no access to its array, so the bytes go through a buffer kept for the next
             // message and only the string's own copy is allocated
             var bytes = size <= MAX_TEXT_SCRATCH ? textScratch(size) : new byte[size];
             payload.get(payload.position(), bytes, 0, size);
-            return Optional.of(new ReceivedMessage(
-                    new DataChannelMessage.Text(new String(bytes, 0, size, StandardCharsets.UTF_8)), size));
-        }
-        if (ppid == PayloadProtocol.BINARY) {
-            // The association hands the payload over, so the message keeps it rather than a copy
-            return Optional.of(new ReceivedMessage(DataChannelMessage.Binary.adopt(payload), size));
+            return new ReceivedMessage(new DataChannelMessage.Text(new String(bytes, 0, size, StandardCharsets.UTF_8)),
+                    size, ppid, arrivalNanos);
         }
         if (ppid == PayloadProtocol.STRING_EMPTY) {
-            return Optional.of(new ReceivedMessage(new DataChannelMessage.Text(""), 0));
+            return new ReceivedMessage(new DataChannelMessage.Text(""), 0, ppid, arrivalNanos);
         }
         if (ppid == PayloadProtocol.BINARY_EMPTY) {
-            return Optional.of(new ReceivedMessage(new DataChannelMessage.Binary(ByteBuffer.allocate(0)), 0));
+            return new ReceivedMessage(new DataChannelMessage.Binary(ByteBuffer.allocate(0)), 0, ppid, arrivalNanos);
         }
-        return Optional.empty();
+        // The association hands the payload over, so the message keeps it rather than a copy
+        return new ReceivedMessage(DataChannelMessage.Binary.adopt(payload), size, ppid, arrivalNanos);
     }
 
     /// {@return the bytes the delivery's reused text buffer holds, at most [#MAX_TEXT_SCRATCH]}

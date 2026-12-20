@@ -7,6 +7,7 @@ import com.github.auties00.parley.event.EventSource;
 import com.github.auties00.parley.event.EventStream;
 import com.github.auties00.parley.event.Subscription;
 import com.github.auties00.parley.media.Priority;
+import com.github.auties00.parley.net.DatagramTransport;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.io.IOException;
@@ -59,6 +60,12 @@ import java.util.function.Consumer;
 /// from [#receive()] itself: once it took the messages received before the loss, the channel throws a
 /// [DataChannelReceiveOverflowException] instead of the [ClosedChannelException] of a clean end, and
 /// [DataChannelStatistics#messagesDropped()] counts what was lost.
+///
+/// # Datagram view
+///
+/// [#asDatagramTransport(long)] turns the channel from pulled to pushed: from then on its messages go to the receiver of
+/// the returned [DataChannelDatagramTransport] as they arrive, on the association's delivery thread, and
+/// [#receive()] no longer applies. A channel is one or the other, and the switch is for the rest of its life.
 ///
 /// # Lifecycle
 ///
@@ -161,6 +168,17 @@ public final class DataChannel implements AutoCloseable {
     /// is under way the drained position read is behind the real one, never ahead of it.
     private long streamBytesQueued;
 
+    /// An upper bound of the stream's buffered amount, so a send that finds room under it reads nothing from the
+    /// association, whose lock the association's own threads contend for on every packet: set to the amount each time
+    /// it is read, and raised by every byte this side queues on the stream as [#streamBytesQueued] is. The amount
+    /// otherwise falls as the queue drains, so the bound stays above it; a message still between the association
+    /// taking it and being counted is in [#sendingBytes], which every use of the bound adds. A control message joins
+    /// it once [#onControlQueued(int)] records it, while the channel is still opening, and an association that rewinds
+    /// a partly sent message raises the amount by the part it takes back; until the amount is next read the bound may
+    /// then trail it by that much, which the channel's send limit then admits on top of it. Unknown, and so above every
+    /// limit, until the amount is first read.
+    private long streamBufferedBound = UNKNOWN_STREAM_BUFFERED;
+
     /// The ranges of the stream's queue the W3C `bufferedAmount` does not count, in queue order, as positions in
     /// [#streamBytesQueued]: this side's DCEP message, which `bufferedAmount` leaves out, and the placeholder byte of
     /// each empty message, since SCTP cannot carry an empty one but `bufferedAmount` counts it as the `0` bytes it
@@ -173,6 +191,10 @@ public final class DataChannel implements AutoCloseable {
     /// The buffered amount when the channel closed, which [#bufferedAmount()] reports from then on: the stream id may
     /// be another channel's once the channel is closed, and the W3C `bufferedAmount` does not reset at close.
     private long closedBufferedAmount;
+
+    /// The datagram view messages are pushed to, `null` while the channel is pulled with [#receive()]; written under
+    /// [#lock], volatile because the association reads it without it for every message it delivers.
+    private volatile DataChannelDatagramTransport datagramView;
 
     /// The sends between their state check and the association taking their message; the reset that closes the
     /// stream waits for none to be left ([#awaitNoSends()]), so no message joins the stream once its reset is under
@@ -290,7 +312,7 @@ public final class DataChannel implements AutoCloseable {
     public void send(String text) throws IOException {
         Objects.requireNonNull(text, "text");
         var size = UsvString.utf8Length(text);
-        var slot = beginSend(size, false);
+        var slot = beginSend(size, false, false);
         var sent = -1;
         try {
             transmitNow(slot, encode(text, size));
@@ -314,7 +336,7 @@ public final class DataChannel implements AutoCloseable {
     public void send(ByteBuffer binary) throws IOException {
         Objects.requireNonNull(binary, "binary");
         var size = binary.remaining();
-        var slot = beginSend(size, false);
+        var slot = beginSend(size, false, false);
         var sent = -1;
         try {
             transmitNow(slot, encode(binary));
@@ -337,7 +359,7 @@ public final class DataChannel implements AutoCloseable {
     public void send(DataChannelMessage message) throws IOException {
         Objects.requireNonNull(message, "message");
         var size = message.sizeBytes();
-        var slot = beginSend(size, false);
+        var slot = beginSend(size, false, false);
         var sent = -1;
         try {
             transmitNow(slot, encode(message, size));
@@ -368,7 +390,7 @@ public final class DataChannel implements AutoCloseable {
         var deadline = System.nanoTime() + nanos(timeout);
         Encoded encoded = null;
         while (true) {
-            var slot = beginSend(size, true);
+            var slot = beginSend(size, true, false);
             var remaining = Math.max(0, deadline - System.nanoTime());
             if ((slot & NO_ROOM) == 0) {
                 var sent = -1;
@@ -447,10 +469,12 @@ public final class DataChannel implements AutoCloseable {
     /// @throws ClosedChannelException              if the channel is closed and every message received before was
     ///                                             taken; when the channel closed on a failure, the failure
     ///                                             [DataChannelEvent.Failed] carried is the cause
+    /// @throws IllegalStateException               if the channel delivers through its datagram view
     /// @throws InterruptedException                if the thread is interrupted while waiting
     public DataChannelMessage receive() throws IOException, InterruptedException {
         lock.lock();
         try {
+            requirePulledLocked();
             while (inbox.isEmpty()) {
                 if (state == DataChannelState.CLOSED || receiveLoss != null) {
                     throw endOfStreamLocked();
@@ -476,11 +500,13 @@ public final class DataChannel implements AutoCloseable {
     /// @throws ClosedChannelException              if the channel is closed and every message received before was
     ///                                             taken; when the channel closed on a failure, the failure
     ///                                             [DataChannelEvent.Failed] carried is the cause
+    /// @throws IllegalStateException               if the channel delivers through its datagram view
     /// @throws InterruptedException                if the thread is interrupted while waiting
     public Optional<DataChannelMessage> receive(Duration timeout) throws IOException, InterruptedException {
         var remaining = nanos(timeout);
         lock.lock();
         try {
+            requirePulledLocked();
             while (inbox.isEmpty()) {
                 if (state == DataChannelState.CLOSED || receiveLoss != null) {
                     throw endOfStreamLocked();
@@ -493,6 +519,116 @@ public final class DataChannel implements AutoCloseable {
             return Optional.of(takeLocked());
         } finally {
             lock.unlock();
+        }
+    }
+
+    /// Switches the channel to push delivery and returns its view as a [DatagramTransport]: from now on every message
+    /// the channel receives goes to the view's receiver as it arrives, and each datagram sent on the view is one
+    /// message carrying `ppid`.
+    ///
+    /// The switch is for the rest of the channel's life: [#receive()] throws from then on, and the messages received
+    /// before the switch and not taken yet are discarded and counted in [DataChannelStatistics#messagesDropped()].
+    /// Calling this method again with the same identifier returns the same view.
+    ///
+    /// @param ppid the payload protocol identifier of the messages the view sends and receives, `0` to `0xFFFFFFFF`
+    ///             (`53` for binary), as [DataChannelDatagramTransport#payloadProtocol()] returns it; any but `50`,
+    ///             which the data channel establishment protocol uses
+    /// @return the view
+    /// @throws IllegalArgumentException if `ppid` is `50` or outside `0` to `0xFFFFFFFF`
+    /// @throws IllegalStateException    if the channel already has a view with another identifier
+    /// @spec https://www.rfc-editor.org/rfc/rfc8831.html#section-8 RFC 8831: WebRTC Data Channels, IANA Considerations
+    public DataChannelDatagramTransport asDatagramTransport(long ppid) {
+        if (ppid < 0 || ppid > 0xFFFFFFFFL) {
+            throw new IllegalArgumentException("not a payload protocol identifier: " + ppid);
+        }
+        var identifier = ppid;
+        if (identifier == PayloadProtocol.DCEP) {
+            throw new IllegalArgumentException("payload protocol identifier 50 belongs to the data channel "
+                    + "establishment protocol");
+        }
+        lock.lock();
+        try {
+            var current = datagramView;
+            if (current != null) {
+                if (current.payloadProtocol() != identifier) {
+                    throw new IllegalStateException("data channel " + label + " already has a datagram view for "
+                            + "payload protocol identifier " + current.payloadProtocol());
+                }
+                return current;
+            }
+            var view = new DataChannelDatagramTransport(this, identifier);
+            if (!inbox.isEmpty()) {
+                messagesDropped += inbox.size();
+                transport.onReceiveTaken(inboxBytes);
+                inbox.clear();
+                inboxBytes = 0;
+                releaseIfDoneLocked();
+            }
+            datagramView = view;
+            transport.onDatagramView();
+            changed.signalAll();
+            return view;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /// {@return the channel's datagram view, or `null` while it is pulled}; read without [#lock]
+    DataChannelDatagramTransport datagramView() {
+        return datagramView;
+    }
+
+    /// {@return whether the channel is [DataChannelState#CLOSED]}; read without [#lock]
+    boolean isClosed() {
+        return state == DataChannelState.CLOSED;
+    }
+
+    /// Throws when the channel delivers through its datagram view; the caller holds [#lock].
+    private void requirePulledLocked() {
+        if (datagramView != null) {
+            throw new IllegalStateException("data channel " + label + " delivers through its datagram view");
+        }
+    }
+
+    /// Sends one datagram of the channel's view without blocking and without throwing on a full buffer.
+    ///
+    /// @param datagram the datagram, its remaining bytes copied; its position is not changed
+    /// @param ppid     the payload protocol identifier
+    /// @return whether the association took the message; `false` when a send buffer had no room or the channel is
+    ///         still [DataChannelState#CONNECTING]
+    /// @throws ClosedChannelException   if the channel is [DataChannelState#CLOSING] or [DataChannelState#CLOSED]
+    /// @throws IllegalArgumentException if the datagram is empty or larger than [#maxMessageSize()]
+    /// @throws IOException              if the association refuses the message or fails
+    boolean sendDatagram(ByteBuffer datagram, long ppid) throws IOException {
+        var size = datagram.remaining();
+        if (size == 0) {
+            throw new IllegalArgumentException("SCTP cannot carry an empty datagram");
+        }
+        var slot = beginSend(size, true, true);
+        if ((slot & NO_ROOM) != 0) {
+            return false;
+        }
+        var sent = -1;
+        try {
+            var copy = new byte[size];
+            datagram.get(datagram.position(), copy);
+            boolean accepted;
+            try {
+                accepted = transport.trySendMessage((int) slot, ppid, ByteBuffer.wrap(copy), (slot & ORDERED) != 0,
+                        init, 0);
+            } catch (SctpTransportException exception) {
+                throw closedIfStopped(exception);
+            } catch (InterruptedException exception) {
+                // Never thrown without a wait; keep the interrupt for the caller
+                Thread.currentThread().interrupt();
+                throw new java.io.InterruptedIOException("interrupted while sending");
+            }
+            if (accepted) {
+                sent = size;
+            }
+            return accepted;
+        } finally {
+            endSend(size, sent);
         }
     }
 
@@ -776,6 +912,9 @@ public final class DataChannel implements AutoCloseable {
     void assignId(int streamId) {
         lock.lock();
         try {
+            if (id != streamId) {
+                streamBufferedBound = UNKNOWN_STREAM_BUFFERED;
+            }
             id = streamId;
         } finally {
             lock.unlock();
@@ -856,17 +995,22 @@ public final class DataChannel implements AutoCloseable {
     }
 
     /// Queues received messages, never blocking: a message that would take the inbox past its bound is dropped, and
-    /// the channel fails with a [DataChannelReceiveOverflowException] and closes.
+    /// the channel fails with a [DataChannelReceiveOverflowException] and closes, and a
+    /// [foreign][ReceivedMessage#foreign()] one is dropped. A channel with a datagram view hands them to the view
+    /// instead.
     ///
     /// @param messages the messages with their sizes, in arrival order
     void deliver(List<ReceivedMessage> messages) {
         var overflow = false;
         var queued = 0L;
+        DataChannelDatagramTransport view;
         lock.lock();
         try {
             acknowledged = true;
-            for (var message : messages) {
-                if (state == DataChannelState.CLOSED || overflow || discardIncoming) {
+            // Read under the lock, which the switch to a view holds, so no message joins the inbox after the switch
+            view = datagramView;
+            for (var message : view != null ? List.<ReceivedMessage>of() : messages) {
+                if (state == DataChannelState.CLOSED || overflow || discardIncoming || message.foreign()) {
                     messagesDropped++;
                     continue;
                 }
@@ -894,6 +1038,12 @@ public final class DataChannel implements AutoCloseable {
             changed.signalAll();
         } finally {
             lock.unlock();
+        }
+        if (view != null) {
+            for (var message : messages) {
+                view.deliverDecoded(message);
+            }
+            return;
         }
         if (overflow) {
             startClosing(true);
@@ -1152,12 +1302,16 @@ public final class DataChannel implements AutoCloseable {
         };
     }
 
-    /// The bit of a [#beginSend(int, boolean)] result set when the message goes ordered.
+    /// The bit of a [#beginSend(int, boolean, boolean)] result set when the message goes ordered.
     private static final long ORDERED = 1L << 32;
 
-    /// The bit of a [#beginSend(int, boolean)] result set when the stream's send buffer has no room for the message
+    /// The bit of a [#beginSend(int, boolean, boolean)] result set when the stream's send buffer has no room for the message
     /// yet, so no send started.
     private static final long NO_ROOM = 1L << 33;
+
+    /// The [#streamBufferedBound] before the stream's buffered amount was first read: above every send bound and
+    /// threshold, yet far enough from overflow that a message size and the [#sendingBytes] can be added to it.
+    private static final long UNKNOWN_STREAM_BUFFERED = Long.MAX_VALUE / 4;
 
     /// Starts a send of a message of `size` bytes on an open channel, before the message is encoded, so a send that
     /// fails copies nothing. A started send is counted in [#activeSends] until [#endSend(int, int)], which the caller
@@ -1168,11 +1322,14 @@ public final class DataChannel implements AutoCloseable {
     /// unordered one until the peer is known to have the channel, so the message cannot overtake the
     /// `DATA_CHANNEL_OPEN`. User data is recorded as queued before it joins the buffer, so the fall that follows is
     /// never missed, and only when it takes the [#bufferedAmount()] above the threshold: an empty message never
-    /// does.
+    /// does. The stream's buffered amount is read from the association only when [#streamBufferedBound] cannot settle
+    /// the room or the rise alone, so a channel sending well below its bounds takes no lock of the association.
     ///
     /// @param size the message size, as [#bufferedAmount()] counts it
-    /// @param wait whether the caller waits for room: a buffer without room then gives [#NO_ROOM] instead of an
-    ///             exception
+    /// @param wait     whether the caller waits for room: a buffer without room then gives [#NO_ROOM] instead of an
+    ///                 exception
+    /// @param datagram whether the send is a datagram of the view, for which a channel still
+    ///                 [DataChannelState#CONNECTING] gives [#NO_ROOM] too, as a path not yet up drops a datagram
     /// @return the stream id in the low 32 bits, plus [#ORDERED] when the message goes ordered, or plus [#NO_ROOM]
     ///         when no send started
     /// @throws ClosedChannelException         if the channel is [DataChannelState#CLOSING] or
@@ -1180,19 +1337,25 @@ public final class DataChannel implements AutoCloseable {
     ///                                        time, is an I/O condition the caller handles as it does for
     ///                                        [#receive()]
     /// @throws IllegalStateException          if the channel is [DataChannelState#CONNECTING], which only a caller
-    ///                                        that did not wait for the channel to open sees
+    ///                                        that did not wait for the channel to open sees, unless `datagram`
     /// @throws IllegalArgumentException       if the message is larger than [#maxMessageSize()]
     /// @throws DataChannelBufferFullException unless `wait`, if the buffer has no room for the message
     ///
     /// @spec https://www.rfc-editor.org/rfc/rfc8832.html RFC 8832: WebRTC Data Channel Establishment Protocol
-    private long beginSend(int size, boolean wait) throws ClosedChannelException, DataChannelBufferFullException {
+    private long beginSend(int size, boolean wait, boolean datagram)
+            throws ClosedChannelException, DataChannelBufferFullException {
         var max = transport.maxMessageSize();
         lock.lock();
         try {
             switch (state) {
                 case OPEN -> {
                 }
-                case CONNECTING -> throw new IllegalStateException("data channel " + label + " is not open yet");
+                case CONNECTING -> {
+                    if (datagram) {
+                        return NO_ROOM;
+                    }
+                    throw new IllegalStateException("data channel " + label + " is not open yet");
+                }
                 case CLOSING, CLOSED -> throw new ClosedChannelException();
             }
             if (size > max) {
@@ -1201,17 +1364,29 @@ public final class DataChannel implements AutoCloseable {
             }
             // The transport's maximum message size is never more than a channel's send buffer
             assert size <= maxBufferedAmount : size + " > " + maxBufferedAmount;
-            var buffered = userBufferedAmountLocked(id);
-            if (buffered + size > maxBufferedAmount) {
-                if (wait) {
-                    return NO_ROOM | id;
+            var bound = streamBufferedBound + sendingBytes + size;
+            var buffered = -1L;
+            if (bound > maxBufferedAmount) {
+                buffered = userBufferedAmountLocked(id);
+                if (buffered + size > maxBufferedAmount) {
+                    if (wait) {
+                        return NO_ROOM | id;
+                    }
+                    throw new DataChannelBufferFullException("data channel " + label + " has " + buffered
+                            + " bytes buffered; another " + size + " would pass its limit of " + maxBufferedAmount);
                 }
-                throw new DataChannelBufferFullException("data channel " + label + " has " + buffered
-                        + " bytes buffered; another " + size + " would pass its limit of " + maxBufferedAmount);
             }
-            if (buffered + sendingBytes + size > bufferedAmountLowThreshold) {
-                // Recorded before the message joins the queue, so the fall that follows is never missed
-                if (!aboveThreshold) {
+            // Recorded before the message joins the queue, so the fall that follows is never missed; the amount is
+            // never negative, so the sends alone may settle the rise, and the bound may settle its absence
+            if (!aboveThreshold && bound > bufferedAmountLowThreshold) {
+                var rises = sendingBytes + size > bufferedAmountLowThreshold;
+                if (!rises) {
+                    if (buffered < 0) {
+                        buffered = userBufferedAmountLocked(id);
+                    }
+                    rises = buffered + sendingBytes + size > bufferedAmountLowThreshold;
+                }
+                if (rises) {
                     aboveThreshold = true;
                     riseOnlySending = true;
                 }
@@ -1224,13 +1399,13 @@ public final class DataChannel implements AutoCloseable {
         }
     }
 
-    /// Ends a send started by [#beginSend(int, boolean)], counting the message when it was sent, and wakes a reset
+    /// Ends a send started by [#beginSend(int, boolean, boolean)], counting the message when it was sent, and wakes a reset
     /// waiting in [#awaitNoSends()]. A send that gave up takes back the rise above the threshold that only unsent
     /// messages recorded, so no [DataChannelEvent.BufferedAmountLow] follows for it. A sent message is in the
     /// stream's send queue behind any control message queued before it; an empty one is the placeholder byte
     /// [#bufferedAmount()] leaves out.
     ///
-    /// @param size the message size passed to [#beginSend(int, boolean)]
+    /// @param size the message size passed to [#beginSend(int, boolean, boolean)]
     /// @param sent the size of the sent message, or `-1` when the send gave up
     private void endSend(int size, int sent) {
         var placeholder = false;
@@ -1254,6 +1429,7 @@ public final class DataChannel implements AutoCloseable {
                         placeholder = true;
                     } else {
                         streamBytesQueued += sent;
+                        streamBufferedBound += sent;
                     }
                 }
             }
@@ -1296,9 +1472,9 @@ public final class DataChannel implements AutoCloseable {
     }
 
     /// Hands an encoded message to the association without waiting, for a send started by
-    /// [#beginSend(int, boolean)].
+    /// [#beginSend(int, boolean, boolean)].
     ///
-    /// @param slot    the result of [#beginSend(int, boolean)]
+    /// @param slot    the result of [#beginSend(int, boolean, boolean)]
     /// @param encoded the message
     /// @throws DataChannelBufferFullException if the association's send buffer is full
     /// @throws IOException                    if the association refuses the message or fails
@@ -1342,6 +1518,7 @@ public final class DataChannel implements AutoCloseable {
         uncounted.addLast(new UncountedRange(streamBytesQueued, bytes));
         uncountedBytes += bytes;
         streamBytesQueued += bytes;
+        streamBufferedBound += bytes;
     }
 
     /// {@return the user data waiting in the stream's send queue: its buffered bytes less what is left of the DCEP
@@ -1355,6 +1532,7 @@ public final class DataChannel implements AutoCloseable {
     /// @param streamId the channel's stream
     private long userBufferedAmountLocked(int streamId) {
         var buffered = transport.bufferedAmount(streamId);
+        streamBufferedBound = buffered;
         return Math.max(0, buffered - uncountedWaitingLocked(buffered));
     }
 
@@ -1434,6 +1612,10 @@ public final class DataChannel implements AutoCloseable {
     void onBufferedAmountLow() {
         if (!raiseBufferedAmountLowIfLow(false)) {
             rearmBufferedAmountLow();
+        }
+        var view = datagramView;
+        if (view != null) {
+            view.onBufferedAmountLow();
         }
     }
 

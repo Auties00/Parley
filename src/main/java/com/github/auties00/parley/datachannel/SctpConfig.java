@@ -1,6 +1,11 @@
 package com.github.auties00.parley.datachannel;
 
+import com.github.auties00.parley.net.DatagramTransport;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
+
 import java.util.Objects;
+import java.util.OptionalInt;
 import java.util.concurrent.ThreadFactory;
 import java.util.function.BiConsumer;
 
@@ -40,12 +45,28 @@ import java.util.function.BiConsumer;
 ///                                with the channel's lock held, so it must neither block nor call back into the
 ///                                channel (a `PeerConnection` instead calls the listener of its configuration on a
 ///                                thread of its own, where it may do both)
+/// @param identity                the implementation the association declares in its state cookies (see
+///                                [SctpIdentity])
+/// @param zeroChecksum            whether to offer the RFC 9653 zero checksum with DTLS as the alternate error
+///                                detection method; it is used when the peer offers it too, and then the packets
+///                                carry no CRC32C, whose job the DTLS record authentication does. Turn it off over a
+///                                lower layer that does not authenticate every packet, or to send an `INIT` without
+///                                the parameter
+/// @param mtu                     the largest SCTP packet the association sends, in bytes, from [#MIN_MTU] to
+///                                `65535`; empty to take the transport's [DatagramTransport#maxDatagramSize()],
+///                                kept between [#MIN_MTU] and [#DEFAULT_MTU]. A value above what the transport
+///                                below carries makes the association lose every packet that large
+/// @param announcedStreams        the incoming and outgoing streams the association announces in its `INIT`, `1` to
+///                                `65535`; a channel's stream id must stay below the number both sides announce
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc8841.html RFC 8841: Session Description Protocol (SDP) Offer/Answer Procedures for Stream Control Transmission Protocol (SCTP) over Datagram Transport Layer Security (DTLS) Transport
+/// @spec https://www.rfc-editor.org/rfc/rfc9653.html RFC 9653: Zero Checksum for the Stream Control Transmission Protocol
+/// @spec https://www.rfc-editor.org/rfc/rfc9260.html RFC 9260: Stream Control Transmission Protocol
 /// @spec https://www.rfc-editor.org/rfc/rfc8260.html RFC 8260: Stream Schedulers and User Message Interleaving for the Stream Control Transmission Protocol
 public record SctpConfig(int localPort, long maxMessageSize, int maxSendBufferSize, long maxReceiveBufferedBytes,
                          long maxReceiveBufferedBytesTotal, boolean messageInterleaving, ThreadFactory threadFactory, long maxBufferedAmount,
-                         BiConsumer<? super DataChannel, ? super DataChannelEvent> channelEventListener) {
+                         BiConsumer<? super DataChannel, ? super DataChannelEvent> channelEventListener,
+                         SctpIdentity identity, boolean zeroChecksum, OptionalInt mtu, int announcedStreams) {
     /// The SCTP port WebRTC endpoints use by default.
     public static final int DEFAULT_PORT = 5000;
 
@@ -64,16 +85,39 @@ public record SctpConfig(int localPort, long maxMessageSize, int maxSendBufferSi
     /// The default per-channel send bound: 16 MiB, the queue browsers allow a channel before `send()` throws.
     public static final long DEFAULT_MAX_BUFFERED_AMOUNT = 16L * 1024 * 1024;
 
+    /// The largest SCTP packet the association sends by default, chosen to fit an IPv6 minimum MTU after DTLS, UDP
+    /// and IP headers.
+    public static final int DEFAULT_MTU = 1191;
+
+    /// The smallest SCTP packet size the association may be limited to.
+    public static final int MIN_MTU = 500;
+
+    /// The streams the association announces by default, every one a data channel can use.
+    public static final int DEFAULT_ANNOUNCED_STREAMS = 65535;
+
+    /// The default thread factory, shared by every configuration that keeps it, so [#withRuntime(ParleyRuntime)] tells
+    /// it apart from one set on purpose.
+    private static final ThreadFactory DEFAULT_THREAD_FACTORY = Thread.ofVirtual().name("parley-sctp-", 0).factory();
+
     /// A channel event listener that ignores every event.
     private static final BiConsumer<DataChannel, DataChannelEvent> NO_CHANNEL_EVENTS = (_, _) -> {
     };
 
     /// Validates the configuration.
     ///
-    /// @throws IllegalArgumentException if `localPort` is outside `1` to `65535` or a size is not positive
+    /// @throws IllegalArgumentException if `localPort` is outside `1` to `65535`, a size is not positive, `mtu` is
+    ///                                  outside [#MIN_MTU] to `65535`, or `announcedStreams` is outside `1` to `65535`
     public SctpConfig {
         Objects.requireNonNull(threadFactory, "threadFactory");
         Objects.requireNonNull(channelEventListener, "channelEventListener");
+        Objects.requireNonNull(identity, "identity");
+        Objects.requireNonNull(mtu, "mtu");
+        if (mtu.isPresent() && (mtu.getAsInt() < MIN_MTU || mtu.getAsInt() > 0xFFFF)) {
+            throw new IllegalArgumentException("mtu must be in " + MIN_MTU + "..65535: " + mtu.getAsInt());
+        }
+        if (announcedStreams < 1 || announcedStreams > 0xFFFF) {
+            throw new IllegalArgumentException("announcedStreams must be in 1..65535: " + announcedStreams);
+        }
         if (localPort < 1 || localPort > 0xFFFF) {
             throw new IllegalArgumentException("localPort must be in 1..65535: " + localPort);
         }
@@ -84,12 +128,14 @@ public record SctpConfig(int localPort, long maxMessageSize, int maxSendBufferSi
     }
 
     /// {@return the default configuration: port 5000, 256 KiB messages, a 2 MB send buffer, 16 MiB per channel
-    /// received and buffered for sending, 64 MiB received across the channels, interleaving offered, virtual threads
-    /// named `parley-sctp-<n>`, and no channel event listener}
+    /// received and buffered for sending, 64 MiB received across the channels, interleaving and the zero checksum
+    /// offered, virtual threads named `parley-sctp-<n>`, no channel event listener, the [SctpIdentity#DEFAULT]
+    /// identity, the packet size taken from the transport and 65,535 streams announced}
     public static SctpConfig defaults() {
         return new SctpConfig(DEFAULT_PORT, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_SEND_BUFFER_SIZE,
                 DEFAULT_MAX_RECEIVE_BUFFERED_BYTES, DEFAULT_MAX_RECEIVE_BUFFERED_BYTES_TOTAL, true,
-                Thread.ofVirtual().name("parley-sctp-", 0).factory(), DEFAULT_MAX_BUFFERED_AMOUNT, NO_CHANNEL_EVENTS);
+                DEFAULT_THREAD_FACTORY, DEFAULT_MAX_BUFFERED_AMOUNT, NO_CHANNEL_EVENTS,
+                SctpIdentity.DEFAULT, true, OptionalInt.empty(), DEFAULT_ANNOUNCED_STREAMS);
     }
 
     /// {@return a copy using `localPort`}
@@ -98,7 +144,8 @@ public record SctpConfig(int localPort, long maxMessageSize, int maxSendBufferSi
     /// @throws IllegalArgumentException if `localPort` is outside `1` to `65535`
     public SctpConfig withLocalPort(int localPort) {
         return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
-                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener);
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, mtu, announcedStreams);
     }
 
     /// {@return a copy accepting messages up to `maxMessageSize` bytes}
@@ -107,7 +154,8 @@ public record SctpConfig(int localPort, long maxMessageSize, int maxSendBufferSi
     /// @throws IllegalArgumentException if `maxMessageSize` is not positive
     public SctpConfig withMaxMessageSize(long maxMessageSize) {
         return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
-                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener);
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, mtu, announcedStreams);
     }
 
     /// {@return a copy with the given send buffer}
@@ -116,7 +164,8 @@ public record SctpConfig(int localPort, long maxMessageSize, int maxSendBufferSi
     /// @throws IllegalArgumentException if `maxSendBufferSize` is not positive
     public SctpConfig withMaxSendBufferSize(int maxSendBufferSize) {
         return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
-                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener);
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, mtu, announcedStreams);
     }
 
     /// {@return a copy with the given per-channel receive bound}
@@ -125,7 +174,8 @@ public record SctpConfig(int localPort, long maxMessageSize, int maxSendBufferSi
     /// @throws IllegalArgumentException if `maxReceiveBufferedBytes` is not positive
     public SctpConfig withMaxReceiveBufferedBytes(long maxReceiveBufferedBytes) {
         return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
-                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener);
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, mtu, announcedStreams);
     }
 
     /// {@return a copy with the given receive budget of the whole association}
@@ -134,7 +184,8 @@ public record SctpConfig(int localPort, long maxMessageSize, int maxSendBufferSi
     /// @throws IllegalArgumentException if `maxReceiveBufferedBytesTotal` is not positive
     public SctpConfig withMaxReceiveBufferedBytesTotal(long maxReceiveBufferedBytesTotal) {
         return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
-                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener);
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, mtu, announcedStreams);
     }
 
     /// {@return a copy with the given per-channel send bound}
@@ -143,7 +194,8 @@ public record SctpConfig(int localPort, long maxMessageSize, int maxSendBufferSi
     /// @throws IllegalArgumentException if `maxBufferedAmount` is not positive
     public SctpConfig withMaxBufferedAmount(long maxBufferedAmount) {
         return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
-                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener);
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, mtu, announcedStreams);
     }
 
     /// {@return a copy that offers interleaving or not}
@@ -151,7 +203,8 @@ public record SctpConfig(int localPort, long maxMessageSize, int maxSendBufferSi
     /// @param messageInterleaving whether to offer I-DATA
     public SctpConfig withMessageInterleaving(boolean messageInterleaving) {
         return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
-                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener);
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, mtu, announcedStreams);
     }
 
     /// {@return a copy starting its threads from `threadFactory`}
@@ -159,7 +212,27 @@ public record SctpConfig(int localPort, long maxMessageSize, int maxSendBufferSi
     /// @param threadFactory the thread factory
     public SctpConfig withThreadFactory(ThreadFactory threadFactory) {
         return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
-                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener);
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, mtu, announcedStreams);
+    }
+
+    /// {@return a copy starting its threads from `runtime` when the thread factory is still the default one}
+    ///
+    /// The configuration then holds the runtime's [single factory][ParleyRuntime#asSingleFactory(ParleyThreadRole)] of
+    /// [ParleyThreadRole#TIMER], from which the transport also finds the runtime's other roles: the association's
+    /// timer and writer come from [ParleyThreadRole#TIMER], the threads of the listeners from
+    /// [ParleyThreadRole#LISTENER] and the threads that end on their own from [ParleyThreadRole#SHORT_LIVED]. A
+    /// factory set with [#withThreadFactory(ThreadFactory)], before or after this call, wins over the runtime's; it
+    /// then creates every thread of the transport. The association times its retransmissions on the system clock
+    /// whatever the runtime's clock.
+    ///
+    /// @param runtime the runtime
+    public SctpConfig withRuntime(ParleyRuntime runtime) {
+        Objects.requireNonNull(runtime, "runtime cannot be null");
+        if (threadFactory != DEFAULT_THREAD_FACTORY) {
+            return this;
+        }
+        return withThreadFactory(runtime.asSingleFactory(ParleyThreadRole.TIMER));
     }
 
     /// {@return a copy telling `channelEventListener` of every channel's events}
@@ -169,6 +242,54 @@ public record SctpConfig(int localPort, long maxMessageSize, int maxSendBufferSi
     public SctpConfig withChannelEventListener(
             BiConsumer<? super DataChannel, ? super DataChannelEvent> channelEventListener) {
         return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
-                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener);
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, mtu, announcedStreams);
+    }
+
+    /// {@return a copy declaring `identity` in its state cookies}
+    ///
+    /// @param identity the implementation identity
+    public SctpConfig withIdentity(SctpIdentity identity) {
+        return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, mtu, announcedStreams);
+    }
+
+    /// {@return a copy that offers the zero checksum or not}
+    ///
+    /// @param zeroChecksum whether to offer the RFC 9653 zero checksum with DTLS as the alternate error detection
+    ///                     method
+    /// @spec https://www.rfc-editor.org/rfc/rfc9653.html RFC 9653: Zero Checksum for the Stream Control Transmission Protocol
+    public SctpConfig withZeroChecksum(boolean zeroChecksum) {
+        return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, mtu, announcedStreams);
+    }
+
+    /// {@return a copy that sends SCTP packets of at most `mtu` bytes, whatever the transport below reports}
+    ///
+    /// @param mtu the largest SCTP packet, [#MIN_MTU] to `65535`
+    /// @throws IllegalArgumentException if `mtu` is out of range
+    public SctpConfig withMtu(int mtu) {
+        return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, OptionalInt.of(mtu), announcedStreams);
+    }
+
+    /// {@return a copy that takes its packet size from the transport below, as the default does}
+    public SctpConfig withTransportMtu() {
+        return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, OptionalInt.empty(), announcedStreams);
+    }
+
+    /// {@return a copy announcing `announcedStreams` incoming and outgoing streams}
+    ///
+    /// @param announcedStreams the streams, `1` to `65535`
+    /// @throws IllegalArgumentException if `announcedStreams` is out of range
+    public SctpConfig withAnnouncedStreams(int announcedStreams) {
+        return new SctpConfig(localPort, maxMessageSize, maxSendBufferSize, maxReceiveBufferedBytes,
+                maxReceiveBufferedBytesTotal, messageInterleaving, threadFactory, maxBufferedAmount, channelEventListener,
+                identity, zeroChecksum, mtu, announcedStreams);
     }
 }

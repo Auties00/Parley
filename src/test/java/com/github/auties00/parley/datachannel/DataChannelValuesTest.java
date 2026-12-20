@@ -176,20 +176,27 @@ class DataChannelValuesTest {
         void receivedMessageCost() {
             var transport = SctpTransport.overDatagrams(LoopbackDatagramTransport.pair()[0], SctpConfig.defaults());
             for (var ppid : new long[]{PayloadProtocol.STRING_EMPTY, PayloadProtocol.BINARY_EMPTY}) {
-                var empty = transport.decode(ppid, ByteBuffer.wrap(new byte[1])).orElseThrow();
+                var empty = transport.decode(ppid, ByteBuffer.wrap(new byte[1]), 0);
                 assertEquals(0, empty.size());
                 assertEquals(ReceivedMessage.OVERHEAD, empty.cost());
             }
-            var ascii = transport.decode(PayloadProtocol.STRING, ByteBuffer.wrap("abcd".getBytes(StandardCharsets.UTF_8)))
-                    .orElseThrow();
+            var ascii = transport.decode(PayloadProtocol.STRING, ByteBuffer.wrap("abcd".getBytes(StandardCharsets.UTF_8)),
+                    0);
             assertEquals(4 + ReceivedMessage.OVERHEAD, ascii.cost());
             // One character outside Latin-1 stores all five in two bytes each: 10 bytes, against 7 in UTF-8
             var wide = transport.decode(PayloadProtocol.STRING,
-                    ByteBuffer.wrap("\u4e2dabcd".getBytes(StandardCharsets.UTF_8))).orElseThrow();
+                    ByteBuffer.wrap("\u4e2dabcd".getBytes(StandardCharsets.UTF_8)), 0);
             assertEquals(7, wide.size());
             assertEquals(10 + ReceivedMessage.OVERHEAD, wide.cost());
-            var binary = transport.decode(PayloadProtocol.BINARY, ByteBuffer.wrap(new byte[3])).orElseThrow();
+            var binary = transport.decode(PayloadProtocol.BINARY, ByteBuffer.wrap(new byte[3]), 0);
             assertEquals(3 + ReceivedMessage.OVERHEAD, binary.cost());
+            assertFalse(binary.foreign());
+            // an identifier no pulled channel takes is kept as binary with the identifier and arrival it came with
+            var foreign = transport.decode(1234, ByteBuffer.wrap(new byte[5]), 77);
+            assertTrue(foreign.foreign());
+            assertEquals(1234, foreign.ppid());
+            assertEquals(77, foreign.arrivalNanos());
+            assertEquals(5 + ReceivedMessage.OVERHEAD, foreign.cost());
         }
 
         @Test
@@ -201,7 +208,7 @@ class DataChannelValuesTest {
             var payload = ByteBuffer.wrap(bytes).asReadOnlyBuffer();
             var transport = SctpTransport.overDatagrams(LoopbackDatagramTransport.pair()[0], SctpConfig.defaults());
             try (transport) {
-                var decoded = transport.decode(PayloadProtocol.BINARY, payload).orElseThrow();
+                var decoded = transport.decode(PayloadProtocol.BINARY, payload, 0);
                 var message = assertInstanceOf(DataChannelMessage.Binary.class, decoded.message());
                 assertEquals(size, decoded.size());
                 assertEquals(0, payload.position(), "the received buffer is not moved");
@@ -210,8 +217,8 @@ class DataChannelValuesTest {
                 assertEquals(9, message.value().get(0), "the received payload was copied");
                 assertTrue(message.value().isReadOnly());
                 assertEquals(size, message.wire().remaining());
-                allocatedBy(200, () -> transport.decode(PayloadProtocol.BINARY, payload));
-                var perMessage = allocatedBy(50, () -> transport.decode(PayloadProtocol.BINARY, payload)) / 50;
+                allocatedBy(200, () -> transport.decode(PayloadProtocol.BINARY, payload, 0));
+                var perMessage = allocatedBy(50, () -> transport.decode(PayloadProtocol.BINARY, payload, 0)) / 50;
                 assertTrue(perMessage < 1_024, "a 64 KiB binary message allocated " + perMessage + " bytes to decode");
             }
             var source = ByteBuffer.wrap(new byte[]{1, 2, 3});
@@ -237,12 +244,12 @@ class DataChannelValuesTest {
             var payload = ByteBuffer.wrap(bytes).asReadOnlyBuffer();
             var transport = SctpTransport.overDatagrams(LoopbackDatagramTransport.pair()[0], SctpConfig.defaults());
             try (transport) {
-                var decoded = transport.decode(PayloadProtocol.STRING, payload).orElseThrow();
+                var decoded = transport.decode(PayloadProtocol.STRING, payload, 0);
                 assertEquals(new DataChannelMessage.Text("y".repeat(size)), decoded.message());
                 assertEquals(size, decoded.size());
                 assertEquals(0, payload.position(), "the lent buffer is not moved");
-                allocatedBy(200, () -> transport.decode(PayloadProtocol.STRING, payload));
-                var perMessage = allocatedBy(50, () -> transport.decode(PayloadProtocol.STRING, payload)) / 50;
+                allocatedBy(200, () -> transport.decode(PayloadProtocol.STRING, payload, 0));
+                var perMessage = allocatedBy(50, () -> transport.decode(PayloadProtocol.STRING, payload, 0)) / 50;
                 assertTrue(perMessage < size * 3L / 2, "a 16 KiB text allocated " + perMessage + " bytes to decode");
             }
         }
@@ -254,11 +261,11 @@ class DataChannelValuesTest {
             try (transport) {
                 var small = "s".repeat(1_000);
                 transport.decode(PayloadProtocol.STRING,
-                        ByteBuffer.wrap(small.getBytes(StandardCharsets.UTF_8)).asReadOnlyBuffer());
+                        ByteBuffer.wrap(small.getBytes(StandardCharsets.UTF_8)).asReadOnlyBuffer(), 0);
                 for (var size : new int[]{(int) SctpConfig.DEFAULT_MAX_MESSAGE_SIZE, 1024 * 1024}) {
                     var text = "z".repeat(size - 3) + "\u20ac";
                     var payload = ByteBuffer.wrap(text.getBytes(StandardCharsets.UTF_8)).asReadOnlyBuffer();
-                    var decoded = transport.decode(PayloadProtocol.STRING, payload).orElseThrow();
+                    var decoded = transport.decode(PayloadProtocol.STRING, payload, 0);
                     assertEquals(new DataChannelMessage.Text(text), decoded.message());
                     assertEquals(size, decoded.size());
                     // 16 KiB, the size browsers chunk large transfers into
@@ -269,11 +276,11 @@ class DataChannelValuesTest {
                 // a text of one byte per character takes one transient copy plus the string's own
                 var size = (int) SctpConfig.DEFAULT_MAX_MESSAGE_SIZE;
                 var payload = ByteBuffer.wrap("w".repeat(size).getBytes(StandardCharsets.UTF_8)).asReadOnlyBuffer();
-                allocatedBy(20, () -> transport.decode(PayloadProtocol.STRING, payload));
-                var perMessage = allocatedBy(20, () -> transport.decode(PayloadProtocol.STRING, payload)) / 20;
+                allocatedBy(20, () -> transport.decode(PayloadProtocol.STRING, payload, 0));
+                var perMessage = allocatedBy(20, () -> transport.decode(PayloadProtocol.STRING, payload, 0)) / 20;
                 assertTrue(perMessage < size * 5L / 2, "a 256 KiB text allocated " + perMessage + " bytes to decode");
                 var after = transport.decode(PayloadProtocol.STRING,
-                        ByteBuffer.wrap(small.getBytes(StandardCharsets.UTF_8)).asReadOnlyBuffer()).orElseThrow();
+                        ByteBuffer.wrap(small.getBytes(StandardCharsets.UTF_8)).asReadOnlyBuffer(), 0);
                 assertEquals(new DataChannelMessage.Text(small), after.message());
             }
         }
