@@ -3,6 +3,8 @@ package com.github.auties00.parley.cc;
 import com.github.auties00.parley.diagnostics.ContextLogger;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.MonotonicClock;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.rtp.rtcp.RtcpPacket;
 import com.github.auties00.parley.rtp.rtcp.TransportFeedback;
 import com.github.auties00.parley.rtp.session.PacketArrival;
@@ -427,9 +429,20 @@ public final class TransportFeedbackGenerator implements AutoCloseable {
         }
     }
 
+    /// Starts a thread of the [ParleyThreadRole#TIMER] role of `runtime` that sends feedback every interval until [#close()].
+    ///
+    /// @param runtime the runtime the thread comes from
+    /// @throws IllegalStateException if the thread was already started, the generator is closed, or the factory
+    ///                               refuses to create the thread, which leaves the generator startable again
+    public void start(ParleyRuntime runtime) {
+        Objects.requireNonNull(runtime, "runtime");
+        start(runtime.threads(ParleyThreadRole.TIMER));
+    }
+
     /// Starts a thread that sends feedback every interval until [#close()].
     ///
-    /// @param threadFactory the factory of the thread
+    /// @param threadFactory the factory of the thread; one taken from a [ParleyRuntime] starts it from the runtime's
+    ///                      [ParleyThreadRole#TIMER] role
     /// @throws IllegalStateException if the thread was already started, the generator is closed, or the factory
     ///                               refuses to create the thread, which leaves the generator startable again
     public void start(ThreadFactory threadFactory) {
@@ -444,7 +457,7 @@ public final class TransportFeedbackGenerator implements AutoCloseable {
             lock.unlock();
         }
         try {
-            logContext.start(threadFactory, this::run);
+            logContext.start(ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.TIMER), this::run);
         } catch (IllegalStateException refused) {
             lock.lock();
             try {

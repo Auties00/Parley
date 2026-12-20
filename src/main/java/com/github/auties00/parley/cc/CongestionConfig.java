@@ -1,6 +1,8 @@
 package com.github.auties00.parley.cc;
 
 import com.github.auties00.parley.net.MonotonicClock;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.time.Duration;
@@ -35,7 +37,8 @@ import java.util.function.Consumer;
 ///                         [CongestionController#WINDOW_QUEUE_ALLOWANCE],
 ///                         the pacer holds every packet but audio and the target is lowered until the window drains
 /// @param clock            the clock every time in the controller is read from
-/// @param threadFactory    the factory of the pacer's thread, the only thread the controller starts
+/// @param threadFactory    the factory of the pacer's thread, the only thread the controller starts; one taken from a
+///                         [ParleyRuntime] starts it from the runtime's [ParleyThreadRole#PACER] role
 /// @param targetListener   told of every new target; see [CongestionController] for its threading
 /// @param failureListener  told once, on the pacer's thread, when the pacer stops after a failure it cannot go on
 ///                         from; the controller then sends nothing more
@@ -58,6 +61,10 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
 
     /// The default queue time bound: 2 s.
     public static final Duration DEFAULT_MAX_QUEUE_TIME = Duration.ofSeconds(2);
+
+    /// The default factory of the pacer's thread, shared by every configuration that keeps it, so
+    /// [#withRuntime(ParleyRuntime)] tells it apart from one set on purpose.
+    private static final ThreadFactory DEFAULT_THREAD_FACTORY = Thread.ofVirtual().name("parley-pacer-", 0).factory();
 
     /// Validates the configuration.
     ///
@@ -91,8 +98,8 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
     /// `parley-pacer-<n>`, and listeners that ignore what they are told}
     public static CongestionConfig defaults() {
         return new CongestionConfig(DEFAULT_MIN_BITRATE_BPS, DEFAULT_START_BITRATE_BPS, DEFAULT_MAX_BITRATE_BPS,
-                DEFAULT_PACING_FACTOR, DEFAULT_MAX_QUEUE_TIME, false, true, System::nanoTime,
-                Thread.ofVirtual().name("parley-pacer-", 0).factory(), _ -> {
+                DEFAULT_PACING_FACTOR, DEFAULT_MAX_QUEUE_TIME, false, true, MonotonicClock.system(),
+                DEFAULT_THREAD_FACTORY, _ -> {
         }, _ -> {
         });
     }
@@ -156,6 +163,23 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
     public CongestionConfig withThreadFactory(ThreadFactory threadFactory) {
         return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
                 paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener);
+    }
+
+    /// {@return a copy taking from `runtime` the settings still at their defaults: the clock when it is
+    /// [MonotonicClock#system()], and the factory of the pacer's thread, from the runtime's [ParleyThreadRole#PACER]
+    /// role, when it is the default one}
+    ///
+    /// A clock or a factory set with [#withClock(MonotonicClock)] or [#withThreadFactory(ThreadFactory)], before or
+    /// after this call, wins over the runtime's. A record cannot tell a component set to its default from one left
+    /// there, so a clock set to [MonotonicClock#system()] before this call counts as unset and is replaced.
+    ///
+    /// @param runtime the runtime
+    public CongestionConfig withRuntime(ParleyRuntime runtime) {
+        Objects.requireNonNull(runtime, "runtime cannot be null");
+        return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
+                paceAudio, congestionWindow, clock == MonotonicClock.system() ? runtime.clock() : clock,
+                threadFactory == DEFAULT_THREAD_FACTORY ? runtime.threads(ParleyThreadRole.PACER) : threadFactory,
+                targetListener, failureListener);
     }
 
     /// {@return a copy telling `targetListener` of every new target}

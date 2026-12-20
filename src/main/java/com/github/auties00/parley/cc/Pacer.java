@@ -3,6 +3,8 @@ package com.github.auties00.parley.cc;
 import com.github.auties00.parley.diagnostics.ContextLogger;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.MonotonicClock;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.rtp.session.OutgoingPacketScheduler;
 
 import java.io.IOException;
@@ -27,6 +29,14 @@ import java.util.function.Consumer;
 /// source and sequence space: a FEC packet queued behind later video would leave a gap the receiver counts as loss
 /// and asks to retransmit, and a sender that writes faster than the pacing rate would starve it outright. Audio is
 /// sent as soon as it is scheduled unless the configuration paces it.
+///
+/// # Inline audio
+///
+/// Unpaced audio that finds no audio queued or being sent ahead of it is sent on the thread that schedules it,
+/// before [#schedule(ByteBuffer, Priority, long, PacketSink)] returns, rather than handed to the pacer's thread: an
+/// audio stream then costs no thread hand-off per packet. The order is the one the queue would give: an audio packet
+/// scheduled while another is queued or being sent waits behind it, so the audio of a source leaves in the order it
+/// was scheduled whichever thread sends it, and its bytes count against the pacing budget as a queued packet's do.
 ///
 /// # Queue bounds
 ///
@@ -59,9 +69,10 @@ import java.util.function.Consumer;
 ///
 /// # Threading and failures
 ///
-/// [#schedule(ByteBuffer, Priority, long, PacketSink)] may be called from any thread and never blocks. Packets are
-/// handed to their [OutgoingPacketScheduler.PacketSink] on the pacer's own thread, started from the configured
-/// [ThreadFactory]; a sink that throws loses that packet only ([#failedPackets()]). An unexpected exception inside
+/// [#schedule(ByteBuffer, Priority, long, PacketSink)] may be called from any thread and never blocks but for the
+/// sink call of inline audio, which it makes on the calling thread. The other packets are handed to their
+/// [OutgoingPacketScheduler.PacketSink] on the pacer's own thread, started from the configured [ThreadFactory]; a sink
+/// that throws loses that packet only ([#failedPackets()]). An unexpected exception inside
 /// one step of the pacer is logged and counted ([#failures()]) and the pacer goes on with the next step; only
 /// [#MAX_CONSECUTIVE_FAILURES] failed steps in a row, or an [Error], stop it: the pacer then closes, drops its queue
 /// and reports the cause to its failure listener once. [#close()] stops the thread and drops what is still queued.
@@ -183,6 +194,18 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
     private long congestedUntilNanos;
     /// When the pacer last handed a packet to a sink or the padding source, [Long#MIN_VALUE] before the first.
     private long lastSentNanos = Long.MIN_VALUE;
+
+    /// Whether an audio packet is being handed to its sink, by the pacer's thread or inline by the thread that
+    /// scheduled it; while one is, no other audio packet is sent, so audio leaves in scheduling order. Guarded by
+    /// [#lock].
+    private boolean audioInFlight;
+
+    /// Whether the pacer's thread found audio queued behind an inline send and waits for its end, which signals it;
+    /// guarded by [#lock].
+    private boolean audioWaiting;
+
+    /// The packets sent inline on the thread that scheduled them.
+    private long inlinePackets;
     private OutgoingPacketScheduler.PaddingSource paddingSource;
     private long sentPackets;
     private long sentBytes;
@@ -214,13 +237,15 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         this.pacingRateBps = pacingRateBps;
         this.alr = new AlrDetector(pacingRateBps);
         if (threadFactory != null) {
-            var thread = logContext.newThread(threadFactory, this::run);
+            var thread = logContext.newThread(ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.PACER),
+                    this::run);
             thread.start();
         }
     }
 
-    /// Queues `plainRtp` for sending; ownership of the buffer passes to the pacer. A packet scheduled after
-    /// [#close()] is dropped.
+    /// Queues `plainRtp` for sending, or sends it at once on the calling thread when it is unpaced audio with no
+    /// audio queued or being sent ahead of it (see the class documentation); ownership of the buffer passes to the
+    /// pacer. A packet scheduled after [#close()] is dropped.
     ///
     /// @param plainRtp the unprotected RTP packet, positioned at its first byte with its limit at its end
     /// @param priority the priority class
@@ -237,20 +262,46 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
             if (closed) {
                 return;
             }
-            var wasEmpty = queuedPackets == 0;
-            var queued = new Queued(plainRtp, priority, ssrc, sink, now, plainRtp.remaining());
-            queues.get(level(priority)).addLast(queued);
-            queuedBytes += queued.size();
-            queuedPackets++;
-            enforceQueueBound(now);
-            // A packet behind others leaves the pacer's wake-up, set by the budget, where it is; waking it is only
-            // needed when it idles with nothing queued, or for audio, which may leave without waiting for the budget
-            if (wasEmpty || priority == Priority.AUDIO) {
-                signalled = true;
-                wake.signalAll();
+            if (priority == Priority.AUDIO && !paceAudio && !audioInFlight && queues.get(Priority.AUDIO).isEmpty()) {
+                audioInFlight = true;
+                advance(now);
+            } else {
+                enqueueLocked(plainRtp, priority, ssrc, sink, now);
+                return;
             }
         } finally {
             lock.unlock();
+        }
+        sendInline(plainRtp, sink, now);
+    }
+
+    /// Sends one audio packet on the calling thread, which holds the right to send audio ([#audioInFlight]), then
+    /// accounts it as the pacer's thread accounts a packet it sent and hands the right back, waking the pacer's
+    /// thread when audio queued behind the send waits for it.
+    private void sendInline(ByteBuffer plainRtp, PacketSink sink, long nowNanos) {
+        var size = plainRtp.remaining();
+        var sent = false;
+        try {
+            sent = send(plainRtp, sink, null);
+        } finally {
+            account(size, null, sent, nowNanos, true, true);
+        }
+    }
+
+    /// Queues one packet, waking the pacer's thread when it idles with nothing queued or for audio; the caller holds
+    /// [#lock].
+    private void enqueueLocked(ByteBuffer plainRtp, Priority priority, long ssrc, PacketSink sink, long now) {
+        var wasEmpty = queuedPackets == 0;
+        var queued = new Queued(plainRtp, priority, ssrc, sink, now, plainRtp.remaining());
+        queues.get(level(priority)).addLast(queued);
+        queuedBytes += queued.size();
+        queuedPackets++;
+        enforceQueueBound(now);
+        // A packet behind others leaves the pacer's wake-up, set by the budget, where it is; waking it is only
+        // needed when it idles with nothing queued, or for audio, which may leave without waiting for the budget
+        if (wasEmpty || priority == Priority.AUDIO) {
+            signalled = true;
+            wake.signalAll();
         }
     }
 
@@ -449,6 +500,17 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         }
     }
 
+    /// {@return the audio packets sent inline, on the thread that scheduled them, rather than by the pacer's thread;
+    /// included in [#sentPackets()]}
+    public long inlinePackets() {
+        lock.lock();
+        try {
+            return inlinePackets;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /// {@return the packets whose sink threw}
     public long failedPackets() {
         lock.lock();
@@ -567,6 +629,11 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
 
     /// {@return the time to wake up at, or [#ACTION_READY] with the chosen action in the `action` fields}
     private long nextAction(long nowNanos) {
+        if (audioInFlight && !queues.get(Priority.AUDIO).isEmpty()) {
+            // Audio queued behind an inline send leaves after it; the send's end signals this thread
+            audioWaiting = true;
+            return Long.MAX_VALUE;
+        }
         var held = holding(nowNanos);
         if (held && !probeUnderWay(nowNanos)) {
             var audio = queues.get(Priority.AUDIO).peekFirst();
@@ -677,6 +744,9 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
     private long media(Queued packet, ProbeState probe) {
         actionPacket = packet;
         actionProbe = probe;
+        if (packet.priority() == Priority.AUDIO) {
+            audioInFlight = true;
+        }
         return ACTION_READY;
     }
 
@@ -694,8 +764,12 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
     /// is `null`.
     private void perform(Queued packet, ProbeState probe, int paddingBytes, long nowNanos) {
         if (packet != null) {
-            var sent = send(packet.packet(), packet.sink(), probe);
-            account(packet.size(), probe, sent, nowNanos);
+            var sent = false;
+            try {
+                sent = send(packet.packet(), packet.sink(), probe);
+            } finally {
+                account(packet.size(), probe, sent, nowNanos, packet.priority() == Priority.AUDIO, false);
+            }
             return;
         }
         OutgoingPacketScheduler.PaddingSource source;
@@ -741,7 +815,7 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
             }
             return;
         }
-        account(sent, probe, true, nowNanos);
+        account(sent, probe, true, nowNanos, false, false);
     }
 
     private boolean send(ByteBuffer packet, PacketSink sink, ProbeState probe) {
@@ -761,9 +835,24 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         }
     }
 
-    private void account(int size, ProbeState probe, boolean sent, long nowNanos) {
+    /// Accounts one packet handed to its sink, or that the sink failed to send.
+    ///
+    /// @param audio  whether it was an audio packet, whose send held [#audioInFlight], which this hands back
+    /// @param inline whether it was sent inline on the thread that scheduled it
+    private void account(int size, ProbeState probe, boolean sent, long nowNanos, boolean audio, boolean inline) {
         lock.lock();
         try {
+            if (audio) {
+                audioInFlight = false;
+                if (audioWaiting) {
+                    audioWaiting = false;
+                    signalled = true;
+                    wake.signalAll();
+                }
+            }
+            if (inline && sent) {
+                inlinePackets++;
+            }
             if (probe != null) {
                 if (sent && probe.firstPacketBytes == 0) {
                     probe.firstPacketBytes = size;
@@ -779,6 +868,11 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
             }
             sentPackets++;
             sentBytes += size;
+            if (inline && !mediaSent && paddingRateBps > 0) {
+                // Padding starts once media was sent, and a thread waiting with nothing queued learns it only here
+                signalled = true;
+                wake.signalAll();
+            }
             mediaSent = true;
             var maxDebt = pacingRateBps * MAX_DEBT_NANOS / 8e9;
             mediaDebtBytes = Math.min(mediaDebtBytes + size, maxDebt);
