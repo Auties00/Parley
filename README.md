@@ -277,6 +277,8 @@ A channel queues at most `maxBufferedAmount` bytes (16 MiB by default), and flow
 - `send(message, timeout)` waits for room
 - `awaitBufferedAmountLow(timeout)` waits until the queue falls to `bufferedAmountLowThreshold()`
 
+`asDatagramTransport(ppid)` turns a channel into a `DatagramTransport` that pushes each message to a receiver as it arrives and drops, and counts, a datagram the queue has no room for, so RTP or any other datagram protocol can ride a data channel. A `DatagramDemux` splits one datagram transport into one per class of a `PacketClassifier`, which tells protocols apart by their first byte (RFC 7983, plus classes of your own).
+
 ### Send and receive media
 
 A `LocalTrack` takes `EncodedFrame`s from your encoder. RTP timestamps are in the codec's clock rate: 48 kHz for Opus, 90 kHz for video. `LocalTrack.audio("microphone")` works the same way as the camera below.
@@ -425,7 +427,8 @@ Parley runs on virtual threads by default, and the event streams and listeners o
 
 ### Threading
 
-- Parley starts its threads through the `ThreadFactory` of the configuration, virtual threads named `parley-<n>` by default: `Configuration.builder().threadFactory(factory)`. Socket readers come from the factory of the `NetworkStack`. A `LocalTrack` belongs to no connection, so its listeners run on virtual threads of their own unless `addListener(listener, threadFactory)` names a factory.
+- Parley starts its threads through the `ThreadFactory` of the configuration, virtual threads named `parley-<n>` by default: `Configuration.builder().threadFactory(factory)`. Socket readers come from the factory of the `NetworkStack`. A `LocalTrack` belongs to no connection, so its listeners run on virtual threads of their own unless `addListener(listener, threadFactory)` or `addListener(listener, runtime)` names where they come from.
+- A stack composed from the lower layers shares one `ParleyRuntime`: a monotonic clock, a wall clock, a thread factory for each `ParleyThreadRole` (`READER`, `PACER`, `TIMER`, `DISPATCHER`, `WRITER`, `LISTENER`, `SHORT_LIVED`) and optionally a `NetworkStack`. Each layer takes it through `runtime(...)` on its builder, `withRuntime(...)` on its configuration or `start(runtime)` on a feedback generator; a clock, factory or stack set on the layer itself wins over the runtime. Giving `READER` (and `PACER` where it measures better) high-priority platform threads, and every other role virtual threads, keeps the receive path off a busy carrier pool on a small host. The documentation of the `net` package lists the threads each layer starts in each role.
 - The event streams and listeners of the peer layer (`PeerConnection`, `LocalTrack`, `RemoteTrack`, `DtmfSender`, `DataChannel`, `PeerIceTransport`, `PeerDtlsTransport` and `PeerSctpTransport`) run on threads of their own, so they may block. Each source offers `events()`, a closeable `EventStream` for one reader, and `addListener`, which returns a `Subscription`.
 - A stream or listener holds at most 1,024 undelivered events and drops the oldest past that, counted by `dropped()`, except a `RemoteDataChannel` event of an open channel, which is kept.
 - While every stream and listener of a connection holds 256 such events (`SctpTransport.MAX_PENDING_INCOMING_CHANNELS`), the connection accepts no more of the peer's channels: up to 256 more wait in the association, and later ones are refused by resetting their streams.
@@ -436,7 +439,12 @@ Parley runs on virtual threads by default, and the event streams and listeners o
   - the channel event listener of an `SctpConfig` given to a bare `SctpTransport`
   - a `TurnDataReceiver`, a `TransportFeedbackObserver`, an `OutgoingPacketScheduler` and an encoded `FrameTransform`
   - the `PacketReceiver` of a socket or a `MediaTransport`
-- An SCTP association starts no reader thread: it processes each packet, and hands each message to its data channel, on the thread the DTLS transport received the packet on.
+  - a `DtlsCertificateVerifier`, called while the handshake processes the peer's certificate (a decision that has to wait goes through `DtlsCertificateVerifier.deferred`), and the liveness signal of a `ConsentPolicy` that disables consent checks, read on the ICE timer and sending threads
+  - the receiver of a `DataChannelDatagramTransport` and its buffered amount listener
+  - the unmatched receiver of a `DatagramDemux` and the receivers of its routes
+  - the other receiver of an `SrtpTransport`
+- An SCTP association starts no reader thread: it processes each packet, and hands each message to its data channel, on the thread the DTLS transport received the packet on. A channel's datagram view calls its receiver on that thread too.
+- A `Pacer` sends audio it does not pace on the thread that schedules it, when no audio is queued or being sent ahead of it, so an audio stream costs no hand-off to the pacer's thread.
 
 </details>
 
@@ -468,7 +476,7 @@ The same components commit JDK Flight Recorder events in the `Parley` category, 
   - DSCP markings (RFC 8837)
 - **STUN and TURN:** STUN (RFC 8489) with OpaqueString passwords (RFC 8265); a TURN client (RFC 8656) over UDP, TCP and TLS; `stun:`, `stuns:`, `turn:` and `turns:` URIs (RFC 7064, 7065)
 - **DTLS:** 1.2 (RFC 6347) and 1.3 (RFC 9147), client and server, with ECDSA and RSA certificates, X25519 and the NIST curves, AES-GCM and ChaCha20-Poly1305 suites, and the `use_srtp` extension (RFC 5764)
-- **SRTP:** RFC 3711 through the `srtp` library, with the AES-CM and AES-GCM (RFC 7714) profiles, cryptex, and RTP/RTCP/DTLS/STUN demultiplexing (RFC 7983)
+- **SRTP:** RFC 3711 through the `srtp` library, with the AES-CM and AES-GCM (RFC 7714) profiles, cryptex, and RTP/RTCP/DTLS/STUN demultiplexing (RFC 7983); keyed by DTLS-SRTP, SDES or master keys the application brings
 - **RTP and RTCP:** RFC 3550, reduced-size RTCP (RFC 5506), rtcp-mux (RFC 5761), XR receiver reference time and DLRR (RFC 3611), feedback (RFC 4585, 5104): NACK, PLI, FIR, REMB, transport-wide feedback and RFC 8888
 - **Loss recovery:** retransmission (RFC 4588), RED (RFC 2198), ULPFEC (RFC 5109) and FlexFEC (RFC 8627 and the `flexfec-03` draft)
 - **Data channels:** RFC 8831 and their establishment protocol (RFC 8832) on SCTP (RFC 9260) over DTLS (RFC 8261), with partial reliability (RFC 3758), interleaving (RFC 8260) and stream reset (RFC 6525)

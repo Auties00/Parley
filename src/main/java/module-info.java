@@ -24,7 +24,7 @@
 /// | [com.github.auties00.parley.rtp.rtcp] | RTCP packets and feedback messages |
 /// | [com.github.auties00.parley.rtp.extension] | RTP header extensions |
 /// | [com.github.auties00.parley.rtp] | RTP packets |
-/// | [com.github.auties00.parley.transport] | RTP transports: [`SrtpTransport`][com.github.auties00.parley.transport.SrtpTransport], keyed by DTLS-SRTP or SDES, [`PlainRtpTransport`][com.github.auties00.parley.transport.PlainRtpTransport], unprotected for `RTP/AVP` peers, and [`MediaTransport`][com.github.auties00.parley.transport.MediaTransport], which ties ICE or a fixed UDP address, the keying and consent freshness together |
+/// | [com.github.auties00.parley.transport] | RTP transports: [`SrtpTransport`][com.github.auties00.parley.transport.SrtpTransport], keyed by DTLS-SRTP, SDES or the application's own master keys, [`PlainRtpTransport`][com.github.auties00.parley.transport.PlainRtpTransport], unprotected for `RTP/AVP` peers, and [`MediaTransport`][com.github.auties00.parley.transport.MediaTransport], which ties ICE or a fixed UDP address, the keying and consent freshness together |
 /// | [com.github.auties00.parley.dtls] | DTLS 1.2 and 1.3 transports, certificates and fingerprints |
 /// | [com.github.auties00.parley.ice] | ICE agents, full and lite, with candidate gathering (host, mDNS, server-reflexive, relayed, TCP), trickle, restarts and consent freshness |
 /// | [com.github.auties00.parley.turn] | The TURN client: allocations, permissions and channels over UDP, TCP and TLS |
