@@ -1,6 +1,7 @@
 package com.github.auties00.parley.mdns;
 
 import com.github.auties00.parley.diagnostics.LogContext;
+import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.NetworkStack;
 import com.github.auties00.parley.timeout.Timeouts;
 
@@ -61,6 +62,9 @@ public final class MdnsResolver implements AutoCloseable {
     /// The sockets queries are sent from, one per address family.
     private final List<MdnsChannel> channels;
 
+    /// The clock of cache lifetimes and lookup timeouts.
+    private final MonotonicClock clock;
+
     /// The sockets that only receive: members of the multicast groups, for the answers sent there.
     private final List<MdnsChannel> listeners;
 
@@ -120,6 +124,22 @@ public final class MdnsResolver implements AutoCloseable {
     /// @throws IllegalStateException    if `threadFactory` refuses a reading thread; the sockets are then closed
     public MdnsResolver(List<MdnsChannel> channels, List<MdnsChannel> listeners, ThreadFactory threadFactory,
                         Predicate<? super InetAddress> onLink) {
+        this(channels, listeners, threadFactory, onLink, MonotonicClock.system());
+    }
+
+    /// Creates a resolver as [#MdnsResolver(List,List,ThreadFactory,Predicate)] does, measuring the lifetime of
+    /// cached answers and the timeout of lookups on `clock`.
+    ///
+    /// @param channels      the sockets, not empty; each sends queries to its [MdnsChannel#group()]
+    /// @param listeners     the sockets that only receive, possibly empty
+    /// @param threadFactory the factory of the reading threads
+    /// @param onLink        whether an answer's source address is on a local link
+    /// @param clock         the clock of cache lifetimes and lookup timeouts
+    /// @throws IllegalArgumentException if `channels` is empty
+    /// @throws IllegalStateException    if `threadFactory` refuses a reading thread; the sockets are then closed
+    public MdnsResolver(List<MdnsChannel> channels, List<MdnsChannel> listeners, ThreadFactory threadFactory,
+                        Predicate<? super InetAddress> onLink, MonotonicClock clock) {
+        this.clock = Objects.requireNonNull(clock, "clock cannot be null");
         this.channels = List.copyOf(channels);
         this.listeners = List.copyOf(listeners);
         this.onLink = Objects.requireNonNull(onLink, "onLink cannot be null");
@@ -153,6 +173,20 @@ public final class MdnsResolver implements AutoCloseable {
     /// @param stack the network stack
     /// @throws IOException if the IPv4 query socket cannot be bound
     public static MdnsResolver open(NetworkStack stack) throws IOException {
+        return open(stack, stack.threadFactory(), MonotonicClock.system());
+    }
+
+    /// {@return a resolver opened as [#open(NetworkStack)] opens it, whose reading threads come from `readers` and
+    /// which measures time on `clock`}
+    ///
+    /// @param stack   the network stack
+    /// @param readers the factory of the reading threads
+    /// @param clock   the clock of cache lifetimes and lookup timeouts
+    /// @throws IOException if the IPv4 query socket cannot be bound
+    public static MdnsResolver open(NetworkStack stack, ThreadFactory readers, MonotonicClock clock)
+            throws IOException {
+        Objects.requireNonNull(readers, "readers cannot be null");
+        Objects.requireNonNull(clock, "clock cannot be null");
         var channels = new ArrayList<MdnsChannel>(2);
         channels.add(new EndpointChannel(stack.bindUdp(new InetSocketAddress(InetAddress.ofLiteral("0.0.0.0"), 0)),
                 MdnsChannel.IPV4_GROUP));
@@ -171,7 +205,7 @@ public final class MdnsResolver implements AutoCloseable {
             }
         }
         try {
-            return new MdnsResolver(channels, listeners, stack.threadFactory(), new OnLink.InterfaceSubnets(stack));
+            return new MdnsResolver(channels, listeners, readers, new OnLink.InterfaceSubnets(stack), clock);
         } catch (RuntimeException exception) {
             channels.forEach(MdnsChannel::close);
             listeners.forEach(MdnsChannel::close);
@@ -204,7 +238,7 @@ public final class MdnsResolver implements AutoCloseable {
         synchronized (cache) {
             cached = cache.get(key);
         }
-        if (cached != null && cached.expiresAt - System.nanoTime() > 0) {
+        if (cached != null && cached.expiresAt - clock.nanos() > 0) {
             return Optional.of(cached.address);
         }
         // Callers of one name share a lookup; each holds it until it returns, so the caller with the shortest
@@ -214,15 +248,15 @@ public final class MdnsResolver implements AutoCloseable {
             shared.waiters++;
             return shared;
         });
-        var deadline = Timeouts.deadline(System.nanoTime(), timeout);
+        var deadline = Timeouts.deadline(clock.nanos(), timeout);
         try {
             while (true) {
-                var now = System.nanoTime();
+                var now = clock.nanos();
                 if (deadline - now <= 0 || closed) {
                     return Optional.empty();
                 }
                 sendQuery(key);
-                var result = lookup.await(Math.min(REPEAT_NANOS, deadline - now));
+                var result = lookup.await(Math.min(REPEAT_NANOS, deadline - now), clock);
                 if (result != null) {
                     return result.size() == 1 ? Optional.of(result.getFirst()) : Optional.empty();
                 }
@@ -320,7 +354,7 @@ public final class MdnsResolver implements AutoCloseable {
                 var distinct = addresses.stream().distinct().toList();
                 if (distinct.size() == 1) {
                     var ttl = Math.min(ttls.get(name), 120);
-                    var entry = new Cached(distinct.getFirst(), System.nanoTime() + Duration.ofSeconds(ttl).toNanos());
+                    var entry = new Cached(distinct.getFirst(), clock.nanos() + Duration.ofSeconds(ttl).toNanos());
                     synchronized (cache) {
                         cache.put(name, entry);
                     }
@@ -358,7 +392,7 @@ public final class MdnsResolver implements AutoCloseable {
     /// A cached answer.
     ///
     /// @param address   the address
-    /// @param expiresAt the [System#nanoTime()] the answer expires at
+    /// @param expiresAt the time of the resolver's clock the answer expires at
     private record Cached(InetAddress address, long expiresAt) {
     }
 
@@ -384,12 +418,12 @@ public final class MdnsResolver implements AutoCloseable {
             }
         }
 
-        /// {@return the answer, or `null` when `nanos` elapsed first}
-        List<InetAddress> await(long nanos) throws InterruptedException {
-            var deadline = System.nanoTime() + nanos;
+        /// {@return the answer, or `null` when `nanos` of `clock` elapsed first}
+        List<InetAddress> await(long nanos, MonotonicClock clock) throws InterruptedException {
+            var deadline = clock.nanos() + nanos;
             synchronized (lock) {
                 while (result == null) {
-                    var left = deadline - System.nanoTime();
+                    var left = deadline - clock.nanos();
                     if (left <= 0) {
                         return null;
                     }

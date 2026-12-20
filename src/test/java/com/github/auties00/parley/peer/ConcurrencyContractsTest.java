@@ -137,13 +137,13 @@ class ConcurrencyContractsTest {
 
     @Test
     @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    @DisplayName("a track listener added without a factory runs on a thread named parley-track-<n>")
+    @DisplayName("a track listener added without a factory runs on a listener thread of the default runtime")
     void trackListenerThreadName() throws Exception {
         var track = LocalTrack.audio("mic");
         var name = new java.util.concurrent.CompletableFuture<String>();
         try (var _ = track.addListener(_ -> name.complete(Thread.currentThread().getName()))) {
             track.requestKeyFrame(java.util.Optional.empty());
-            assertTrue(name.get(20, TimeUnit.SECONDS).startsWith("parley-track-"), name.getNow(""));
+            assertTrue(name.get(20, TimeUnit.SECONDS).startsWith("parley-listener-"), name.getNow(""));
         }
     }
 }

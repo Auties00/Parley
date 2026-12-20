@@ -4,6 +4,8 @@ import com.github.auties00.parley.diagnostics.ContextLogger;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.NetworkStack;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
 
 import java.io.IOException;
 import java.lang.System.Logger.Level;
@@ -174,6 +176,26 @@ public final class MdnsResponder implements AutoCloseable {
     /// @spec https://www.rfc-editor.org/rfc/rfc6762.html RFC 6762: Multicast DNS
     public static MdnsResponder open(NetworkStack stack) throws IOException {
         Objects.requireNonNull(stack, "stack cannot be null");
+        return open(stack, stack.threadFactory(), MonotonicClock.system());
+    }
+
+    /// {@return a responder on the multicast DNS groups of both families, as [#open(NetworkStack)] opens it, whose
+    /// reading threads come from `readers` and which measures time on `clock`}
+    ///
+    /// The threads that announce names and multicast records later come from `readers` too, or, when
+    /// [ParleyRuntime#asSingleFactory(ParleyThreadRole)] returned `readers`, from the [ParleyThreadRole#TIMER] role of
+    /// its runtime.
+    ///
+    /// @param stack   the network stack
+    /// @param readers the factory of the reading threads
+    /// @param clock   the clock of the multicast intervals and announcement delays
+    /// @throws IOException if neither socket can be opened
+    /// @spec https://www.rfc-editor.org/rfc/rfc6762.html RFC 6762: Multicast DNS
+    public static MdnsResponder open(NetworkStack stack, ThreadFactory readers, MonotonicClock clock)
+            throws IOException {
+        Objects.requireNonNull(stack, "stack cannot be null");
+        Objects.requireNonNull(readers, "readers cannot be null");
+        Objects.requireNonNull(clock, "clock cannot be null");
         var channels = new ArrayList<MdnsChannel>(2);
         IOException failure = null;
         for (var group : List.of(MdnsChannel.IPV4_GROUP, MdnsChannel.IPV6_GROUP)) {
@@ -190,7 +212,7 @@ public final class MdnsResponder implements AutoCloseable {
         if (channels.isEmpty()) {
             throw failure;
         }
-        return new MdnsResponder(channels, stack.threadFactory(), new OnLink.InterfaceSubnets(stack));
+        return new MdnsResponder(channels, readers, new OnLink.InterfaceSubnets(stack), clock);
     }
 
     /// Registers an address under a fresh `<uuid>.local` name, or returns the name it already has.
@@ -220,7 +242,8 @@ public final class MdnsResponder implements AutoCloseable {
         }
         addresses.put(name, address);
         try {
-            logContext.start(threadFactory, () -> runTimer(() -> announceTwice(name, address)));
+            logContext.start(ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.TIMER),
+                    () -> runTimer(() -> announceTwice(name, address)));
         } catch (IllegalStateException refused) {
             addresses.remove(name, address);
             names.remove(address, name);
@@ -260,10 +283,10 @@ public final class MdnsResponder implements AutoCloseable {
     ///
     /// @return whether the responder is still open and the thread was not interrupted; the interrupt status is kept
     private boolean awaitOpen(Duration delay) {
-        var deadline = System.nanoTime() + delay.toNanos();
+        var deadline = clock.nanos() + delay.toNanos();
         synchronized (multicastLock) {
             while (!closed) {
-                var left = deadline - System.nanoTime();
+                var left = deadline - clock.nanos();
                 if (left <= 0) {
                     return true;
                 }
@@ -327,7 +350,8 @@ public final class MdnsResponder implements AutoCloseable {
         }
         for (var key : deferred) {
             try {
-                logContext.start(threadFactory, () -> runTimer(() -> multicastLater(key)));
+                logContext.start(ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.TIMER),
+                        () -> runTimer(() -> multicastLater(key)));
             } catch (IllegalStateException refused) {
                 // The records are multicast again the next time they are asked for once the interval is over
                 synchronized (multicastLock) {

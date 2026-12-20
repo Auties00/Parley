@@ -2,6 +2,8 @@ package com.github.auties00.parley.framing;
 
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.MonotonicClock;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.net.StreamConnection;
 
 import java.io.IOException;
@@ -51,7 +53,9 @@ import java.util.concurrent.locks.ReentrantLock;
 /// and one writing virtual thread on each end of a loopback connection, loses the end of the stream in about 1 run in
 /// 100; with either thread a platform one, none in 2000). The connection's reader is the other thread, so a platform
 /// writer leaves at most one virtual thread parked on the socket. The platform thread takes the name, daemon status
-/// and uncaught exception handler of the thread the factory made.
+/// and uncaught exception handler of the thread the factory made, which the factory still creates first, so a factory
+/// that counts its threads sees the writer; a factory (or the [ParleyThreadRole#WRITER] role of a runtime) that makes
+/// platform threads has its own thread used as it is.
 public final class FrameWriter implements AutoCloseable {
     /// Whether the writer thread is made a platform thread when the factory makes a virtual one: on Windows only,
     /// where two virtual threads parked on one socket can lose a wakeup.
@@ -155,7 +159,10 @@ public final class FrameWriter implements AutoCloseable {
     /// Creates the writer and starts its thread.
     ///
     /// @param connection     the connection written to
-    /// @param threadFactory  the factory of the writer thread and of the stall watchdog
+    /// @param threadFactory  the factory of the writer thread and of the stall watchdog; one
+    ///                       [ParleyRuntime#asSingleFactory(ParleyThreadRole)] returned starts the writer from the
+    ///                       runtime's [ParleyThreadRole#WRITER] role and the watchdog from its
+    ///                       [ParleyThreadRole#TIMER] role
     /// @param clock          the clock of the stall timeout
     /// @param maxQueuedBytes the bytes the queue holds at most, positive
     /// @param stallTimeout   the longest a single frame's write may take before the writer fails
@@ -172,11 +179,12 @@ public final class FrameWriter implements AutoCloseable {
         this.maxQueuedBytes = maxQueuedBytes;
         this.stallNanos = stallTimeout.toNanos();
         var body = LogContext.current().bind(this::run);
-        var thread = threadFactory.newThread(body);
+        var thread = ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.WRITER).newThread(body);
         if (thread == null) {
             throw new IllegalStateException("the thread factory refused to create a thread");
         }
-        var watchdog = threadFactory.newThread(LogContext.current().bind(this::watchStall));
+        var watchdog = ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.TIMER)
+                .newThread(LogContext.current().bind(this::watchStall));
         if (watchdog == null) {
             throw new IllegalStateException("the thread factory refused to create a thread");
         }

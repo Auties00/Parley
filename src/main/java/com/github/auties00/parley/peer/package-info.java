@@ -57,7 +57,7 @@
 /// tone players and its listeners, through the configuration's [java.util.concurrent.ThreadFactory]. A track belongs
 /// to no connection, so [LocalTrack#addListener(java.util.function.Consumer, java.util.concurrent.ThreadFactory)]
 /// takes the factory of its listener's thread, and the overload without one starts a virtual thread named
-/// `parley-track-<n>`. The methods named `await...` and the event streams' `next` wait, taking a
+/// `parley-listener-<n>`, from the default [com.github.auties00.parley.net.ParleyRuntime]. The methods named `await...` and the event streams' `next` wait, taking a
 /// [java.time.Duration] or being interruptible; besides them only [PeerConnection#close()] waits, for a bounded time
 /// (up to about a second for a TURN allocation in progress), and a signaling method called during a close waits for
 /// it to finish, as [PeerConnection] describes.

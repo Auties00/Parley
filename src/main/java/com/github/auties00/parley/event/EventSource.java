@@ -1,6 +1,8 @@
 package com.github.auties00.parley.event;
 
 import com.github.auties00.parley.diagnostics.LogContext;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -204,7 +206,8 @@ public final class EventSource<E> {
     /// if this call claimed it, stays with the source for the next stream.
     ///
     /// @param listener the listener
-    /// @param threads  the factory of the listener's thread
+    /// @param threads  the factory of the listener's thread; one [ParleyRuntime#asSingleFactory(ParleyThreadRole)]
+    ///                 returned starts it from the runtime's [ParleyThreadRole#LISTENER] role
     /// @return the registration, which stops the listener after the event it is handling when closed
     /// @throws IllegalStateException if `threads` returns `null` instead of a thread
     public Subscription addListener(Consumer<? super E> listener, ThreadFactory threads) {
@@ -225,7 +228,8 @@ public final class EventSource<E> {
         }
         try {
             var subscription = new ListenerSubscription(stream, true);
-            var thread = threads.newThread(LogContext.inherit(() -> subscription.run(listener)));
+            var thread = ParleyRuntime.roleThreads(threads, ParleyThreadRole.LISTENER)
+                    .newThread(LogContext.inherit(() -> subscription.run(listener)));
             if (thread == null) {
                 throw new IllegalStateException("the thread factory refused to create a listener thread");
             }

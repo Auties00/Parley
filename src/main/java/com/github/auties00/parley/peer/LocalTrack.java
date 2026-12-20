@@ -7,6 +7,8 @@ import com.github.auties00.parley.event.Subscription;
 import com.github.auties00.parley.media.EncodedFrame;
 import com.github.auties00.parley.media.MediaKind;
 import com.github.auties00.parley.net.MonotonicClock;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.payload.PacketizerConfig;
 import com.github.auties00.parley.timeout.Timeouts;
 
@@ -90,9 +92,6 @@ import java.util.function.Function;
 /// @spec https://www.w3.org/TR/mediacapture-streams/ Media Capture and Streams
 /// @spec https://www.w3.org/TR/webrtc-encoded-transform/ WebRTC Encoded Transform
 public abstract sealed class LocalTrack implements AutoCloseable permits LocalEncodedTrack, LocalForwardedTrack {
-    /// The factory of the threads [#addListener(Consumer)] starts, named so a thread dump tells them apart.
-    private static final ThreadFactory LISTENER_THREADS = Thread.ofVirtual().name("parley-track-", 0).factory();
-
     /// The track id, which `a=msid` carries.
     private final String id;
     /// The media kind.
@@ -384,11 +383,12 @@ public abstract sealed class LocalTrack implements AutoCloseable permits LocalEn
         return events.open();
     }
 
-    /// Calls `listener` with every event of [#events()], in order, on a virtual thread of its own named
-    /// `parley-track-<n>`.
+    /// Calls `listener` with every event of [#events()], in order, on a thread of its own from the
+    /// [ParleyThreadRole#LISTENER] role of [ParleyRuntime#defaults()], a virtual thread named `parley-listener-<n>`.
     ///
     /// A track belongs to no connection until it is added to one, so the listener's thread does not come from a
-    /// connection's configured factory; [#addListener(Consumer, ThreadFactory)] names the factory. The first stream
+    /// connection's configured factory; [#addListener(Consumer, ParleyRuntime)] and
+    /// [#addListener(Consumer, ThreadFactory)] name where it comes from. The first stream
     /// or listener of the track also gets the events raised before it.
     ///
     /// The listener queues at most [EventSource#DEFAULT_CAPACITY] events it has not handled yet: one that
@@ -399,7 +399,24 @@ public abstract sealed class LocalTrack implements AutoCloseable permits LocalEn
     ///                 following events
     /// @return the registration, which stops the listener when closed
     public Subscription addListener(Consumer<? super LocalTrackEvent> listener) {
-        return addListener(listener, LISTENER_THREADS);
+        return addListener(listener, ParleyRuntime.defaults());
+    }
+
+    /// Calls `listener` with every event of [#events()], in order, on a thread of the [ParleyThreadRole#LISTENER]
+    /// role of `runtime`; the first stream or listener of the track also gets the events raised before it.
+    ///
+    /// The listener queues at most [EventSource#DEFAULT_CAPACITY] events it has not handled yet: one that
+    /// falls further behind (blocked on a signaling write, a decoder or a lock) loses the oldest, which
+    /// [Subscription#dropped()] counts.
+    ///
+    /// @param listener the listener; one that throws a [RuntimeException] is logged and keeps receiving the
+    ///                 following events
+    /// @param runtime  the runtime the listener's thread comes from
+    /// @return the registration, which stops the listener when closed
+    /// @throws IllegalStateException if the runtime's factory refuses to create the thread
+    public Subscription addListener(Consumer<? super LocalTrackEvent> listener, ParleyRuntime runtime) {
+        Objects.requireNonNull(runtime, "runtime cannot be null");
+        return addListener(listener, runtime.threads(ParleyThreadRole.LISTENER));
     }
 
     /// Calls `listener` with every event of [#events()], in order, on one thread `threads` creates; the first

@@ -39,7 +39,8 @@ final class BoundedResolution {
             return List.of(literal.get());
         }
         var lookup = new FutureTask<>(() -> stack.resolve(hostName));
-        var thread = stack.threadFactory().newThread(LogContext.inherit(lookup));
+        var thread = ParleyRuntime.roleThreads(stack.threadFactory(), ParleyThreadRole.SHORT_LIVED)
+                .newThread(LogContext.inherit(lookup));
         if (thread == null) {
             throw new IOException("the thread factory refused the thread resolving " + hostName);
         }
