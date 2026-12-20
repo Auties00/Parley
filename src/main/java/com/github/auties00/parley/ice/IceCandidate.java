@@ -295,7 +295,7 @@ public record IceCandidate(String foundation, int component, IceProtocol protoco
     }
 
     /// {@return whether every character of `text` is an `ice-char`: a letter, a digit, `+` or `/`}
-    private static boolean isIceChars(String text) {
+    static boolean isIceChars(String text) {
         for (var i = 0; i < text.length(); i++) {
             var c = text.charAt(i);
             if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '+' || c == '/')) {

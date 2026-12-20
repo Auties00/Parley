@@ -1,7 +1,9 @@
 package com.github.auties00.parley.ice;
 
 import com.github.auties00.parley.net.DatagramEndpoint;
+import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.NetworkStack;
+import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.stun.StunMessage;
 
 import java.io.IOException;
@@ -22,6 +24,7 @@ import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -122,6 +125,9 @@ public final class IceUdpMux implements AutoCloseable {
     /// The socket.
     private final DatagramEndpoint socket;
 
+    /// The clock transactions and bindings are timed with.
+    private final MonotonicClock clock;
+
     /// The agents' IPv4 shares by local username fragment.
     private final ConcurrentHashMap<String, Share> byUfrag4 = new ConcurrentHashMap<>();
 
@@ -150,12 +156,14 @@ public final class IceUdpMux implements AutoCloseable {
     /// Whether the mux was closed.
     private volatile boolean closed;
 
-    /// Creates a mux over a bound socket.
-    private IceUdpMux(DatagramEndpoint socket) {
+    /// Creates a mux over a bound socket, measuring time with `clock`.
+    private IceUdpMux(DatagramEndpoint socket, MonotonicClock clock) {
         this.socket = socket;
+        this.clock = clock;
     }
 
-    /// Binds the mux's socket and starts reading it.
+    /// Binds the mux's socket and starts reading it on a thread of the stack's [NetworkStack#threadFactory()],
+    /// measuring the age of transactions and bindings with the system clock.
     ///
     /// @param stack the network stack that binds the socket and starts its reading thread
     /// @param local the address and port to bind; `0.0.0.0` covers every IPv4 host address, and `::` every host
@@ -164,10 +172,33 @@ public final class IceUdpMux implements AutoCloseable {
     /// @throws IOException if the socket cannot be bound
     public static IceUdpMux open(NetworkStack stack, InetSocketAddress local) throws IOException {
         Objects.requireNonNull(stack, "stack cannot be null");
+        return open(stack, local, stack.threadFactory(), MonotonicClock.system());
+    }
+
+    /// Binds the mux's socket through `stack` and starts reading it on a thread of the runtime's
+    /// [reader factory][ParleyRuntime#readerThreads(NetworkStack)], measuring the age of transactions and bindings
+    /// with the runtime's clock.
+    ///
+    /// @param stack   the network stack that binds the socket
+    /// @param local   the address and port to bind; `0.0.0.0` covers every IPv4 host address, and `::` every host
+    ///                address of both families
+    /// @param runtime the runtime
+    /// @return the mux
+    /// @throws IOException if the socket cannot be bound
+    public static IceUdpMux open(NetworkStack stack, InetSocketAddress local, ParleyRuntime runtime)
+            throws IOException {
+        Objects.requireNonNull(stack, "stack cannot be null");
+        Objects.requireNonNull(runtime, "runtime cannot be null");
+        return open(stack, local, runtime.readerThreads(stack), runtime.clock());
+    }
+
+    /// Binds the mux's socket through `stack` and starts its reading thread from `readers`.
+    private static IceUdpMux open(NetworkStack stack, InetSocketAddress local, ThreadFactory readers,
+                                  MonotonicClock clock) throws IOException {
         Objects.requireNonNull(local, "local cannot be null");
         var socket = stack.bindUdp(local);
-        var mux = new IceUdpMux(socket);
-        var reader = stack.threadFactory().newThread(mux::readLoop);
+        var mux = new IceUdpMux(socket, clock);
+        var reader = readers.newThread(mux::readLoop);
         if (reader == null) {
             socket.close();
             throw new IOException("the thread factory refused the mux's reading thread");
@@ -379,7 +410,7 @@ public final class IceUdpMux implements AutoCloseable {
         if (!StunMessage.isStun(datagram) || (datagram.getShort(datagram.position()) & 0x0110) != 0) {
             return;
         }
-        var now = System.nanoTime();
+        var now = clock.nanos();
         var key = TransactionKey.of(datagram);
         var existing = byTransaction.get(key);
         if (existing != null && existing.share == share) {
@@ -436,7 +467,7 @@ public final class IceUdpMux implements AutoCloseable {
         /// The share that sent the request.
         private final Share share;
 
-        /// When it was last transmitted, in `System.nanoTime()` nanoseconds.
+        /// When it was last transmitted, in nanoseconds of the mux's clock.
         private volatile long sentNanos;
 
         /// Creates a route of a request sent at `sentNanos`.
@@ -458,7 +489,7 @@ public final class IceUdpMux implements AutoCloseable {
         /// The share the address is bound to.
         private final Share share;
 
-        /// When the share's agent last authenticated traffic from the address, in `System.nanoTime()` nanoseconds.
+        /// When the share's agent last authenticated traffic from the address, in nanoseconds of the mux's clock.
         private volatile long confirmedNanos;
 
         /// Creates a binding confirmed at `now`.
@@ -560,7 +591,7 @@ public final class IceUdpMux implements AutoCloseable {
             if (shareClosed) {
                 return true;
             }
-            var now = System.nanoTime();
+            var now = clock.nanos();
             var binding = byRemote.compute(remote, (_, current) -> {
                 if (current != null && current.share == this) {
                     current.confirmedNanos = now;

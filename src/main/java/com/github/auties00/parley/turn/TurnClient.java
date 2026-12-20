@@ -7,6 +7,8 @@ import com.github.auties00.parley.framing.FrameWriter;
 import com.github.auties00.parley.net.DatagramEndpoint;
 import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.NetworkStack;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.net.StreamConnection;
 import com.github.auties00.parley.stun.StunAddressFamily;
 import com.github.auties00.parley.stun.StunAttribute.ErrorCode;
@@ -85,7 +87,9 @@ import java.util.Set;
 ///
 /// The client starts its threads through the stack's [NetworkStack#threadFactory()]: the reading thread, which also
 /// delivers relayed data to the allocation's [TurnDataReceiver], once allocated the refresh timer, and over TCP and
-/// TLS a writer thread. Over a stream, sending only queues the message for the writer thread, so a server that stops
+/// TLS a writer thread. A client connected with a [ParleyRuntime] starts them from the runtime's
+/// [ParleyThreadRole#READER] (see [ParleyRuntime#readerThreads(NetworkStack)]), [ParleyThreadRole#TIMER] and
+/// [ParleyThreadRole#WRITER] roles. Over a stream, sending only queues the message for the writer thread, so a server that stops
 /// reading never blocks a sender or [#close()]: a message that does not fit the queue is dropped as a datagram would
 /// be, and a write that makes no progress for thirty seconds closes the connection. Blocking methods block only their
 /// caller; every method is safe for concurrent use.
@@ -127,6 +131,10 @@ public final class TurnClient implements AutoCloseable {
 
     /// The clock of round-trip times and refresh deadlines.
     private final MonotonicClock clock;
+
+    /// The factories of the client's threads by role: the runtime it was connected with or, without one, a runtime
+    /// whose every role is the stack's own factory.
+    private final ParleyRuntime runtime;
 
     /// The refresh intervals.
     private final TurnTimers timers;
@@ -185,12 +193,13 @@ public final class TurnClient implements AutoCloseable {
     private volatile int trafficClass;
 
     /// Creates a client over an open connection; the reading thread is not started.
-    private TurnClient(TurnServer server, TurnCredentials credentials, NetworkStack stack, MonotonicClock clock,
+    private TurnClient(TurnServer server, TurnCredentials credentials, NetworkStack stack, ParleyRuntime runtime,
                        TurnTimers timers, Link link) {
         this.server = server;
         this.credentials = credentials;
         this.stack = stack;
-        this.clock = clock;
+        this.clock = runtime.clock();
+        this.runtime = runtime;
         this.timers = timers;
         this.link = link;
     }
@@ -213,15 +222,61 @@ public final class TurnClient implements AutoCloseable {
         return connect(server, credentials, stack, clock, timeout, TurnTimers.DEFAULT);
     }
 
+    /// Connects to a TURN server through the network stack of a runtime, with its clock and its threads; see
+    /// [#connect(TurnServer,TurnCredentials,NetworkStack,MonotonicClock,Duration)].
+    ///
+    /// The connection is opened through [ParleyRuntime#networkStackOrSystem()], and the client starts its reading
+    /// thread from the runtime's [reader factory][ParleyRuntime#readerThreads(NetworkStack)], its refresh timer
+    /// from [ParleyThreadRole#TIMER] and its writer from [ParleyThreadRole#WRITER].
+    ///
+    /// @param server      the server
+    /// @param credentials the long-term credentials
+    /// @param runtime     the runtime
+    /// @param timeout     the longest time connecting may take, resolving the server name included
+    /// @return the connected client
+    /// @throws IOException if the server cannot be resolved or reached, or not within `timeout`
+    public static TurnClient connect(TurnServer server, TurnCredentials credentials, ParleyRuntime runtime,
+                                     Duration timeout) throws IOException {
+        Objects.requireNonNull(runtime, "runtime cannot be null");
+        return connect(server, credentials, runtime.networkStackOrSystem(), runtime, timeout);
+    }
+
+    /// Connects to a TURN server through `stack`, with the clock and threads of a runtime; the stack wins over the
+    /// runtime's. See [#connect(TurnServer,TurnCredentials,ParleyRuntime,Duration)].
+    ///
+    /// @param server      the server
+    /// @param credentials the long-term credentials
+    /// @param stack       the network stack
+    /// @param runtime     the runtime
+    /// @param timeout     the longest time connecting may take, resolving the server name included
+    /// @return the connected client
+    /// @throws IOException if the server cannot be resolved or reached, or not within `timeout`
+    public static TurnClient connect(TurnServer server, TurnCredentials credentials, NetworkStack stack,
+                                     ParleyRuntime runtime, Duration timeout) throws IOException {
+        Objects.requireNonNull(stack, "stack cannot be null");
+        Objects.requireNonNull(runtime, "runtime cannot be null");
+        return connect(server, credentials, stack, runtime, timeout, TurnTimers.DEFAULT);
+    }
+
     /// Connects to a TURN server with the given refresh intervals; see
     /// [#connect(TurnServer,TurnCredentials,NetworkStack,MonotonicClock,Duration)].
     static TurnClient connect(TurnServer server, TurnCredentials credentials, NetworkStack stack,
                               MonotonicClock clock, Duration timeout, TurnTimers timers) throws IOException {
+        Objects.requireNonNull(stack, "stack cannot be null");
+        Objects.requireNonNull(clock, "clock cannot be null");
+        return connect(server, credentials, stack,
+                ParleyRuntime.builder().threads(stack.threadFactory()).clock(clock).build(), timeout, timers);
+    }
+
+    /// Connects to a TURN server with the given runtime and refresh intervals; see
+    /// [#connect(TurnServer,TurnCredentials,NetworkStack,MonotonicClock,Duration)].
+    static TurnClient connect(TurnServer server, TurnCredentials credentials, NetworkStack stack,
+                              ParleyRuntime runtime, Duration timeout, TurnTimers timers) throws IOException {
         Objects.requireNonNull(server, "server cannot be null");
         Objects.requireNonNull(credentials, "credentials cannot be null");
         Objects.requireNonNull(stack, "stack cannot be null");
-        Objects.requireNonNull(clock, "clock cannot be null");
         Objects.requireNonNull(timeout, "timeout cannot be null");
+        var clock = runtime.clock();
         Link link = switch (server.transport()) {
             case UDP -> {
                 var address = stack.resolve(server.host(), timeout).getFirst();
@@ -231,11 +286,12 @@ public final class TurnClient implements AutoCloseable {
                 var endpoint = stack.bindUdp(new InetSocketAddress(wildcard, 0));
                 yield new UdpLink(endpoint, new InetSocketAddress(address, server.port()), clock);
             }
-            case TCP -> new StreamLink(stack.connectTcp(server.unresolvedAddress(), timeout), stack, clock);
-            case TLS -> new StreamLink(stack.connectTls(server.unresolvedAddress(), server.host(), timeout), stack, clock);
+            case TCP -> new StreamLink(stack.connectTcp(server.unresolvedAddress(), timeout), runtime, clock);
+            case TLS -> new StreamLink(stack.connectTls(server.unresolvedAddress(), server.host(), timeout), runtime,
+                    clock);
         };
         try {
-            var client = new TurnClient(server, credentials, stack, clock, timers, link);
+            var client = new TurnClient(server, credentials, stack, runtime, timers, link);
             client.startReading(link);
             return client;
         } catch (Throwable failure) {
@@ -268,8 +324,8 @@ public final class TurnClient implements AutoCloseable {
                 var endpoint = stack.bindUdp(new InetSocketAddress(wildcard, 0));
                 yield new UdpLink(endpoint, address, clock);
             }
-            case TCP -> new StreamLink(stack.connectTcp(address, timeout), stack, clock);
-            case TLS -> new StreamLink(stack.connectTls(address, tlsName, timeout), stack, clock);
+            case TCP -> new StreamLink(stack.connectTcp(address, timeout), runtime, clock);
+            case TLS -> new StreamLink(stack.connectTls(address, tlsName, timeout), runtime, clock);
         };
     }
 
@@ -284,7 +340,7 @@ public final class TurnClient implements AutoCloseable {
     ///
     /// @throws IllegalStateException if the stack's thread factory refuses the thread
     private Thread newReader(Link reading) {
-        var thread = stack.threadFactory().newThread(logContext.bind(() -> readLoop(reading)));
+        var thread = runtime.readerThreads(stack).newThread(logContext.bind(() -> readLoop(reading)));
         if (thread == null) {
             throw new IllegalStateException("the thread factory refused the TURN reading thread");
         }
@@ -535,7 +591,7 @@ public final class TurnClient implements AutoCloseable {
                 // the client without an allocation nothing would refresh
                 Thread refresher;
                 try {
-                    refresher = logContext.newThread(stack.threadFactory(), created::refreshLoop);
+                    refresher = logContext.newThread(runtime.threads(ParleyThreadRole.TIMER), created::refreshLoop);
                 } catch (IllegalStateException refused) {
                     created.deallocate();
                     throw new IllegalStateException("the thread factory refused the refresh thread of the TURN allocation",
@@ -1196,11 +1252,11 @@ public final class TurnClient implements AutoCloseable {
         /// cannot be started.
         ///
         /// @throws IllegalStateException if the stack's thread factory refuses the writer thread
-        StreamLink(StreamConnection connection, NetworkStack stack, MonotonicClock clock) {
+        StreamLink(StreamConnection connection, ParleyRuntime runtime, MonotonicClock clock) {
             this.connection = connection;
             this.transactions = new StunClientTransactions(clock);
             try {
-                this.writer = new FrameWriter(connection, stack.threadFactory(), clock,
+                this.writer = new FrameWriter(connection, runtime.asSingleFactory(ParleyThreadRole.WRITER), clock,
                         FrameWriter.DEFAULT_MAX_QUEUED_BYTES, STREAM_STALL_TIMEOUT, () -> {
                         });
             } catch (Throwable failure) {

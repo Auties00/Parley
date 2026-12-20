@@ -3,6 +3,7 @@ package com.github.auties00.parley.ice;
 import com.github.auties00.parley.stun.StunAttribute;
 import com.github.auties00.parley.stun.StunClass;
 import com.github.auties00.parley.stun.StunIntegrity;
+import com.github.auties00.parley.stun.StunKey;
 import com.github.auties00.parley.stun.StunMessage;
 import com.github.auties00.parley.stun.StunMethod;
 
@@ -23,6 +24,15 @@ final class ScriptedIcePeer implements AutoCloseable {
     /// The peer's ICE parameters.
     final IceParameters parameters = IceParameters.generate(false);
 
+    /// The username fragment the peer's candidates carry, its parameters' unless the test gave credentials.
+    final String usernameFragment;
+
+    /// The key the peer verifies requests and signs responses with, its parameters' unless the test gave credentials.
+    final StunKey key;
+
+    /// Whether the username fragment is one a candidate's `ufrag` attribute can carry.
+    private final boolean signalledUfrag;
+
     /// The sockets, one per remote candidate.
     final List<DatagramSocket> sockets = new ArrayList<>();
 
@@ -40,6 +50,15 @@ final class ScriptedIcePeer implements AutoCloseable {
     }
 
     ScriptedIcePeer(int count) throws SocketException {
+        this(count, null);
+    }
+
+    /// Creates a peer whose checks verify under `credentials` instead of its parameters, or under its parameters for
+    /// `null`.
+    ScriptedIcePeer(int count, IceCredentials credentials) throws SocketException {
+        this.usernameFragment = credentials == null ? parameters.usernameFragment() : credentials.usernameFragment();
+        this.key = credentials == null ? parameters.key() : credentials.integrityKey();
+        this.signalledUfrag = credentials == null;
         for (var index = 0; index < count; index++) {
             var socket = new DatagramSocket(new InetSocketAddress(InetAddress.ofLiteral("127.0.0.1"), 0));
             sockets.add(socket);
@@ -64,14 +83,15 @@ final class ScriptedIcePeer implements AutoCloseable {
     IceCandidate hostCandidate(int index, int localPreference) {
         return new IceCandidate("p" + index, 1, IceProtocol.UDP, IceCandidate.computePriority(126, localPreference, 1),
                 "127.0.0.1", address(index).getPort(), IceCandidateType.HOST, java.util.Optional.empty(),
-                java.util.Optional.empty(), java.util.Optional.of(parameters.usernameFragment()),
+                java.util.Optional.empty(),
+                signalledUfrag ? java.util.Optional.of(usernameFragment) : java.util.Optional.empty(),
                 java.util.Optional.empty());
     }
 
     /// Sends a Binding request to `target` from socket `index`, signed with the agent's key.
     void sendRequest(int index, InetSocketAddress target, long priority, List<StunAttribute> extra) throws Exception {
         var attributes = new ArrayList<StunAttribute>(List.of(
-                new StunAttribute.Username(agentParameters.usernameFragment() + ":" + parameters.usernameFragment()),
+                new StunAttribute.Username(agentParameters.usernameFragment() + ":" + usernameFragment),
                 new StunAttribute.Priority(priority),
                 new StunAttribute.IceControlled(42L)));
         attributes.addAll(extra);
@@ -99,10 +119,10 @@ final class ScriptedIcePeer implements AutoCloseable {
                 var message = StunMessage.decode(data);
                 var source = (InetSocketAddress) packet.getSocketAddress();
                 received.add(new Received(index, message, source));
-                if (message.messageClass() == StunClass.REQUEST && message.verifyIntegrity(parameters.key())
+                if (message.messageClass() == StunClass.REQUEST && message.verifyIntegrity(key)
                         && answer.test(index, message)) {
                     var response = message.successResponse(List.of(new StunAttribute.XorMappedAddress(source)))
-                            .encode(parameters.key(), StunIntegrity.HMAC_SHA1, true);
+                            .encode(key, StunIntegrity.HMAC_SHA1, true);
                     send(index, response, source);
                 }
             } catch (Exception exception) {
@@ -111,6 +131,12 @@ final class ScriptedIcePeer implements AutoCloseable {
                 }
             }
         }
+    }
+
+    /// {@return the requests received on socket `index`}
+    long requests(int index) {
+        return received.stream().filter(entry -> entry.socket() == index
+                && entry.message().messageClass() == StunClass.REQUEST).count();
     }
 
     /// {@return the requests received on socket `index` that carry `USE-CANDIDATE`}

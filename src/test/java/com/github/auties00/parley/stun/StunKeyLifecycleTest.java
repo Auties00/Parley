@@ -40,7 +40,7 @@ class StunKeyLifecycleTest {
         var oldRemote = IceParameters.generate();
         try (var agent = IceAgent.builder().build()) {
             agent.setRemoteParameters(oldRemote);
-            var key = keyOf(agent, oldRemote);
+            var key = agent.remoteCredentials().orElseThrow().integrityKey();
             StunMessage.request(StunMethod.BINDING, java.util.List.of()).encode(key, StunIntegrity.HMAC_SHA1, false);
             assertTrue(key.holdsMacState());
             agent.setRemoteParameters(IceParameters.generate());

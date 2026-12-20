@@ -6,7 +6,9 @@
 /// server-reflexive candidates from `stun:` servers, relayed candidates from `turn:` and `turns:` servers through
 /// [com.github.auties00.parley.turn.TurnClient], ICE-TCP candidates, and `.local` names through multicast DNS. It
 /// reports what happens as [IceEvent]s and its counters as [IceTransportStatistics]; the local and remote
-/// [IceParameters] are the `a=ice-ufrag` and `a=ice-pwd` of the session descriptions.
+/// [IceParameters] are the `a=ice-ufrag` and `a=ice-pwd` of the session descriptions. For a peer whose credentials,
+/// nomination or liveness do not follow SDP and RFC 7675, the agent takes [IceCredentials], a [Nomination] and a
+/// [ConsentPolicy].
 ///
 /// Unless otherwise noted, passing `null` to a method or constructor of a type in this package throws
 /// [NullPointerException].
