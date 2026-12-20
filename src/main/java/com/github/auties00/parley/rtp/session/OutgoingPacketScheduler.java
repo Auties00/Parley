@@ -15,8 +15,11 @@ import java.util.Objects;
 /// # Threading
 ///
 /// [#schedule] is called on the thread that sends media (the application's) or the session's own threads
-/// (retransmissions, FEC), possibly concurrently; it must not block for long. A sink may be called on any thread, at
-/// most once per scheduled packet.
+/// (retransmissions, FEC), possibly concurrently; it must not block for long on its own account. A scheduler may call
+/// the sink on the calling thread, as [#immediate()] always does and a pacer does for a packet it sends inline: the
+/// sink then runs the whole send path below the session (protection, the transport, and any layer it writes
+/// through, such as a data channel's association and its DTLS), so the call blocks for as long as that path does,
+/// waiting on its locks included. A sink may be called on any thread, at most once per scheduled packet.
 ///
 /// @implSpec An implementation must call [PacketSink#send(ByteBuffer)] (or [PacketSink#send(ByteBuffer, boolean)])
 /// exactly once for every packet it does not drop, with the buffer it received, keeping the packets of one SSRC in

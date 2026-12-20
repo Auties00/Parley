@@ -12,8 +12,8 @@
 /// - [RtpStreamRewriter] keeps one output stream continuous across the simulcast switches of an SFU.
 ///
 /// Statistics are immutable snapshots ([SendStreamStatistics], [ReceiveStreamStatistics]). A local SSRC that changes
-/// after a collision is reported as an [SsrcChange]; every packet that left reaches the congestion controller as a
-/// [SentPacket].
+/// after a collision is reported as an [SsrcChange], and a [CollisionPolicy] decides whether a collision changes one;
+/// every packet that left reaches the congestion controller as a [SentPacket].
 ///
 /// Unless otherwise noted, passing `null` to a method or constructor of a type in this package throws
 /// [NullPointerException].

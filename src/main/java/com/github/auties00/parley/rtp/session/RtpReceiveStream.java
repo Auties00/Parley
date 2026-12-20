@@ -452,7 +452,8 @@ public final class RtpReceiveStream {
             if (mediaSsrc < 0) {
                 throw new IllegalStateException("the media SSRC is not known yet");
             }
-            packets = Nack.split(session.feedbackSsrc(), mediaSsrc, values, 0, count, session.maxFeedbackBytes());
+            packets = Nack.split(session.feedbackMessageSsrc(), mediaSsrc, values, 0, count,
+                    session.maxFeedbackBytes());
             nackCount += packets.size();
             markNacked(values, count);
         } finally {
@@ -1435,7 +1436,7 @@ public final class RtpReceiveStream {
         }
         var due = leaving ? nack.due(nowNanos, session.rttNanos()) : 0;
         if (due != 0) {
-            var pieces = Nack.split(session.feedbackSsrc(), mediaSsrc, nack.dueSequences(), 0, due,
+            var pieces = Nack.split(session.feedbackMessageSsrc(), mediaSsrc, nack.dueSequences(), 0, due,
                     session.maxFeedbackBytes());
             for (var piece : pieces) {
                 work.addFeedback(piece);
@@ -1481,12 +1482,12 @@ public final class RtpReceiveStream {
         keyFrameNeededAfter = Long.MIN_VALUE;
         if (method == KeyFrameMethod.PLI) {
             pliCount++;
-            return Optional.of(new PictureLossIndication(session.feedbackSsrc(), mediaSsrc));
+            return Optional.of(new PictureLossIndication(session.feedbackMessageSsrc(), mediaSsrc));
         }
         firCount++;
         var entry = new FullIntraRequest.Entry(mediaSsrc, firSequence);
         firSequence = (firSequence + 1) & 0xFF;
-        return Optional.of(new FullIntraRequest(session.feedbackSsrc(), List.of(entry)));
+        return Optional.of(new FullIntraRequest(session.feedbackMessageSsrc(), List.of(entry)));
     }
 
     /// Takes back the numbers of a NACK of this stream's tracker that could not leave, so the retries it counted are

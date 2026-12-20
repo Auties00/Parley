@@ -1,6 +1,7 @@
 package com.github.auties00.parley.jitter;
 
 import com.github.auties00.parley.net.MonotonicClock;
+import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.payload.DepacketizerConfig;
 import com.github.auties00.parley.timeout.Timeouts;
 
@@ -91,6 +92,16 @@ public record VideoAssemblerConfig(MonotonicClock clock, boolean retransmissions
     public VideoAssemblerConfig withClock(MonotonicClock newClock) {
         return new VideoAssemblerConfig(newClock, retransmissions, initialRtt, minimumWait, maximumWait,
                 keyFrameRequestInterval, maxRetransmissionRequests, maxPackets, depacketizer, maximumPlayoutDelay);
+    }
+
+    /// {@return a copy measuring time on the clock of `runtime` when the clock is still [MonotonicClock#system()]}
+    ///
+    /// A clock set with [#withClock(MonotonicClock)], before or after this call, wins over the runtime's.
+    ///
+    /// @param runtime the runtime
+    public VideoAssemblerConfig withRuntime(ParleyRuntime runtime) {
+        Objects.requireNonNull(runtime, "runtime cannot be null");
+        return clock == MonotonicClock.system() ? withClock(runtime.clock()) : this;
     }
 
     /// {@return a copy with NACKs turned on or off}

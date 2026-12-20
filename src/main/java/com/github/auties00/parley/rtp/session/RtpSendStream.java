@@ -66,8 +66,12 @@ import java.util.function.Consumer;
 ///
 /// # Threading
 ///
-/// Every method is thread-safe. The key frame listener is called on the transport's RTCP reader thread and must not
-/// block.
+/// Every method is thread-safe. A send returns once the session's [OutgoingPacketScheduler] took its packets; a
+/// scheduler that sends a packet on the calling thread, as [OutgoingPacketScheduler#immediate()] does and a pacer does
+/// for unpaced audio with nothing queued ahead, runs the whole send path below the session before the send returns,
+/// so the send blocks for as long as that path does (protection, the transport, and any association or DTLS layer it
+/// writes through, waiting on their locks). The key frame listener is called on the transport's RTCP reader thread
+/// and must not block.
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc3550.html RFC 3550: RTP: A Transport Protocol for Real-Time Applications
 /// @spec https://www.rfc-editor.org/rfc/rfc4585.html RFC 4585: Extended RTP Profile for Real-time Transport Control Protocol (RTCP)-Based Feedback (RTP/AVPF)

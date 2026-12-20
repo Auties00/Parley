@@ -1,6 +1,7 @@
 package com.github.auties00.parley.jitter;
 
 import com.github.auties00.parley.net.MonotonicClock;
+import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.payload.DepacketizerConfig;
 import com.github.auties00.parley.timeout.Timeouts;
 
@@ -75,6 +76,16 @@ public record AudioPlayoutConfig(MonotonicClock clock, Duration minimumDelay, Du
     public AudioPlayoutConfig withClock(MonotonicClock newClock) {
         return new AudioPlayoutConfig(newClock, minimumDelay, maximumDelay, jitterBufferTarget, defaultFrameDuration,
                 maxPackets, depacketizer);
+    }
+
+    /// {@return a copy measuring time on the clock of `runtime` when the clock is still [MonotonicClock#system()]}
+    ///
+    /// A clock set with [#withClock(MonotonicClock)], before or after this call, wins over the runtime's.
+    ///
+    /// @param runtime the runtime
+    public AudioPlayoutConfig withRuntime(ParleyRuntime runtime) {
+        Objects.requireNonNull(runtime, "runtime cannot be null");
+        return clock == MonotonicClock.system() ? withClock(runtime.clock()) : this;
     }
 
     /// {@return a copy with other delay bounds}

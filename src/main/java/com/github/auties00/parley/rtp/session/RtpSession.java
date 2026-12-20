@@ -5,6 +5,8 @@ import com.github.auties00.parley.diagnostics.ContextLogger;
 import com.github.auties00.parley.diagnostics.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.MonotonicClock;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.rtp.NtpTime;
 import com.github.auties00.parley.rtp.RtpFormatException;
 import com.github.auties00.parley.rtp.RtpPacket;
@@ -45,6 +47,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.SplittableRandom;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -94,6 +97,19 @@ import java.util.random.RandomGenerator;
 /// ([RtpTransport#retireSendSource(long)]): the transport forgets the SRTP state it kept for sending on it, and the
 /// session never picks it again nor accepts it for a new stream, so what each change leaves behind is one number.
 ///
+/// Renumbering is the [CollisionPolicy#rfc3550()] policy, the default. Under [CollisionPolicy#fixedSsrcs()] a collision
+/// never moves a local stream: the packet that carries the local SSRC is dropped and counted as an ignored collision,
+/// for a session whose SSRCs the application derives, or that a relay reflects packets back to.
+///
+/// # Feedback sender SSRC
+///
+/// The session sends its NACK, PLI and FIR messages from the SSRC its reports come from (the first send stream's, or
+/// [#localSsrc()] without one), unless [Builder#feedbackSenderSsrc(long)] names another: then those messages, and
+/// only those, are sent from it, while sender and receiver reports, source descriptions, extended reports and BYEs keep
+/// their SSRC. The session sends no RTP from the feedback sender SSRC, so a remote packet carrying it is never a
+/// collision: participants that all send feedback from one agreed SSRC, as some relays and group setups require, see
+/// each other's feedback as ordinary RTCP.
+///
 /// # Leaving
 ///
 /// [#removeSendStream(RtpSendStream)] and [#close()] announce the leaving SSRCs (media, RTX and FlexFEC) in a compound
@@ -140,6 +156,9 @@ import java.util.random.RandomGenerator;
 /// @spec https://www.rfc-editor.org/rfc/rfc8888.html RFC 8888: RTP Control Protocol (RTCP) Feedback for Congestion Control
 public final class RtpSession implements AutoCloseable {
     private static final System.Logger LOGGER = ContextLogger.of(RtpSession.class);
+
+    /// The factory of the timer thread of a session given no factory and no runtime.
+    private static final ThreadFactory DEFAULT_THREAD_FACTORY = Thread.ofVirtual().name("parley-rtp-", 0).factory();
 
     /// The diagnostic context of the session, captured when it is created.
     private final LogContext logContext = LogContext.current().withComponent("rtp");
@@ -233,6 +252,10 @@ public final class RtpSession implements AutoCloseable {
     private final Consumer<? super UnsignaledStream> unsignaledStreamListener;
     private final Consumer<? super RtcpPacket> rtcpListener;
     private final Consumer<? super SsrcChange> ssrcChangedListener;
+    /// The SSRC NACK, PLI and FIR messages are sent from, or `-1` to send them from [#feedbackSsrc()].
+    private final long feedbackSenderSsrc;
+    /// Whether a collision moves the local stream to a new SSRC, as [CollisionPolicy#rfc3550()] does.
+    private final boolean renumberOnCollision;
     private final RtcpConfig rtcpConfig;
     private final String cname;
     /// The most bytes one feedback packet the session builds may take: whatever follows the empty receiver report
@@ -322,26 +345,40 @@ public final class RtpSession implements AutoCloseable {
 
     private RtpSession(Builder builder) {
         this.transport = builder.transport;
-        this.clock = builder.clock != null ? builder.clock : MonotonicClock.system();
-        this.wallClock = builder.wallClock;
+        var runtime = builder.runtime;
+        this.clock = builder.clock != null ? builder.clock : runtime != null ? runtime.clock() : MonotonicClock.system();
+        this.wallClock = builder.wallClock != null ? builder.wallClock
+                : runtime != null ? runtime.wallClock() : InstantSource.system();
         this.scheduler = builder.scheduler;
         this.feedbackObserver = builder.feedbackObserver;
         this.arrivalSink = arrivalSinkOf(builder.arrivalObserver);
         this.unsignaledStreamListener = builder.unsignaledStreamListener;
         this.rtcpListener = builder.rtcpListener;
         this.ssrcChangedListener = builder.ssrcChangedListener;
+        this.feedbackSenderSsrc = builder.feedbackSenderSsrc;
+        this.renumberOnCollision = builder.collisionPolicy instanceof CollisionPolicy.Rfc3550;
         this.rtcpConfig = builder.rtcp;
         this.random = builder.random;
         this.cname = builder.cname != null ? builder.cname : randomCname(random);
         this.maxFeedbackBytes = MAX_COMPOUND_BYTES - new ReceiverReport(0, List.of()).encodedLength()
                 - SourceDescription.ofCname(0, cname).encodedLength();
-        this.localSsrc = builder.localSsrc >= 0 ? builder.localSsrc : random.nextLong(1, 1L << 32);
+        if (builder.localSsrc >= 0 && builder.localSsrc == feedbackSenderSsrc) {
+            throw new IllegalArgumentException("the local SSRC cannot be the feedback sender SSRC");
+        }
+        var initialSsrc = builder.localSsrc;
+        while (initialSsrc < 0 || initialSsrc == feedbackSenderSsrc) {
+            initialSsrc = random.nextLong(1, 1L << 32);
+        }
+        this.localSsrc = initialSsrc;
         this.extensions = builder.extensions;
         this.arrivalIds = arrivalIdsOf(extensions);
         this.demuxer = RtpDemuxer.create(extensions, List.of());
         this.rtcpScheduler = new RtcpScheduler(rtcpConfig, random, clock.nanos(), 100);
         // Created before the session hooks into the transport, so a refused thread leaves the transport untouched
-        this.timerThread = builder.manualTimers ? null : logContext.newThread(builder.threadFactory, this::runTimers);
+        var timerThreads = builder.threadFactory != null
+                ? ParleyRuntime.roleThreads(builder.threadFactory, ParleyThreadRole.TIMER)
+                : runtime != null ? runtime.threads(ParleyThreadRole.TIMER) : DEFAULT_THREAD_FACTORY;
+        this.timerThread = builder.manualTimers ? null : logContext.newThread(timerThreads, this::runTimers);
         transport.setRtpReceiver(this::onRtp);
         transport.setRtcpReceiver(this::onRtcp);
         scheduler.setPaddingSource(this::sendPadding);
@@ -406,6 +443,19 @@ public final class RtpSession implements AutoCloseable {
     /// {@return the SSRC the session reports and sends feedback as while it has no send stream}
     public long localSsrc() {
         return localSsrc;
+    }
+
+    /// {@return the SSRC NACK, PLI and FIR messages are sent from, or an empty optional when they are sent from the
+    /// SSRC of the reports}
+    ///
+    /// @see Builder#feedbackSenderSsrc(long)
+    public OptionalLong feedbackSenderSsrc() {
+        return feedbackSenderSsrc < 0 ? OptionalLong.empty() : OptionalLong.of(feedbackSenderSsrc);
+    }
+
+    /// {@return the policy the session resolves collisions with}
+    public CollisionPolicy collisionPolicy() {
+        return renumberOnCollision ? CollisionPolicy.rfc3550() : CollisionPolicy.fixedSsrcs();
     }
 
     /// {@return the wall clock the NTP timestamps of the session's sender reports are read from}
@@ -527,6 +577,9 @@ public final class RtpSession implements AutoCloseable {
         for (var ssrc : stream.ssrcs()) {
             if (isRetired(ssrc)) {
                 throw new IllegalArgumentException("SSRC " + ssrc + " was left after a collision and is retired");
+            }
+            if (ssrc == feedbackSenderSsrc) {
+                throw new IllegalArgumentException("SSRC " + ssrc + " is the feedback sender SSRC, which sends no RTP");
             }
         }
         for (var ssrc : stream.ssrcs()) {
@@ -1074,6 +1127,12 @@ public final class RtpSession implements AutoCloseable {
         return sendStreams.isEmpty() ? localSsrc : sendStreams.getFirst().ssrc();
     }
 
+    /// {@return the SSRC NACK, PLI and FIR messages are sent as: the feedback sender SSRC when the builder named one,
+    /// else [#feedbackSsrc()]}
+    long feedbackMessageSsrc() {
+        return feedbackSenderSsrc >= 0 ? feedbackSenderSsrc : feedbackSsrc();
+    }
+
     long malformedRtpCount() {
         return malformedRtp;
     }
@@ -1132,7 +1191,7 @@ public final class RtpSession implements AutoCloseable {
             if (oldSsrc == newSsrc) {
                 return;
             }
-            if (sendStreamOf(newSsrc) != null || newSsrc == localSsrc) {
+            if (sendStreamOf(newSsrc) != null || newSsrc == localSsrc || newSsrc == feedbackSenderSsrc) {
                 throw new IllegalArgumentException("SSRC already used locally: " + newSsrc);
             }
             if (isRetired(newSsrc)) {
@@ -1200,6 +1259,10 @@ public final class RtpSession implements AutoCloseable {
                 lastLoopNanos = nowNanos;
             }
             loopedPackets++;
+            return Optional.empty();
+        }
+        if (!renumberOnCollision) {
+            ignoredCollisions++;
             return Optional.empty();
         }
         var last = lastSsrcChange.get(ssrc);
@@ -1291,8 +1354,8 @@ public final class RtpSession implements AutoCloseable {
     private long newSsrc() {
         while (true) {
             var candidate = random.nextLong(1, 1L << 32);
-            if (candidate != localSsrc && sendStreamOf(candidate) == null && members.peek(candidate).isEmpty()
-                    && !isRetired(candidate)) {
+            if (candidate != localSsrc && candidate != feedbackSenderSsrc && sendStreamOf(candidate) == null
+                    && members.peek(candidate).isEmpty() && !isRetired(candidate)) {
                 return candidate;
             }
         }
@@ -2726,7 +2789,7 @@ public final class RtpSession implements AutoCloseable {
     public static final class Builder {
         private final SessionTransport transport;
         private MonotonicClock clock;
-        private InstantSource wallClock = InstantSource.system();
+        private InstantSource wallClock;
         private OutgoingPacketScheduler scheduler = OutgoingPacketScheduler.immediate();
         private TransportFeedbackObserver feedbackObserver;
         private Consumer<? super PacketArrival> arrivalObserver;
@@ -2739,8 +2802,11 @@ public final class RtpSession implements AutoCloseable {
         private RtcpConfig rtcp = RtcpConfig.webrtc();
         private String cname;
         private long localSsrc = -1;
+        private long feedbackSenderSsrc = -1;
+        private CollisionPolicy collisionPolicy = CollisionPolicy.rfc3550();
         private HeaderExtensionMap extensions = HeaderExtensionMap.empty();
-        private ThreadFactory threadFactory = Thread.ofVirtual().name("parley-rtp-", 0).factory();
+        private ThreadFactory threadFactory;
+        private ParleyRuntime runtime;
         private RandomGenerator random = new SplittableRandom();
         private boolean manualTimers;
 
@@ -2748,7 +2814,8 @@ public final class RtpSession implements AutoCloseable {
             this.transport = transport;
         }
 
-        /// Sets the clock every time is measured with; by default the system's monotonic clock.
+        /// Sets the clock every time is measured with; by default the runtime's clock, or the system's monotonic clock
+        /// without a runtime.
         ///
         /// @param clock the clock
         /// @return this builder
@@ -2757,7 +2824,8 @@ public final class RtpSession implements AutoCloseable {
             return this;
         }
 
-        /// Sets the wall clock sender reports and reference times are stamped with; by default the system clock.
+        /// Sets the wall clock sender reports and reference times are stamped with; by default the runtime's wall
+        /// clock, or the system clock without a runtime.
         ///
         /// @param wallClock the wall clock
         /// @return this builder
@@ -2857,6 +2925,31 @@ public final class RtpSession implements AutoCloseable {
             return this;
         }
 
+        /// Sets the SSRC the session sends its NACK, PLI and FIR messages from, apart from the SSRC of its reports;
+        /// by default those messages come from the SSRC of the reports.
+        ///
+        /// The session sends no RTP from it and never treats a remote packet carrying it as a collision, so several
+        /// participants may send their feedback from one agreed SSRC. A send stream cannot use it, nor can
+        /// [#localSsrc(long)]; [#build()] refuses a builder that names it as the local SSRC.
+        ///
+        /// @param feedbackSenderSsrc an unsigned 32-bit value
+        /// @return this builder
+        public Builder feedbackSenderSsrc(long feedbackSenderSsrc) {
+            SessionChecks.ssrc(feedbackSenderSsrc, "feedbackSenderSsrc");
+            this.feedbackSenderSsrc = feedbackSenderSsrc;
+            return this;
+        }
+
+        /// Sets what the session does when a remote packet carries one of its own SSRCs;
+        /// [CollisionPolicy#rfc3550()] by default.
+        ///
+        /// @param policy the policy
+        /// @return this builder
+        public Builder collisionPolicy(CollisionPolicy policy) {
+            this.collisionPolicy = Objects.requireNonNull(policy, "policy cannot be null");
+            return this;
+        }
+
         /// Sets the header extension ids of the BUNDLE group, which the demultiplexer reads MID, RID and the
         /// transport-wide sequence number with; none by default.
         ///
@@ -2867,12 +2960,26 @@ public final class RtpSession implements AutoCloseable {
             return this;
         }
 
-        /// Sets the factory of the timer thread; virtual threads named `parley-rtp-N` by default.
+        /// Sets the factory of the timer thread; by default the runtime's [ParleyThreadRole#TIMER] role, or virtual
+        /// threads named `parley-rtp-N` without a runtime.
         ///
         /// @param threadFactory the factory
         /// @return this builder
         public Builder threadFactory(ThreadFactory threadFactory) {
             this.threadFactory = Objects.requireNonNull(threadFactory, "threadFactory cannot be null");
+            return this;
+        }
+
+        /// Sets the runtime the session takes its clock, its wall clock and the factory of its timer thread (the
+        /// [ParleyThreadRole#TIMER] role) from.
+        ///
+        /// A [#clock(MonotonicClock)], [#wallClock(InstantSource)] or [#threadFactory(ThreadFactory)] set on this
+        /// builder wins over the runtime's, whatever the order of the calls.
+        ///
+        /// @param runtime the runtime
+        /// @return this builder
+        public Builder runtime(ParleyRuntime runtime) {
+            this.runtime = Objects.requireNonNull(runtime, "runtime cannot be null");
             return this;
         }
 
@@ -2887,6 +2994,8 @@ public final class RtpSession implements AutoCloseable {
         }
 
         /// {@return the session, receiving from its transport and running its timer}
+        ///
+        /// @throws IllegalArgumentException if the local SSRC is the feedback sender SSRC
         public RtpSession build() {
             return new RtpSession(this);
         }
