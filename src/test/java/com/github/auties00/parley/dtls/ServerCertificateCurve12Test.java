@@ -49,7 +49,7 @@ class ServerCertificateCurve12Test {
         var certificates = List.of(p384, P256);
         var connection = new DtlsConnection(wire, DtlsConfig.of(p384).withCertificates(certificates)
                 .withVersions(Set.of(DtlsVersion.DTLS_1_2)).withCookieExchange(false));
-        var server = new ServerHandshake(connection, CLIENT.fingerprints(), true);
+        var server = new ServerHandshake(connection, DtlsCertificateVerifier.fingerprints(CLIENT.fingerprints()), true);
         server.onMessage(new HandshakeMessage(HandshakeMessage.CLIENT_HELLO, 0, hello.encode()), 0);
         assertFalse(wire.sent.isEmpty(), "the server sent no flight");
         var presented = server.localCertificate.certificate();
@@ -69,7 +69,7 @@ class ServerCertificateCurve12Test {
         var wire = new Wire();
         var connection = new DtlsConnection(wire, DtlsConfig.of(p384)
                 .withVersions(Set.of(DtlsVersion.DTLS_1_2)).withCookieExchange(false));
-        var server = new ServerHandshake(connection, CLIENT.fingerprints(), true);
+        var server = new ServerHandshake(connection, DtlsCertificateVerifier.fingerprints(CLIENT.fingerprints()), true);
         var failure = assertThrows(DtlsException.class, () -> server.onMessage(
                 new HandshakeMessage(HandshakeMessage.CLIENT_HELLO, 0, hello.encode()), 0));
         assertEquals(Optional.of(DtlsAlert.HANDSHAKE_FAILURE), failure.alert());
@@ -96,7 +96,7 @@ class ServerCertificateCurve12Test {
     private static HandshakeMessage clientHello() throws Exception {
         var wire = new Wire();
         var connection = new DtlsConnection(wire, DtlsConfig.of(CLIENT).withVersions(Set.of(DtlsVersion.DTLS_1_2)));
-        new ClientHandshake(connection, P256.fingerprints(), true).start();
+        new ClientHandshake(connection, DtlsCertificateVerifier.fingerprints(P256.fingerprints()), true).start();
         var datagram = wire.sent.getFirst();
         // one unfragmented handshake record: 13-byte record header, 12-byte handshake header
         var body = Arrays.copyOfRange(datagram, 25, datagram.length);

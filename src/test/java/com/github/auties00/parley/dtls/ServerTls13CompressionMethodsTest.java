@@ -34,7 +34,7 @@ class ServerTls13CompressionMethodsTest {
         var wire = new Wire();
         var connection = new DtlsConnection(wire, DtlsConfig.of(SERVER).withVersions(Set.of(DtlsVersion.DTLS_1_3))
                 .withCookieExchange(false));
-        var server = new ServerHandshake(connection, CLIENT.fingerprints(), true);
+        var server = new ServerHandshake(connection, DtlsCertificateVerifier.fingerprints(CLIENT.fingerprints()), true);
         var message = new HandshakeMessage(HandshakeMessage.CLIENT_HELLO, 0, hello.encode());
         var failure = assertThrows(DtlsException.class, () -> server.onMessage(message, 0),
                 () -> "the server accepted the ClientHello and sent " + wire.sent.size() + " datagram(s) of its flight");
@@ -100,7 +100,7 @@ class ServerTls13CompressionMethodsTest {
     private static HandshakeMessage clientHello(Set<DtlsVersion> versions) throws Exception {
         var wire = new Wire();
         var connection = new DtlsConnection(wire, DtlsConfig.of(CLIENT).withVersions(versions));
-        new ClientHandshake(connection, SERVER.fingerprints(), true).start();
+        new ClientHandshake(connection, DtlsCertificateVerifier.fingerprints(SERVER.fingerprints()), true).start();
         var datagram = wire.sent.getFirst();
         // one unfragmented handshake record: 13-byte record header, 12-byte handshake header
         var body = Arrays.copyOfRange(datagram, 25, datagram.length);

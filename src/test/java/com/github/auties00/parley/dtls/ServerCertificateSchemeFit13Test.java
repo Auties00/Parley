@@ -66,7 +66,7 @@ class ServerCertificateSchemeFit13Test {
         var wire = new Wire();
         var connection = new DtlsConnection(wire, DtlsConfig.of(certificates.getFirst()).withCertificates(certificates)
                 .withVersions(Set.of(DtlsVersion.DTLS_1_3)).withCookieExchange(false));
-        var server = new ServerHandshake(connection, CLIENT.fingerprints(), true);
+        var server = new ServerHandshake(connection, DtlsCertificateVerifier.fingerprints(CLIENT.fingerprints()), true);
         server.onMessage(new HandshakeMessage(HandshakeMessage.CLIENT_HELLO, 0, hello.encode()), 0);
         assertFalse(wire.sent.isEmpty(), "the server sent no flight");
         return server;
@@ -146,7 +146,7 @@ class ServerCertificateSchemeFit13Test {
     private static HandshakeMessage clientHello() throws Exception {
         var wire = new Wire();
         var connection = new DtlsConnection(wire, DtlsConfig.of(CLIENT).withVersions(Set.of(DtlsVersion.DTLS_1_3)));
-        new ClientHandshake(connection, P256.fingerprints(), true).start();
+        new ClientHandshake(connection, DtlsCertificateVerifier.fingerprints(P256.fingerprints()), true).start();
         var datagram = wire.sent.getFirst();
         // one unfragmented handshake record: 13-byte record header, 12-byte handshake header
         var body = Arrays.copyOfRange(datagram, 25, datagram.length);

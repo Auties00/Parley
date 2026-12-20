@@ -27,16 +27,21 @@ import java.util.function.Consumer;
 ///
 /// # Demultiplexing
 ///
-/// Every datagram the lower transport delivers is classified by its first byte: 20 to 63 is DTLS and handled here,
-/// 128 to 191 is RTP or RTCP and goes, as it is and on the lower transport's reader thread, to the
-/// [non-DTLS receiver][#setNonDtlsReceiver(PacketReceiver)]; anything else is dropped.
+/// Every datagram the lower transport delivers is classified by its first byte, through the
+/// [classifier][DtlsConfig#classifier()] of the configuration: by default 20 to 63 is DTLS and handled here, 128 to
+/// 191 is RTP or RTCP and goes, as it is and on the lower transport's reader thread, to the
+/// [non-DTLS receiver][#setNonDtlsReceiver(PacketReceiver)]; anything else is dropped. A classifier with custom
+/// classes sends their datagrams to the non-DTLS receiver too, so a protocol of the application's own can share the
+/// path.
 ///
 /// # Versions and keys
 ///
 /// A client offers every version in [DtlsConfig#versions()] and a server picks DTLS 1.3 when both sides support it, so
 /// two endpoints of this library always agree on DTLS 1.3 and still interoperate with DTLS 1.2-only peers. Each side
 /// authenticates with a [DtlsCertificate] and accepts the peer only if its certificate matches one of the
-/// `a=fingerprint` values passed to the handshake. The handshake returns the SRTP keys of both directions, exported with
+/// `a=fingerprint` values passed to the handshake, or, through the overloads that take a [DtlsCertificateVerifier],
+/// only if that verifier accepts it; a [deferred][DtlsCertificateVerifier#deferred(Duration)] verifier decides after
+/// the handshake completed, while the association is held. The handshake returns the SRTP keys of both directions, exported with
 /// `EXTRACTOR-dtls_srtp`. It offers and accepts `use_srtp` with an empty master key identifier only: a server
 /// declines a client's MKI, and a client refuses a server that answers with one.
 ///
@@ -114,6 +119,29 @@ public sealed interface DtlsTransport extends AutoCloseable permits DtlsConnecti
     DtlsSrtpKeys handshake(DtlsRole role, List<DtlsFingerprint> remoteFingerprints, Duration timeout)
             throws DtlsException, InterruptedException;
 
+    /// Runs the handshake, accepting the peer's certificate by `verifier`, and returns the SRTP keys.
+    ///
+    /// Behaves as [#handshake(DtlsRole,List,Duration)], which is this method with
+    /// [DtlsCertificateVerifier#fingerprints(List)], except that `verifier` decides which certificate the peer may
+    /// present. With a [deferred][DtlsCertificateVerifier#deferred(Duration)] verifier the call returns only once the
+    /// application confirmed the peer, after the handshake completed: `timeout` bounds the handshake, and the
+    /// verifier's own timeout the wait for the decision after it. A rejection, or no decision in time, fails the
+    /// association with `bad_certificate` and this method throws.
+    ///
+    /// @param role     the role of this endpoint, from `a=setup`
+    /// @param verifier the verifier of the peer's certificate
+    /// @param timeout  the longest time the handshake may take
+    /// @return the SRTP keys of both directions, assigned to this endpoint's role; a copy the caller owns, which the
+    ///         transport's close leaves intact
+    /// @throws DtlsException            if the handshake fails, the verifier rejects the peer, or a deferred verifier
+    ///                                  rejects it or decides nothing in time
+    /// @throws InterruptedException     if the calling thread is interrupted; while a deferred verifier's decision is
+    ///                                  pending, this rejects the peer
+    /// @throws IllegalStateException    if a handshake already ran, the transport is closed, or a deferred verifier
+    ///                                  already served a handshake
+    DtlsSrtpKeys handshake(DtlsRole role, DtlsCertificateVerifier verifier, Duration timeout)
+            throws DtlsException, InterruptedException;
+
     /// Runs the handshake without requiring SRTP, for a transport that carries only application data.
     ///
     /// Behaves as [#handshake(DtlsRole,List,Duration)] except that a handshake in which no SRTP profile is agreed
@@ -128,6 +156,21 @@ public sealed interface DtlsTransport extends AutoCloseable permits DtlsConnecti
     /// @throws IllegalArgumentException if `remoteFingerprints` is empty
     /// @throws IllegalStateException    if a handshake already ran or the transport is closed
     void handshakeWithoutSrtp(DtlsRole role, List<DtlsFingerprint> remoteFingerprints, Duration timeout)
+            throws DtlsException, InterruptedException;
+
+    /// Runs the handshake without requiring SRTP, accepting the peer's certificate by `verifier`.
+    ///
+    /// Behaves as [#handshake(DtlsRole,DtlsCertificateVerifier,Duration)] except that a handshake in which no SRTP
+    /// profile is agreed succeeds, as [#handshakeWithoutSrtp(DtlsRole,List,Duration)] describes.
+    ///
+    /// @param role     the role of this endpoint
+    /// @param verifier the verifier of the peer's certificate
+    /// @param timeout  the longest time the handshake may take
+    /// @throws DtlsException         if the handshake fails or the peer is rejected
+    /// @throws InterruptedException  if the calling thread is interrupted
+    /// @throws IllegalStateException if a handshake already ran, the transport is closed, or a deferred verifier
+    ///                               already served a handshake
+    void handshakeWithoutSrtp(DtlsRole role, DtlsCertificateVerifier verifier, Duration timeout)
             throws DtlsException, InterruptedException;
 
     /// {@return the current state}
@@ -189,8 +232,9 @@ public sealed interface DtlsTransport extends AutoCloseable permits DtlsConnecti
     /// only detaches its receiver.
     DatagramTransport mediaPath();
 
-    /// Sets the receiver of the RTP and RTCP datagrams (first byte 128 to 191) that arrive on the lower transport,
-    /// replacing the previous one; they are passed on unmodified and still protected.
+    /// Sets the receiver of the RTP and RTCP datagrams (first byte 128 to 191 by default), and of the custom classes of
+    /// the [classifier][DtlsConfig#classifier()], that arrive on the lower transport, replacing the previous one; they
+    /// are passed on unmodified and still protected.
     ///
     /// @param receiver the receiver
     void setNonDtlsReceiver(PacketReceiver receiver);

@@ -25,8 +25,8 @@ final class HandshakeDriver {
         clientConnection = new DtlsConnection(new Sink(), DtlsConfig.of(clientCertificate).withVersions(versions));
         serverConnection = new DtlsConnection(new Sink(), DtlsConfig.of(serverCertificate).withVersions(versions)
                 .withCookieExchange(false));
-        client = new ClientHandshake(clientConnection, serverCertificate.fingerprints(), true);
-        server = new ServerHandshake(serverConnection, clientCertificate.fingerprints(), true);
+        client = new ClientHandshake(clientConnection, DtlsCertificateVerifier.fingerprints(serverCertificate.fingerprints()), true);
+        server = new ServerHandshake(serverConnection, DtlsCertificateVerifier.fingerprints(clientCertificate.fingerprints()), true);
         client.start();
         for (var item : flight(clientConnection)) {
             server.onMessage(item.message(), item.epoch());

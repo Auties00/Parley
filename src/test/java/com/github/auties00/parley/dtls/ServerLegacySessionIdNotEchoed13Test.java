@@ -38,7 +38,7 @@ class ServerLegacySessionIdNotEchoed13Test {
         var wire = new Wire();
         var connection = new DtlsConnection(wire, DtlsConfig.of(SERVER).withVersions(Set.of(DtlsVersion.DTLS_1_3))
                 .withCookieExchange(cookieExchange));
-        var server = new ServerHandshake(connection, CLIENT.fingerprints(), true);
+        var server = new ServerHandshake(connection, DtlsCertificateVerifier.fingerprints(CLIENT.fingerprints()), true);
         server.onMessage(new HandshakeMessage(HandshakeMessage.CLIENT_HELLO, 0, hello), 0);
         assertFalse(wire.sent.isEmpty(), "the server sent nothing");
         var datagram = wire.sent.getFirst();
@@ -93,7 +93,7 @@ class ServerLegacySessionIdNotEchoed13Test {
     private static HandshakeMessage clientHello() throws Exception {
         var wire = new Wire();
         var connection = new DtlsConnection(wire, DtlsConfig.of(CLIENT).withVersions(Set.of(DtlsVersion.DTLS_1_3)));
-        new ClientHandshake(connection, SERVER.fingerprints(), true).start();
+        new ClientHandshake(connection, DtlsCertificateVerifier.fingerprints(SERVER.fingerprints()), true).start();
         var datagram = wire.sent.getFirst();
         var body = Arrays.copyOfRange(datagram, 25, datagram.length);
         return new HandshakeMessage(HandshakeMessage.CLIENT_HELLO, 0, body);

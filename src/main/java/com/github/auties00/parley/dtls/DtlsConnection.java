@@ -5,7 +5,10 @@ import com.github.auties00.parley.diagnostics.ContextLogger;
 import com.github.auties00.parley.diagnostics.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.DatagramTransport;
+import com.github.auties00.parley.net.PacketClassifier;
 import com.github.auties00.parley.net.PacketReceiver;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.io.ByteArrayOutputStream;
@@ -96,6 +99,9 @@ final class DtlsConnection implements DtlsTransport {
 
     /// The settings.
     private final DtlsConfig config;
+
+    /// The classifier of the lower transport's datagrams, [DtlsConfig#classifier()], read once per datagram.
+    private final PacketClassifier classifier;
 
     /// The lock that guards the protocol state.
     private final ReentrantLock lock = new ReentrantLock();
@@ -210,6 +216,25 @@ final class DtlsConnection implements DtlsTransport {
     /// Whether the handshake completed; written under [#lock], read without it by application data senders.
     private volatile boolean established;
 
+    /// The verifier of a handshake whose decision comes after it, or `null`; written under [#lock].
+    private DtlsDeferredVerifier deferredVerifier;
+
+    /// Whether the handshake completed and the association waits for a deferred verifier's decision: nothing is
+    /// sent or delivered meanwhile; written under [#lock], read without it by application data senders.
+    private volatile boolean held;
+
+    /// Signalled when a held association is confirmed, rejected, closed or failed.
+    private final Condition verdictSignal = lock.newCondition();
+
+    /// The SRTP keys of a held association, published on confirmation, or `null`; guarded by [#keysLock].
+    private DtlsSrtpKeys heldKeys;
+
+    /// The peer's chain of a held association, leaf first, published on confirmation; guarded by [#lock].
+    private List<X509Certificate> heldChain = List.of();
+
+    /// The application data a held association received, delivered on confirmation; guarded by [#lock].
+    private final List<ByteBuffer> heldData = new ArrayList<>();
+
     /// Whether the transport closed or failed; written under [#lock], read without it by application data senders.
     private volatile boolean closed;
 
@@ -321,6 +346,7 @@ final class DtlsConnection implements DtlsTransport {
     DtlsConnection(DatagramTransport lower, DtlsConfig config, Set<CipherSuite> cipherSuites) {
         this.lower = Objects.requireNonNull(lower, "lower cannot be null");
         this.config = Objects.requireNonNull(config, "config cannot be null");
+        this.classifier = config.classifier();
         this.cipherSuites = Set.copyOf(cipherSuites);
         lower.setReceiver(this::onLowerPacket);
     }
@@ -328,8 +354,14 @@ final class DtlsConnection implements DtlsTransport {
     @Override
     public DtlsSrtpKeys handshake(DtlsRole role, List<DtlsFingerprint> remoteFingerprints, Duration timeout)
             throws DtlsException, InterruptedException {
+        return handshake(role, DtlsCertificateVerifier.fingerprints(remoteFingerprints), timeout);
+    }
+
+    @Override
+    public DtlsSrtpKeys handshake(DtlsRole role, DtlsCertificateVerifier verifier, Duration timeout)
+            throws DtlsException, InterruptedException {
         try {
-            runHandshake(role, remoteFingerprints, timeout, true);
+            runHandshake(role, verifier, timeout, true);
         } catch (Throwable failure) {
             wipeHandshakeKeys();
             throw failure;
@@ -357,8 +389,14 @@ final class DtlsConnection implements DtlsTransport {
     @Override
     public void handshakeWithoutSrtp(DtlsRole role, List<DtlsFingerprint> remoteFingerprints, Duration timeout)
             throws DtlsException, InterruptedException {
+        handshakeWithoutSrtp(role, DtlsCertificateVerifier.fingerprints(remoteFingerprints), timeout);
+    }
+
+    @Override
+    public void handshakeWithoutSrtp(DtlsRole role, DtlsCertificateVerifier verifier, Duration timeout)
+            throws DtlsException, InterruptedException {
         try {
-            runHandshake(role, remoteFingerprints, timeout, false);
+            runHandshake(role, verifier, timeout, false);
         } finally {
             // a profile agreed anyway leaves keys only the SRTP layer reads, through srtpKeys()
             wipeHandshakeKeys();
@@ -678,23 +716,25 @@ final class DtlsConnection implements DtlsTransport {
         }
     }
 
-    /// Runs a handshake on the calling thread.
-    private void runHandshake(DtlsRole role, List<DtlsFingerprint> remoteFingerprints, Duration timeout,
+    /// Runs a handshake on the calling thread, then, with a deferred verifier, waits for the application's decision.
+    private void runHandshake(DtlsRole role, DtlsCertificateVerifier verifier, Duration timeout,
                               boolean requireSrtp) throws DtlsException, InterruptedException {
         Objects.requireNonNull(role, "role cannot be null");
+        Objects.requireNonNull(verifier, "verifier cannot be null");
         Objects.requireNonNull(timeout, "timeout cannot be null");
-        if (remoteFingerprints.isEmpty()) {
-            throw new IllegalArgumentException("remoteFingerprints cannot be empty");
-        }
         lock.lock();
         try {
             if (handshake != null || closed) {
                 throw new IllegalStateException(closed ? "transport is closed" : "a handshake already ran");
             }
+            if (verifier instanceof DtlsDeferredVerifier deferred) {
+                deferred.claim(this);
+                this.deferredVerifier = deferred;
+            }
             this.role = role;
             handshake = role == DtlsRole.CLIENT
-                    ? new ClientHandshake(this, remoteFingerprints, requireSrtp)
-                    : new ServerHandshake(this, remoteFingerprints, requireSrtp);
+                    ? new ClientHandshake(this, verifier, requireSrtp)
+                    : new ServerHandshake(this, verifier, requireSrtp);
             transition(DtlsState.CONNECTING);
         } finally {
             unlock();
@@ -702,6 +742,7 @@ final class DtlsConnection implements DtlsTransport {
         var trace = Diagnostics.dtlsHandshake(logContext, role);
         try {
             handshakeLoop(timeout);
+            awaitVerdict();
             trace.connected(version, suite, srtpProfile);
         } catch (DtlsException exception) {
             trace.failed(version, exception.alert().orElse(null), exception.isRemote(), exception);
@@ -810,6 +851,99 @@ final class DtlsConnection implements DtlsTransport {
         }
     }
 
+    /// Waits, after the handshake completed, until a deferred verifier's decision releases or ends the association,
+    /// rejecting the peer once the verifier's timeout passes; returns at once without a deferred verifier.
+    ///
+    /// @throws DtlsException       if the peer was rejected, the wait timed out, or the association closed or failed
+    /// @throws InterruptedException if the calling thread is interrupted, which rejects the peer
+    private void awaitVerdict() throws DtlsException, InterruptedException {
+        var verifier = deferredVerifier;
+        if (verifier == null) {
+            return;
+        }
+        var deadline = config.clock().nanos() + verifier.timeoutNanos();
+        lock.lock();
+        try {
+            while (held && !closed) {
+                var left = deadline - config.clock().nanos();
+                if (left <= 0) {
+                    if (verifier.abandon()) {
+                        failConnected(new DtlsException(DtlsAlert.BAD_CERTIFICATE,
+                                "the peer was not confirmed within " + verifier.timeout().toMillis() + " ms"));
+                        break;
+                    }
+                    // a decision is being applied on another thread; it signals once it holds the lock
+                    left = 1_000_000;
+                }
+                try {
+                    verdictSignal.awaitNanos(left);
+                } catch (InterruptedException exception) {
+                    if (verifier.abandon()) {
+                        failConnected(new DtlsException(DtlsAlert.BAD_CERTIFICATE, "interrupted while the peer "
+                                + "awaited confirmation"));
+                    }
+                    throw exception;
+                }
+            }
+            if (closed) {
+                throw failure != null ? failure : new DtlsException("the transport was closed while the peer "
+                        + "awaited confirmation");
+            }
+        } finally {
+            unlock();
+        }
+    }
+
+    /// Releases a held association once its deferred verifier confirmed the peer: publishes the SRTP keys and the
+    /// peer's chain, moves to [DtlsState#CONNECTED], wakes the handshake call, and delivers the held application data
+    /// on the calling thread.
+    ///
+    /// @return whether the association was held and is now connected
+    boolean confirmPeer() {
+        lock.lock();
+        try {
+            if (!held || closed) {
+                return false;
+            }
+            held = false;
+            synchronized (keysLock) {
+                if (heldKeys != null) {
+                    srtpKeys = heldKeys;
+                    handshakeKeys = heldKeys.copy();
+                    heldKeys = null;
+                }
+            }
+            remoteCertificates = heldChain;
+            remoteCertificate = heldChain.isEmpty() ? null : heldChain.getFirst();
+            heldChain = List.of();
+            pendingData.addAll(heldData);
+            heldData.clear();
+            transition(DtlsState.CONNECTED);
+            verdictSignal.signalAll();
+            return true;
+        } finally {
+            unlock();
+        }
+    }
+
+    /// Ends a held association once its deferred verifier rejected the peer: sends `bad_certificate`, moves to
+    /// [DtlsState#FAILED] and wakes the handshake call, which throws.
+    ///
+    /// @param reason the detail message of the failure
+    /// @return whether the association was held and is now failed
+    boolean rejectPeer(String reason) {
+        lock.lock();
+        try {
+            if (!held || closed) {
+                return false;
+            }
+            failConnected(new DtlsException(DtlsAlert.BAD_CERTIFICATE, reason));
+            return true;
+        } finally {
+            unlock();
+        }
+    }
+
     /// Ends a failed handshake: sends this side's alert, best effort, and moves to [DtlsState#FAILED].
     private void failHandshake(DtlsException exception) {
         lock.lock();
@@ -835,19 +969,19 @@ final class DtlsConnection implements DtlsTransport {
         }
     }
 
-    /// Classifies a datagram from the lower transport.
+    /// Classifies a datagram from the lower transport by [#classifier]: a DTLS record is processed, RTP, RTCP and
+    /// the custom classes go to the non-DTLS receiver, and anything else is dropped.
     private void onLowerPacket(ByteBuffer packet, long arrivalNanos) {
         if (!packet.hasRemaining()) {
             return;
         }
-        var first = packet.get(packet.position()) & 0xFF;
-        if (first >= 128 && first <= 191) {
-            synchronized (mediaReceiveLock) {
-                nonDtlsReceiver.receive(packet, arrivalNanos);
+        var classId = classifier.classify(packet.get(packet.position()));
+        if (classId != PacketClassifier.DTLS) {
+            if (classId == PacketClassifier.RTP_RTCP || classId >= PacketClassifier.CUSTOM_BASE) {
+                synchronized (mediaReceiveLock) {
+                    nonDtlsReceiver.receive(packet, arrivalNanos);
+                }
             }
-            return;
-        }
-        if (first < 20 || first > 63) {
             return;
         }
         lock.lock();
@@ -1271,26 +1405,42 @@ final class DtlsConnection implements DtlsTransport {
         pendingAcks.addAll(keepAcks);
     }
 
-    /// Marks the handshake complete; the caller holds the lock.
+    /// Marks the handshake complete, or, with a deferred verifier, holds the association until its decision; the
+    /// caller holds the lock.
     ///
     /// @throws DtlsException with `handshake_failure` if SRTP is required and no profile was agreed: the handshakes
     ///                       refuse that earlier, and the check here keeps
-    ///                       [#handshake(DtlsRole,List,Duration)] from ever returning without keys
+    ///                       [#handshake(DtlsRole,List,Duration)] from ever returning without keys; with
+    ///                       `bad_certificate` if a deferred verifier rejected the peer before the handshake completed
     private void onHandshakeComplete() throws IOException {
         if (handshake.requireSrtp && handshake.profile == null) {
             throw new DtlsException(DtlsAlert.HANDSHAKE_FAILURE, "no SRTP profile was agreed");
         }
+        var rejection = deferredVerifier == null ? null : deferredVerifier.onHandshakeComplete(handshake.peerChain);
+        if (rejection != null) {
+            // rejected before the handshake completed: nothing of the association is published
+            throw new DtlsException(DtlsAlert.BAD_CERTIFICATE, rejection);
+        }
         established = true;
         srtpProfile = handshake.profile;
+        held = deferredVerifier != null;
         if (srtpProfile != null) {
             var keys = handshake.srtpKeys();
             synchronized (keysLock) {
-                srtpKeys = keys;
-                handshakeKeys = keys.copy();
+                if (held) {
+                    heldKeys = keys;
+                } else {
+                    srtpKeys = keys;
+                    handshakeKeys = keys.copy();
+                }
             }
         }
-        remoteCertificate = handshake.peerCertificate;
-        remoteCertificates = handshake.peerChain;
+        if (held) {
+            heldChain = handshake.peerChain;
+        } else {
+            remoteCertificate = handshake.peerCertificate;
+            remoteCertificates = handshake.peerChain;
+        }
         localCertificate = handshake.localCertificate == null ? null : handshake.localCertificate.certificate();
         handshake.forgetHandshakeSecrets();
         ackScheduled = false;
@@ -1307,7 +1457,9 @@ final class DtlsConnection implements DtlsTransport {
         } else if (version == DtlsVersion.DTLS_1_2 && role == DtlsRole.CLIENT) {
             flight = null;
         }
-        transition(DtlsState.CONNECTED);
+        if (!held) {
+            transition(DtlsState.CONNECTED);
+        }
     }
 
     /// Handles an alert.
@@ -1507,7 +1659,13 @@ final class DtlsConnection implements DtlsTransport {
             if (version == DtlsVersion.DTLS_1_3 && record.epoch() >= 4) {
                 records.dropReadEpochsBelow(record.epoch() - 1);
             }
-            pendingData.add(record.payload());
+            if (!held) {
+                pendingData.add(record.payload());
+            } else if (heldData.size() < DtlsDeferredVerifier.MAX_HELD_RECORDS) {
+                heldData.add(record.payload());
+            } else if (LOGGER.isLoggable(Level.DEBUG)) {
+                LOGGER.log(Level.DEBUG, "dropped application data received while the peer awaits confirmation");
+            }
         }
     }
 
@@ -1629,7 +1787,8 @@ final class DtlsConnection implements DtlsTransport {
     /// Starts the post-handshake timer thread when a flight awaits acknowledgement; the caller holds the lock.
     private void ensureTimer() {
         if (timerThread == null && !closed && flight != null && flight.retransmitOnTimer) {
-            timerThread = logContext.newThread(config.threadFactory(), this::timerLoop);
+            timerThread = logContext.newThread(
+                    ParleyRuntime.roleThreads(config.threadFactory(), ParleyThreadRole.TIMER), this::timerLoop);
             timerThread.start();
         } else {
             timerSignal.signalAll();
@@ -1704,7 +1863,17 @@ final class DtlsConnection implements DtlsTransport {
                         srtpKeys.wipe();
                         srtpKeys = null;
                     }
+                    if (heldKeys != null) {
+                        heldKeys.wipe();
+                        heldKeys = null;
+                    }
                 }
+                heldData.clear();
+                heldChain = List.of();
+                if (deferredVerifier != null) {
+                    deferredVerifier.abandon();
+                }
+                verdictSignal.signalAll();
             }
         }
     }
@@ -1875,7 +2044,7 @@ final class DtlsConnection implements DtlsTransport {
             if (payload.length > RecordLayer.MAX_PLAINTEXT) {
                 throw new IllegalArgumentException("application data of " + payload.length + " bytes exceeds a record");
             }
-            if (!established || closed) {
+            if (!established || closed || held) {
                 throw new ClosedChannelException();
             }
             // sealed under the record layer's write lock only, so a reader decrypting under the connection's lock

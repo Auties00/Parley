@@ -72,8 +72,8 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
     /// The settings.
     final DtlsConfig config;
 
-    /// The fingerprints the peer's certificate must match one of.
-    final List<DtlsFingerprint> acceptedFingerprints;
+    /// The verifier of the peer's certificate.
+    final DtlsCertificateVerifier verifier;
 
     /// Whether the handshake fails when no SRTP profile is agreed.
     final boolean requireSrtp;
@@ -136,12 +136,12 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
     /// Creates the state of a handshake.
     ///
     /// @param connection           the connection
-    /// @param remoteFingerprints   the peer's signalled fingerprints
+    /// @param verifier             the verifier of the peer's certificate
     /// @param requireSrtp          whether an SRTP profile must be agreed
-    Handshake(DtlsConnection connection, List<DtlsFingerprint> remoteFingerprints, boolean requireSrtp) {
+    Handshake(DtlsConnection connection, DtlsCertificateVerifier verifier, boolean requireSrtp) {
         this.connection = connection;
         this.config = connection.config();
-        this.acceptedFingerprints = DtlsFingerprint.select(remoteFingerprints);
+        this.verifier = verifier;
         this.requireSrtp = requireSrtp;
     }
 
@@ -339,15 +339,17 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
         }
     }
 
-    /// {@return the leaf of a certificate chain, verified against the signalled fingerprints}
+    /// {@return the leaf of a certificate chain, accepted by the verifier}
     ///
-    /// The decoded chain is kept in [#peerChain]. Only the leaf is authenticated, by the fingerprints: the entries
-    /// after it are not verified and serve as information, so one that does not decode ends the kept chain without
-    /// failing the handshake.
+    /// The decoded chain is kept in [#peerChain]. Only the leaf is bound to the handshake: the entries after it serve
+    /// as information, so one that does not decode ends the kept chain without failing the handshake. The fingerprint
+    /// verifier matches the encoded leaf before it is decoded; any other verifier sees the decoded chain once the
+    /// leaf's key was found acceptable, and a rejection that names no alert ends the handshake with
+    /// `bad_certificate`.
     ///
     /// @param chain the DER certificates, leaf first
     /// @throws DtlsException if the chain is empty (in DTLS 1.3 with `decode_error` on the client and
-    ///                       `certificate_required` on the server), malformed, or the leaf matches no fingerprint; with
+    ///                       `certificate_required` on the server), malformed, or the verifier rejects it; with
     ///                       `insufficient_security` if its key is an RSA key below [KeyType#MIN_RSA_BITS] bits, with
     ///                       `unsupported_certificate` if it is of another kind, an RSA key above
     ///                       [KeyType#MAX_RSA_BITS] bits or an EC key on a curve other than P-256, P-384 and P-521
@@ -358,19 +360,16 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
             throw new DtlsException(alert, "the peer presented no certificate");
         }
         var leaf = chain.getFirst();
-        var matches = false;
-        for (var fingerprint : acceptedFingerprints) {
-            matches |= fingerprint.matches(leaf);
+        if (verifier instanceof FingerprintVerifier fingerprints) {
+            fingerprints.check(leaf);
         }
-        if (!matches) {
-            throw new DtlsException(DtlsAlert.BAD_CERTIFICATE, "the peer's certificate matches no signalled fingerprint");
-        }
+        X509Certificate certificate;
+        List<X509Certificate> decoded;
         try {
             var factory = CertificateFactory.getInstance("X.509");
-            var certificate = (X509Certificate) factory.generateCertificate(new ByteArrayInputStream(leaf));
+            certificate = (X509Certificate) factory.generateCertificate(new ByteArrayInputStream(leaf));
             KeyType.ofAcceptable(certificate.getPublicKey());
-            peerChain = decodedChain(factory, certificate, chain);
-            return certificate;
+            decoded = decodedChain(factory, certificate, chain);
         } catch (KeyType.WeakKeyException exception) {
             // the fingerprint binds the key, but a factorable one authenticates nobody: the JDK's algorithm
             // constraints never see it, since no certificate path is built
@@ -379,6 +378,18 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
         } catch (GeneralSecurityException | IllegalArgumentException exception) {
             throw new DtlsException(DtlsAlert.UNSUPPORTED_CERTIFICATE, false, "the peer's certificate is unusable", exception);
         }
+        if (!(verifier instanceof FingerprintVerifier)) {
+            try {
+                verifier.verify(decoded);
+            } catch (DtlsException exception) {
+                if (exception.alert().isEmpty()) {
+                    throw new DtlsException(DtlsAlert.BAD_CERTIFICATE, false, exception.getMessage(), exception);
+                }
+                throw exception;
+            }
+        }
+        peerChain = decoded;
+        return certificate;
     }
 
     /// {@return `leaf` followed by the entries of `chain` after the first, up to the first one that does not decode}

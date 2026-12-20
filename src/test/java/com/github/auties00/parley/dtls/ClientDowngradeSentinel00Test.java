@@ -30,12 +30,12 @@ class ClientDowngradeSentinel00Test {
     void refused(int lastByte) throws Exception {
         var clientConnection = new DtlsConnection(new Sink(), DtlsConfig.of(CLIENT)
                 .withVersions(EnumSet.allOf(DtlsVersion.class)));
-        var client = new ClientHandshake(clientConnection, SERVER.fingerprints(), true);
+        var client = new ClientHandshake(clientConnection, DtlsCertificateVerifier.fingerprints(SERVER.fingerprints()), true);
         client.start();
         // a DTLS 1.2-only server answers the hello, so its random carries no sentinel of its own
         var serverConnection = new DtlsConnection(new Sink(), DtlsConfig.of(SERVER)
                 .withVersions(Set.of(DtlsVersion.DTLS_1_2)).withCookieExchange(false));
-        var server = new ServerHandshake(serverConnection, CLIENT.fingerprints(), true);
+        var server = new ServerHandshake(serverConnection, DtlsCertificateVerifier.fingerprints(CLIENT.fingerprints()), true);
         var hello = HandshakeDriver.flight(clientConnection).getFirst();
         server.onMessage(hello.message(), hello.epoch());
         var serverHello = HandshakeDriver.flight(serverConnection).getFirst().message();

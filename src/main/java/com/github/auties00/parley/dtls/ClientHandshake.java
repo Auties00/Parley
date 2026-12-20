@@ -120,10 +120,10 @@ final class ClientHandshake extends Handshake {
     /// Creates the client side.
     ///
     /// @param connection         the connection
-    /// @param remoteFingerprints the server's signalled fingerprints
+    /// @param verifier           the verifier of the peer's certificate
     /// @param requireSrtp        whether an SRTP profile must be agreed
-    ClientHandshake(DtlsConnection connection, List<DtlsFingerprint> remoteFingerprints, boolean requireSrtp) {
-        super(connection, remoteFingerprints, requireSrtp);
+    ClientHandshake(DtlsConnection connection, DtlsCertificateVerifier verifier, boolean requireSrtp) {
+        super(connection, verifier, requireSrtp);
         this.offer12 = config.versions().contains(DtlsVersion.DTLS_1_2);
         this.offer13 = config.versions().contains(DtlsVersion.DTLS_1_3);
     }
