@@ -29,7 +29,10 @@ import com.github.auties00.parley.net.DatagramTransport;
 import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.NetworkInterfaceAddress;
 import com.github.auties00.parley.net.NetworkStack;
+import com.github.auties00.parley.net.PacketClassifier;
 import com.github.auties00.parley.net.PacketReceiver;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.sdp.SdesCrypto;
 import com.github.auties00.parley.timeout.Timeouts;
 
@@ -109,7 +112,8 @@ import java.util.function.Predicate;
 /// block: a blocked listener delays the events after it, which wait in an unbounded queue, and nothing else. Another
 /// thread from the same factory watches the media timeout, which therefore fails the transport on time whatever the
 /// listener does. Every other thread of the transport and its layers comes from the same factory, through the
-/// network stack the builder makes from it. Receivers are called on the path's reader thread. The establishing
+/// network stack the builder makes from it. A transport built with a [ParleyRuntime] and no thread factory takes
+/// each thread from the runtime's role for it instead (see [Builder#runtime(ParleyRuntime)]). Receivers are called on the path's reader thread. The establishing
 /// methods block the calling thread; every other method may be called from any thread.
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc8445.html RFC 8445: Interactive Connectivity Establishment (ICE): A Protocol for Network Address Translator (NAT) Traversal
@@ -199,11 +203,11 @@ public final class MediaTransport implements AutoCloseable {
         this.udpPath = udpPath;
         this.rtpReceiver = settings.rtpReceiver();
         this.rtcpReceiver = settings.rtcpReceiver();
-        var eventThread = settings.threadFactory().newThread(logContext.bind(this::eventLoop));
+        var eventThread = settings.runtime().threads(ParleyThreadRole.DISPATCHER).newThread(logContext.bind(this::eventLoop));
         if (eventThread == null) {
             throw new IllegalStateException("the thread factory refused the media transport event thread");
         }
-        var watcherThread = settings.threadFactory().newThread(logContext.bind(this::watchLoop));
+        var watcherThread = settings.runtime().threads(ParleyThreadRole.TIMER).newThread(logContext.bind(this::watchLoop));
         if (watcherThread == null) {
             throw new IllegalStateException("the thread factory refused the media transport timeout thread");
         }
@@ -213,7 +217,7 @@ public final class MediaTransport implements AutoCloseable {
 
     /// The settings a transport keeps from its builder, frozen at build time.
     ///
-    /// @param threadFactory     the factory of every thread the transport and its layers start
+    /// @param runtime           the factories of the threads the transport and its layers start, by role
     /// @param clock             the clock of timers and arrival times
     /// @param dtlsVersions      the DTLS versions to negotiate
     /// @param srtpProfiles      the SRTP profiles a DTLS-SRTP handshake negotiates, in preference order
@@ -224,7 +228,7 @@ public final class MediaTransport implements AutoCloseable {
     /// @param eventListener     the listener of events
     /// @param rtpReceiver       the receiver of RTP
     /// @param rtcpReceiver      the receiver of RTCP
-    private record Settings(ThreadFactory threadFactory, MonotonicClock clock, Set<DtlsVersion> dtlsVersions,
+    private record Settings(ParleyRuntime runtime, MonotonicClock clock, Set<DtlsVersion> dtlsVersions,
                             List<SrtpProfile> srtpProfiles, SrtpOptions srtpOptions, Duration initialRetransmit,
                             boolean cookieExchange, Duration mediaTimeout,
                             Consumer<? super MediaTransportEvent> eventListener, PacketReceiver rtpReceiver,
@@ -583,7 +587,9 @@ public final class MediaTransport implements AutoCloseable {
     /// Creates the DTLS transport over a path and the SRTP transport over it.
     private DtlsTransport createDtls(DatagramTransport path) {
         var config = new DtlsConfig(List.of(certificate), settings.srtpProfiles(), settings.dtlsVersions(),
-                settings.initialRetransmit(), settings.clock(), settings.threadFactory(), settings.cookieExchange());
+                settings.initialRetransmit(), settings.clock(), settings.runtime().threads(ParleyThreadRole.TIMER),
+                settings.cookieExchange(),
+                PacketClassifier.RFC7983);
         var transport = DtlsTransport.over(path, config);
         transport.setStateListener(state -> onDtlsState(transport, state));
         synchronized (layerLock) {
@@ -862,14 +868,20 @@ public final class MediaTransport implements AutoCloseable {
     /// Every setting has a default; [#build()] opens an ICE-mode transport and starts gathering, [#buildUdp(InetSocketAddress)]
     /// binds a UDP-mode one.
     public static final class Builder {
-        /// The thread factory.
-        private ThreadFactory threadFactory = Thread.ofVirtual().name("parley-media-", 0).factory();
+        /// The thread factory of a transport given no factory and no runtime.
+        private static final ThreadFactory DEFAULT_THREAD_FACTORY = Thread.ofVirtual().name("parley-media-", 0).factory();
 
-        /// The network stack, `null` for the system stack.
+        /// The thread factory, `null` for the runtime's roles or the default.
+        private ThreadFactory threadFactory;
+
+        /// The network stack, `null` for the runtime's or the system stack.
         private NetworkStack networkStack;
 
-        /// The clock.
-        private MonotonicClock clock = MonotonicClock.system();
+        /// The clock, `null` for the runtime's or the system clock.
+        private MonotonicClock clock;
+
+        /// The runtime, `null` for none.
+        private ParleyRuntime runtime;
 
         /// The certificate, `null` for a generated one.
         private DtlsCertificate certificate;
@@ -928,7 +940,7 @@ public final class MediaTransport implements AutoCloseable {
         private Builder() {
         }
 
-        /// Sets the factory of every thread the transport and its layers start.
+        /// Sets the factory of every thread the transport and its layers start; it wins over the runtime's roles.
         ///
         /// @param threadFactory the factory
         /// @return this builder
@@ -937,8 +949,25 @@ public final class MediaTransport implements AutoCloseable {
             return this;
         }
 
-        /// Sets the network stack every socket is opened through; by default the system stack with the builder's
-        /// thread factory.
+        /// Sets the runtime the transport and its layers take their clock, their threads and, when no stack is set,
+        /// their network stack from.
+        ///
+        /// Without a [#threadFactory(ThreadFactory)], the transport delivers its events on a thread of the runtime's
+        /// [ParleyThreadRole#DISPATCHER] role, watches the media timeout and runs DTLS retransmissions on
+        /// [ParleyThreadRole#TIMER], reads a UDP-mode socket on the runtime's
+        /// [reader factory][ParleyRuntime#readerThreads(NetworkStack)], and gives the runtime to its ICE agent (see
+        /// [IceAgent.Builder#runtime(ParleyRuntime)]). A thread factory, a [#clock(MonotonicClock)] or a
+        /// [#networkStack(NetworkStack)] set on this builder wins over the runtime's, whatever the order of the calls.
+        ///
+        /// @param runtime the runtime
+        /// @return this builder
+        public Builder runtime(ParleyRuntime runtime) {
+            this.runtime = Objects.requireNonNull(runtime, "runtime cannot be null");
+            return this;
+        }
+
+        /// Sets the network stack every socket is opened through; by default the runtime's or, without one, the system
+        /// stack with the builder's thread factory.
         ///
         /// @param networkStack the stack
         /// @return this builder
@@ -1265,9 +1294,12 @@ public final class MediaTransport implements AutoCloseable {
             var settings = settings();
             var stack = stack();
             var holder = new AtomicReference<MediaTransport>();
+            if (threadFactory == null && runtime != null) {
+                iceAgent.runtime(settings.runtime());
+            }
             var agentBuilder = iceAgent
                     .networkStack(stack)
-                    .clock(clock)
+                    .clock(settings.clock())
                     .iceServers(iceServers)
                     .transportPolicy(iceTransportPolicy)
                     .hostCandidatePolicy(hostCandidatePolicy)
@@ -1310,13 +1342,17 @@ public final class MediaTransport implements AutoCloseable {
             Objects.requireNonNull(bindAddress, "bindAddress cannot be null");
             var settings = settings();
             var certificate = certificate();
-            var endpoint = stack().bindUdp(bindAddress);
+            var stack = stack();
+            var endpoint = stack.bindUdp(bindAddress);
             // the reader writes the path's volatile failure and then reads the holder, this thread writes the holder
             // and then reads the failure: with both volatile, at least one of them sees the other and fails the path
             var holder = new AtomicReference<MediaTransport>();
             UdpPath path;
             try {
-                path = new UdpPath(endpoint, settings.clock(), settings.threadFactory(), exception -> {
+                // a factory set on the builder starts the reader too, as it starts every thread of the transport
+                var readers = threadFactory == null && runtime != null ? settings.runtime().readerThreads(stack)
+                        : settings.runtime().threads(ParleyThreadRole.READER);
+                path = new UdpPath(endpoint, settings.clock(), readers, exception -> {
                     var transport = holder.get();
                     if (transport != null) {
                         transport.failPath(exception);
@@ -1342,13 +1378,31 @@ public final class MediaTransport implements AutoCloseable {
 
         /// {@return a snapshot of the settings a transport keeps}
         private Settings settings() {
-            return new Settings(threadFactory, clock, dtlsVersions, srtpProfiles, srtpOptions, initialRetransmit,
+            var resolvedClock = clock != null ? clock : runtime != null ? runtime.clock() : MonotonicClock.system();
+            ParleyRuntime threads;
+            if (threadFactory != null) {
+                threads = ParleyRuntime.builder().threads(threadFactory).clock(resolvedClock).build();
+            } else if (runtime != null) {
+                threads = runtime.clock() == resolvedClock ? runtime : runtime.toBuilder().clock(resolvedClock).build();
+            } else {
+                threads = ParleyRuntime.builder().threads(DEFAULT_THREAD_FACTORY).clock(resolvedClock).build();
+            }
+            return new Settings(threads, resolvedClock, dtlsVersions, srtpProfiles, srtpOptions, initialRetransmit,
                     cookieExchange, mediaTimeout, eventListener, rtpReceiver, rtcpReceiver);
         }
 
-        /// {@return the configured stack or the system one}
+        /// {@return the configured stack, the runtime's, or a system one}
         private NetworkStack stack() {
-            return networkStack != null ? networkStack : NetworkStack.system(threadFactory);
+            if (networkStack != null) {
+                return networkStack;
+            }
+            if (threadFactory != null) {
+                return NetworkStack.system(threadFactory);
+            }
+            if (runtime != null) {
+                return runtime.networkStackOrSystem();
+            }
+            return NetworkStack.system(DEFAULT_THREAD_FACTORY);
         }
 
         /// {@return the configured certificate or a fresh one}

@@ -384,7 +384,7 @@ class SrtpTransportTest {
         @DisplayName("counts the cryptex extension once in the protection overhead")
         void cryptexOverhead() {
             for (var suite : List.of(SrtpCryptoSuite.AES_CM_128_HMAC_SHA1_80, SrtpCryptoSuite.AEAD_AES_128_GCM)) {
-                try (var pair = Pair.sdes(suite, new SrtpOptions(true, true, SrtpOptions.DEFAULT_REPLAY_WINDOW))) {
+                try (var pair = Pair.sdes(suite, SrtpOptions.DEFAULT.withCryptex(true))) {
                     var rtpOverhead = suite.policy().authenticationTagLength() + 4;
                     var rtcpOverhead = suite.policy().authenticationTagLength() + 4;
                     assertEquals(Math.max(rtpOverhead, rtcpOverhead), pair.left().protectionOverhead());
@@ -464,12 +464,12 @@ class SrtpTransportTest {
                 pair.link().left.maxDatagramSize = 65_535;
                 // The RTP authentication tag of the suite
                 var overhead = 10;
-                var longest = rtp(1, 1, SrtpTransport.MAX_RECEIVED_PACKET_LENGTH - 12 - overhead);
+                var longest = rtp(1, 1, SrtpOptions.DEFAULT_MAX_RECEIVED_PACKET_LENGTH - 12 - overhead);
                 pair.left().sendRtp(ByteBuffer.wrap(longest));
                 assertArrayEquals(longest, pair.rtpAtRight().poll(5, TimeUnit.SECONDS));
                 // A peer's 60,000-byte packets reached the jitter buffers whole, which copy what they hold
                 pair.left().sendRtp(ByteBuffer.wrap(rtp(1, 2, 60_000)));
-                pair.left().sendRtp(ByteBuffer.wrap(rtp(1, 3, SrtpTransport.MAX_RECEIVED_PACKET_LENGTH - 11
+                pair.left().sendRtp(ByteBuffer.wrap(rtp(1, 3, SrtpOptions.DEFAULT_MAX_RECEIVED_PACKET_LENGTH - 11
                         - overhead)));
                 var last = rtp(1, 4, 30);
                 pair.left().sendRtp(ByteBuffer.wrap(last));

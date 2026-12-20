@@ -267,7 +267,8 @@ public final class PlainRtpTransport implements RtpTransport {
         }
         var length = packet.remaining();
         var rtcp = length >= 2 && SrtpTransport.isRtcp(packet.get(packet.position() + 1) & 0xFF);
-        if (length < (rtcp ? MIN_RTCP_LENGTH : MIN_RTP_LENGTH) || length > SrtpTransport.MAX_RECEIVED_PACKET_LENGTH
+        if (length < (rtcp ? MIN_RTCP_LENGTH : MIN_RTP_LENGTH)
+                || length > SrtpOptions.DEFAULT_MAX_RECEIVED_PACKET_LENGTH
                 || (packet.get(packet.position()) & 0xC0) != 0x80
                 || !(rtcp ? isWellFormedRtcp(packet, length) : isWellFormedRtp(packet, length))) {
             malformedPackets.increment();

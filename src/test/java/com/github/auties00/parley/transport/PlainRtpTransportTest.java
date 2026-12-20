@@ -117,7 +117,7 @@ class PlainRtpTransportTest {
         path.receiver.receive(ByteBuffer.wrap(SrtpTransportTest.senderReport(9)), 2);
         path.receiver.receive(ByteBuffer.wrap(new byte[]{(byte) 0x80, 111, 0}), 3);
         path.receiver.receive(ByteBuffer.wrap(new byte[12]), 4);
-        path.receiver.receive(ByteBuffer.allocate(SrtpTransport.MAX_RECEIVED_PACKET_LENGTH + 1)
+        path.receiver.receive(ByteBuffer.allocate(SrtpOptions.DEFAULT_MAX_RECEIVED_PACKET_LENGTH + 1)
                 .put(0, (byte) 0x80), 5);
         assertArrayEquals(media, rtp.poll());
         assertArrayEquals(SrtpTransportTest.senderReport(9), rtcp.poll());

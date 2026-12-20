@@ -15,7 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 /// A UDP-mode [MediaTransport] reads whole datagrams, so one longer than
-/// [SrtpTransport#MAX_RECEIVED_PACKET_LENGTH] reaches the RTP transport at its real length and is dropped as
+/// [SrtpOptions#maxReceivedPacketLength()] reaches the RTP transport at its real length and is dropped as
 /// malformed, never delivered or authenticated cut to the limit.
 @DisplayName("UDP path truncation of oversized datagrams")
 @Timeout(60)

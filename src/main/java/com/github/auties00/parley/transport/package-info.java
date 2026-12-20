@@ -1,5 +1,5 @@
 /// Provides the media path: [RtpTransport] and its implementations [SrtpTransport], which protects RTP and RTCP with
-/// SRTP keyed by DTLS-SRTP or SDES, and [PlainRtpTransport], which carries them unprotected for peers that offer no
+/// SRTP keyed by DTLS-SRTP, SDES or master keys the application brings ([SrtpKeying]), and [PlainRtpTransport], which carries them unprotected for peers that offer no
 /// SRTP, and [MediaTransport], which ties ICE or a fixed UDP address, the keying and the protection together for
 /// applications that do not use the W3C object model.
 ///

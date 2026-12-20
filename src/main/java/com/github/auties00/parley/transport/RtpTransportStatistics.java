@@ -24,7 +24,7 @@ import java.util.Optional;
 /// @param rtcpBytesReceived      the bytes of RTCP packets received and accepted
 /// @param authenticationFailures the packets that failed SRTP or SRTCP authentication
 /// @param replayedPackets        the packets rejected as replays or as older than the replay window
-/// @param malformedPackets       the packets too short, too long ([SrtpTransport#MAX_RECEIVED_PACKET_LENGTH]) or
+/// @param malformedPackets       the packets too short, too long ([SrtpOptions#maxReceivedPacketLength()]) or
 ///                               malformed to process
 /// @param unkeyedPackets         the packets received while no key could authenticate them: before the transport was
 ///                               keyed, after it was closed, after the peer's SDES lifetime was used up, or from a

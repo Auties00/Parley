@@ -6,6 +6,7 @@ import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.dtls.DtlsSrtpKeys;
 import com.github.auties00.parley.dtls.DtlsTransport;
 import com.github.auties00.parley.net.DatagramTransport;
+import com.github.auties00.parley.net.PacketClassifier;
 import com.github.auties00.parley.net.PacketReceiver;
 import com.github.auties00.parley.rtp.session.RtpDemuxer;
 import com.github.auties00.parley.sdp.SdesCrypto;
@@ -22,7 +23,9 @@ import java.lang.System.Logger.Level;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
@@ -30,15 +33,19 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongConsumer;
+import java.util.stream.LongStream;
 
-/// The [RtpTransport] of this library: SRTP and SRTCP protection with per-SSRC contexts, keyed either by a DTLS-SRTP
-/// handshake or by SDES keys exchanged in the session descriptions.
+/// The [RtpTransport] of this library: SRTP and SRTCP protection with per-SSRC contexts, keyed by a DTLS-SRTP
+/// handshake, by SDES keys exchanged in the session descriptions, or by master keys the application brings.
 ///
 /// - [#dtlsSrtp(DtlsTransport)] receives the RTP and RTCP that share the DTLS transport's path, and keys itself with
 ///   the [exported keys][DtlsTransport#srtpKeys()] once the handshake completes; until then sends fail and received
 ///   packets are dropped as unkeyed. This is the keying of `UDP/TLS/RTP/SAVPF`.
 /// - [#sdes(DatagramTransport,SdesCrypto,SdesCrypto)] is keyed at once with the master keys of the two `a=crypto`
 ///   lines, the keying of `RTP/SAVP` and `RTP/SAVPF` without DTLS.
+/// - [#keyed(DatagramTransport,SrtpKeying,SrtpOptions)] is keyed at once with an [SrtpKeying] of master keys from any
+///   other key management: one key per direction, one shared key, or RTP and RTCP keyed apart. The other two
+///   factories key the transport through the same keyings.
 ///
 /// {@snippet lang = java :
 /// var srtp = SrtpTransport.dtlsSrtp(dtls);
@@ -64,9 +71,8 @@ import java.util.function.LongConsumer;
 /// send window of its stream with `REPLAY_OLD`. Resending the same bytes under their index, as a NACK answered
 /// without RTX does, works under every suite, AES-GCM and cryptex included, and puts the same datagram on the wire.
 ///
-/// A received packet longer than [#MAX_RECEIVED_PACKET_LENGTH] bytes is dropped before it is unprotected and
-/// counted as malformed: no sender puts media larger than a path's MTU in one datagram, while the ICE and TURN
-/// framing deliver up to 65535 bytes, and the jitter buffers above keep a copy of every packet they hold.
+/// A received packet longer than [SrtpOptions#maxReceivedPacketLength()] bytes is dropped before it is unprotected
+/// and counted as malformed.
 ///
 /// # Threading
 ///
@@ -101,10 +107,6 @@ public final class SrtpTransport implements RtpTransport {
     /// The RTCP header length below which a packet is malformed.
     private static final int MIN_RTCP_LENGTH = 8;
 
-    /// The longest received RTP or RTCP packet, protected, that is unprotected: 2048 bytes, libwebrtc's
-    /// `kMaxRtpPacketLen`, past every path MTU media is sent over.
-    public static final int MAX_RECEIVED_PACKET_LENGTH = 2048;
-
     /// The SRTCP authentication tag of every HMAC-SHA1 suite, 80 bits, the 32-bit suites included (RFC 5764 section
     /// 4.1.2, RFC 4568 section 6.2).
     private static final int SRTCP_HMAC_TAG_LENGTH = 10;
@@ -131,6 +133,15 @@ public final class SrtpTransport implements RtpTransport {
 
     /// The settings.
     private final SrtpOptions options;
+
+    /// The longest received packet that is unprotected, [SrtpOptions#maxReceivedPacketLength()] read once.
+    private final int maxReceivedPacketLength;
+
+    /// The classifier of received datagrams, [SrtpOptions#classifier()], read once per datagram.
+    private final PacketClassifier classifier;
+
+    /// The receiver of received datagrams that are not RTP or RTCP, or `null` to count them as malformed.
+    private volatile PacketReceiver otherReceiver;
 
     /// The number of locks the unprotection of received packets is striped over, by SSRC.
     private static final int UNPROTECT_STRIPES = 16;
@@ -224,14 +235,11 @@ public final class SrtpTransport implements RtpTransport {
 
     /// Whether a received RTP packet carries a tag that authenticates it: `false` under `UNAUTHENTICATED_SRTP`,
     /// where the RTP policy has no authenticator and any well-formed packet unprotects, so only SRTCP proves the
-    /// peer sent it; written under [#keyLock] before [#inbound] is published, and read after it.
+    /// peer sent it; written under [#keyLock] before [#keys] is published, and read after it.
     private boolean rtpAuthenticated;
 
-    /// The protection of outgoing packets, `null` before keying.
-    private volatile SrtpTransformer outbound;
-
-    /// The protection of incoming packets, `null` before keying.
-    private volatile SrtpTransformer inbound;
+    /// The protection of both directions, `null` before keying; published once, under [#keyLock].
+    private volatile Keys keys;
 
     /// The suite, `null` before keying.
     private volatile SrtpCryptoSuite suite;
@@ -269,6 +277,8 @@ public final class SrtpTransport implements RtpTransport {
         this.sendPath = sendPath;
         this.dtls = dtls;
         this.options = options;
+        this.maxReceivedPacketLength = options.maxReceivedPacketLength();
+        this.classifier = options.classifier();
         this.maxInboundSources = maxInboundSources;
         for (var index = 0; index < UNPROTECT_STRIPES; index++) {
             unprotectLocks[index] = new ReentrantLock();
@@ -359,28 +369,111 @@ public final class SrtpTransport implements RtpTransport {
         Objects.requireNonNull(remote, "remote cannot be null");
         Objects.requireNonNull(options, "options cannot be null");
         checkSdes(local, remote, options);
-        var rtpPolicy = local.suite().policy();
-        var rtcpPolicy = rtcpPolicy(local.suite());
-        if (local.unencryptedSrtp()) {
-            rtpPolicy = withoutEncryption(rtpPolicy);
+        var localKey = sdesKey(local);
+        var remoteKey = sdesKey(remote);
+        try {
+            var parameters = new SdesParameters(local.unencryptedSrtp(), local.unencryptedSrtcp(),
+                    local.unauthenticatedSrtp(), local.lifetime().orElse(Long.MAX_VALUE),
+                    remote.lifetime().orElse(Long.MAX_VALUE),
+                    Math.max(options.replayWindow(),
+                            Math.min(remote.windowSizeHint().orElse(0), SrtpOptions.MAX_REPLAY_WINDOW)));
+            return keyed(lower, SrtpKeying.directional(localKey, remoteKey), options, maxInboundSources, parameters);
+        } finally {
+            localKey.wipe();
+            remoteKey.wipe();
         }
-        if (local.unauthenticatedSrtp()) {
-            rtpPolicy = new SrtpPolicy(rtpPolicy.encryption(), rtpPolicy.encryptionKeyLength(),
-                    SrtpPolicy.Authentication.NULL, 0, 0, rtpPolicy.saltLength());
+    }
+
+    /// {@return the master key of an SDES line}, which the caller wipes
+    private static SrtpMasterKey sdesKey(SdesCrypto line) {
+        var key = line.masterKey();
+        var salt = line.masterSalt();
+        try {
+            return new SrtpMasterKey(line.suite(), key, salt, line.keyDerivationRate().orElse(0));
+        } finally {
+            Arrays.fill(key, (byte) 0);
+            Arrays.fill(salt, (byte) 0);
         }
-        if (local.unencryptedSrtcp()) {
-            rtcpPolicy = withoutEncryption(rtcpPolicy);
+    }
+
+    /// {@return a transport keyed with master keys the application brings}
+    ///
+    /// The transport becomes the receiver of `lower` and is keyed at once. It copies the key material into its own
+    /// contexts, so the keys of `keying` stay the caller's to [wipe][SrtpMasterKey#wipe()]. The keys protect without
+    /// a master key identifier and with no lifetime beyond the suite's own, as a DTLS-SRTP transport does.
+    ///
+    /// [SrtpKeying.Symmetric] weakens the protection, as its documentation describes, and is never what another
+    /// factory of this class keys: it is the application's explicit choice.
+    ///
+    /// @param lower   the path to the peer, any [DatagramTransport]: a socket, an ICE agent, a TURN allocation, a
+    ///                tunnel of the application's own
+    /// @param keying  the master keys and how they are used
+    /// @param options the SRTP settings
+    /// @throws IllegalArgumentException if `options` asks for cryptex and the RTP keys belong to a suite without
+    ///                                  encryption
+    /// @spec https://www.rfc-editor.org/rfc/rfc3711.html RFC 3711: The Secure Real-time Transport Protocol (SRTP)
+    public static SrtpTransport keyed(DatagramTransport lower, SrtpKeying keying, SrtpOptions options) {
+        return keyed(lower, keying, options, MAX_INBOUND_SOURCES, SdesParameters.NONE);
+    }
+
+    /// {@return a transport keyed as [#keyed(DatagramTransport,SrtpKeying,SrtpOptions)] keys it, whose inbound
+    /// protection keeps a crypto context for at most `maxInboundSources` remote sources}
+    ///
+    /// @param maxInboundSources the most remote sources with a context, at least `1`
+    static SrtpTransport keyed(DatagramTransport lower, SrtpKeying keying, SrtpOptions options,
+                               int maxInboundSources) {
+        return keyed(lower, keying, options, maxInboundSources, SdesParameters.NONE);
+    }
+
+    /// {@return a transport over `lower`, keyed with `keying` and the SDES session parameters of `parameters`}
+    private static SrtpTransport keyed(DatagramTransport lower, SrtpKeying keying, SrtpOptions options,
+                                       int maxInboundSources, SdesParameters parameters) {
+        Objects.requireNonNull(lower, "lower cannot be null");
+        Objects.requireNonNull(keying, "keying cannot be null");
+        Objects.requireNonNull(options, "options cannot be null");
+        var rtpSuite = localKeyOf(rtpPart(keying)).suite();
+        if (options.cryptex() && (parameters.unencryptedSrtp()
+                || rtpSuite.policy().encryption() == SrtpPolicy.Encryption.NULL)) {
+            throw new IllegalArgumentException("cryptex needs RTP encryption");
         }
         var transport = new SrtpTransport(lower, null, options, maxInboundSources);
-        transport.sendLifetime = local.lifetime().orElse(Long.MAX_VALUE);
-        transport.receiveLifetime = remote.lifetime().orElse(Long.MAX_VALUE);
-        var inboundWindow = Math.max(options.replayWindow(),
-                Math.min(remote.windowSizeHint().orElse(0), SrtpOptions.MAX_REPLAY_WINDOW));
-        transport.key(local.suite(), rtpPolicy, rtcpPolicy, local.masterKey(), local.masterSalt(),
-                local.keyDerivationRate().orElse(0), remote.masterKey(), remote.masterSalt(),
-                remote.keyDerivationRate().orElse(0), inboundWindow);
+        transport.sendLifetime = parameters.sendLifetime();
+        transport.receiveLifetime = parameters.receiveLifetime();
+        transport.key(keying, parameters);
         lower.setReceiver(transport::onPacket);
         return transport;
+    }
+
+    /// The SDES session parameters and lifetimes a transport keyed by two `a=crypto` lines applies; DTLS-SRTP and
+    /// application keyings apply [#NONE].
+    ///
+    /// @param unencryptedSrtp     whether RTP is sent and received without encryption
+    /// @param unencryptedSrtcp    whether RTCP is sent and received without encryption
+    /// @param unauthenticatedSrtp whether RTP is sent and received without an authentication tag
+    /// @param sendLifetime        the packets of each kind this side's key may protect, each count staying below it,
+    ///                            [Long#MAX_VALUE] for none
+    /// @param receiveLifetime     the packets of each kind the peer's key may authenticate, [Long#MAX_VALUE] for none
+    /// @param inboundWindow       the replay window of received RTP, in packets, or `0` for the options' window
+    private record SdesParameters(boolean unencryptedSrtp, boolean unencryptedSrtcp, boolean unauthenticatedSrtp,
+                                  long sendLifetime, long receiveLifetime, int inboundWindow) {
+        /// No session parameter, no lifetime, the options' window.
+        static final SdesParameters NONE = new SdesParameters(false, false, false, Long.MAX_VALUE, Long.MAX_VALUE, 0);
+    }
+
+    /// {@return the part of `keying` that keys RTP}
+    private static SrtpKeying.Single rtpPart(SrtpKeying keying) {
+        return switch (keying) {
+            case SrtpKeying.Single single -> single;
+            case SrtpKeying.Split split -> split.rtp();
+        };
+    }
+
+    /// {@return the part of `keying` that keys RTCP}
+    private static SrtpKeying.Single rtcpPart(SrtpKeying keying) {
+        return switch (keying) {
+            case SrtpKeying.Single single -> single;
+            case SrtpKeying.Split split -> split.rtcp();
+        };
     }
 
     /// Checks that two SDES lines can key one transport with `options`.
@@ -467,6 +560,19 @@ public final class SrtpTransport implements RtpTransport {
         this.rtcpReceiver = Objects.requireNonNull(receiver, "receiver cannot be null");
     }
 
+    /// Sets the receiver of the received datagrams that are not RTP or RTCP by the
+    /// [classifier][SrtpOptions#classifier()] of the options, replacing the previous one; until one is set they are
+    /// dropped and counted as malformed.
+    ///
+    /// A transport run over a path that carries another protocol beside SRTP, such as a control protocol of the
+    /// application's own, hands its datagrams here as they arrived, unauthenticated: the receiver authenticates them
+    /// itself if it must. It is called on the delivering thread, so it must not block.
+    ///
+    /// @param receiver the receiver
+    public void setOtherReceiver(PacketReceiver receiver) {
+        this.otherReceiver = Objects.requireNonNull(receiver, "receiver cannot be null");
+    }
+
     /// Sets the observer of authenticated packets, which [#setRtpReceiver(PacketReceiver)] and
     /// [#setRtcpReceiver(PacketReceiver)] do not replace.
     ///
@@ -497,22 +603,25 @@ public final class SrtpTransport implements RtpTransport {
             if (indexGuard != null) {
                 indexGuard.remove(ssrc);
             }
-            var transformer = outbound;
-            if (transformer != null) {
-                transformer.removeSource(ssrc);
+            var keyed = keys;
+            if (keyed != null) {
+                keyed.outboundRtp().removeSource(ssrc);
+                if (keyed.outboundRtcp() != keyed.outboundRtp()) {
+                    keyed.outboundRtcp().removeSource(ssrc);
+                }
             }
         } finally {
             protectLock.unlock();
         }
     }
 
-    /// {@return the SSRCs whose send state the transport keeps: the SRTP contexts of its outbound protection}; for
-    /// tests.
+    /// {@return the SSRCs whose send state the transport keeps: the SRTP contexts of its outbound RTP protection};
+    /// for tests.
     int sendSourceCount() {
         protectLock.lock();
         try {
-            var transformer = outbound;
-            return transformer == null ? 0 : transformer.sourceCount();
+            var keyed = keys;
+            return keyed == null ? 0 : keyed.outboundRtp().sourceCount();
         } finally {
             protectLock.unlock();
         }
@@ -535,7 +644,7 @@ public final class SrtpTransport implements RtpTransport {
 
     /// {@return whether the transport is keyed and can send}
     public boolean isKeyed() {
-        return !closed && (outbound != null || tryKeyFromDtls() != null) && !isSendLifetimeExhausted();
+        return !closed && (keys != null || tryKeyFromDtls() != null) && !isSendLifetimeExhausted();
     }
 
     /// {@return whether this side's SDES key may protect no RTP and no RTCP packet more}
@@ -579,11 +688,8 @@ public final class SrtpTransport implements RtpTransport {
                     return;
                 }
                 closed = true;
-                if (outbound != null) {
-                    outbound.close();
-                }
-                if (inbound != null) {
-                    inbound.close();
+                if (keys != null) {
+                    keys.close();
                 }
             }
         } finally {
@@ -609,38 +715,64 @@ public final class SrtpTransport implements RtpTransport {
 
     /// Keys the transport from DTLS-SRTP keys the transport owns, wiping them and the copies they handed out once
     /// the SRTP factories took their own.
-    private void key(DtlsSrtpKeys keys) {
-        var localKey = keys.localKey();
-        var localSalt = keys.localSalt();
-        var remoteKey = keys.remoteKey();
-        var remoteSalt = keys.remoteSalt();
+    private void key(DtlsSrtpKeys exported) {
+        var suite = exported.profile().suite();
+        var localKey = exported.localKey();
+        var localSalt = exported.localSalt();
+        var remoteKey = exported.remoteKey();
+        var remoteSalt = exported.remoteSalt();
+        SrtpMasterKey local = null;
+        SrtpMasterKey remote = null;
         try {
-            var suite = keys.profile().suite();
-            key(suite, suite.policy(), rtcpPolicy(suite), localKey, localSalt, 0, remoteKey, remoteSalt, 0,
-                    options.replayWindow());
+            local = SrtpMasterKey.of(suite, localKey, localSalt);
+            remote = SrtpMasterKey.of(suite, remoteKey, remoteSalt);
+            key(SrtpKeying.directional(local, remote), SdesParameters.NONE);
         } finally {
-            java.util.Arrays.fill(localKey, (byte) 0);
-            java.util.Arrays.fill(localSalt, (byte) 0);
-            java.util.Arrays.fill(remoteKey, (byte) 0);
-            java.util.Arrays.fill(remoteSalt, (byte) 0);
-            keys.wipe();
+            Arrays.fill(localKey, (byte) 0);
+            Arrays.fill(localSalt, (byte) 0);
+            Arrays.fill(remoteKey, (byte) 0);
+            Arrays.fill(remoteSalt, (byte) 0);
+            if (local != null) {
+                local.wipe();
+            }
+            if (remote != null) {
+                remote.wipe();
+            }
+            exported.wipe();
         }
     }
 
     /// Keys both directions; a second call has no effect.
     ///
-    /// @param suite             the suite the keys belong to
-    /// @param rtp               the SRTP policy of both directions, before the transport's replay and cryptex
-    ///                          settings
-    /// @param rtcp              the SRTCP policy of both directions, before the transport's replay settings
-    /// @param localRate         the key derivation rate of the local key in packets, `0` to derive once
-    /// @param remoteRate        the key derivation rate of the remote key in packets, `0` to derive once
-    /// @param inboundWindow     the replay window of received RTP, in packets, at least the options' window
-    private void key(SrtpCryptoSuite suite, SrtpPolicy rtp, SrtpPolicy rtcp, byte[] localKey, byte[] localSalt,
-                     long localRate, byte[] remoteKey, byte[] remoteSalt, long remoteRate, int inboundWindow) {
+    /// Each kind of traffic is keyed by its part of `keying`: one factory per direction derives the session keys of
+    /// its master key, and when RTP and RTCP are keyed apart each kind has factories of its own. The transformers of
+    /// the two directions are always distinct, so the rollover counters, SRTCP indexes and replay windows of what
+    /// this side sends never mix with those of what it receives, even under one shared key.
+    ///
+    /// @param keying     the master keys
+    /// @param parameters the SDES session parameters applied to the policies of both directions
+    private void key(SrtpKeying keying, SdesParameters parameters) {
         synchronized (keyLock) {
-            if (outbound != null || closed) {
+            if (keys != null || closed) {
                 return;
+            }
+            var rtpPart = rtpPart(keying);
+            var rtcpPart = rtcpPart(keying);
+            var rtpLocal = localKeyOf(rtpPart);
+            var rtcpLocal = localKeyOf(rtcpPart);
+            var rtpSuite = rtpLocal.suite();
+            var rtcpSuite = rtcpLocal.suite();
+            var rtp = rtpSuite.policy();
+            if (parameters.unencryptedSrtp()) {
+                rtp = withoutEncryption(rtp);
+            }
+            if (parameters.unauthenticatedSrtp()) {
+                rtp = new SrtpPolicy(rtp.encryption(), rtp.encryptionKeyLength(), SrtpPolicy.Authentication.NULL, 0, 0,
+                        rtp.saltLength());
+            }
+            var rtcp = rtcpPolicy(rtcpSuite);
+            if (parameters.unencryptedSrtcp()) {
+                rtcp = withoutEncryption(rtcp);
             }
             // A NACK answered without RTX resends a packet under its original index. Under every suite, AES-GCM and
             // cryptex included, the same bytes protect to the same packet, so the library's send replay protection
@@ -656,32 +788,110 @@ public final class SrtpTransport implements RtpTransport {
             // a sender marks each cryptex packet in its extension profile, so a cryptex receiver also takes plain ones
             var receivesCryptex = rtpPolicy.encryption() == SrtpPolicy.Encryption.AES_CTR
                     || rtpPolicy.encryption() == SrtpPolicy.Encryption.AES_GCM;
-            SrtpContextFactory outboundFactory;
-            SrtpContextFactory inboundFactory;
+            var inboundWindow = Math.max(options.replayWindow(), parameters.inboundWindow());
+            var inboundRtpPolicy = rtpPolicy.withReplayWindowSize(inboundWindow).withCryptex(receivesCryptex);
+            var split = keying instanceof SrtpKeying.Split;
+            var opened = new ArrayList<SrtpContextFactory>(4);
+            SrtpTransformer outboundRtp;
+            SrtpTransformer outboundRtcp;
+            SrtpTransformer inboundRtp;
+            SrtpTransformer inboundRtcp;
             try {
-                outboundFactory = new SrtpContextFactory(localKey, localSalt, rtpPolicy, rtcpPolicy, localRate);
-                inboundFactory = new SrtpContextFactory(remoteKey, remoteSalt,
-                        rtpPolicy.withReplayWindowSize(inboundWindow).withCryptex(receivesCryptex), rtcpPolicy,
-                        remoteRate);
+                // without a split one factory per direction serves both kinds; with one, a factory keys only the
+                // kind of its part, and its other policy, which nothing uses, is its suite's own
+                var outboundRtpFactory = open(opened, rtpLocal, rtpPolicy,
+                        split ? rtcpPolicy(rtpSuite) : rtcpPolicy);
+                var inboundRtpFactory = open(opened, remoteKeyOf(rtpPart), inboundRtpPolicy,
+                        split ? rtcpPolicy(rtpSuite) : rtcpPolicy);
+                outboundRtp = new SrtpTransformer(outboundRtpFactory);
+                inboundRtp = new SrtpTransformer(inboundRtpFactory, maxInboundSources);
+                if (split) {
+                    outboundRtcp = new SrtpTransformer(open(opened, rtcpLocal, rtcpSuite.policy(), rtcpPolicy));
+                    inboundRtcp = new SrtpTransformer(open(opened, remoteKeyOf(rtcpPart), rtcpSuite.policy(),
+                            rtcpPolicy), maxInboundSources);
+                } else {
+                    outboundRtcp = outboundRtp;
+                    inboundRtcp = inboundRtp;
+                }
             } catch (RuntimeException exception) {
-                throw new IllegalArgumentException("invalid SRTP keys for " + suite, exception);
+                opened.forEach(SrtpContextFactory::close);
+                throw new IllegalArgumentException("invalid SRTP keys for " + rtpSuite, exception);
             }
-            if (localKey.length != suite.masterKeyLength() || localSalt.length != suite.masterSaltLength()
-                    || remoteKey.length != suite.masterKeyLength() || remoteSalt.length != suite.masterSaltLength()) {
-                outboundFactory.close();
-                inboundFactory.close();
-                throw new IllegalArgumentException(suite + " needs a " + suite.masterKeyLength() + "-byte key and a "
-                        + suite.masterSaltLength() + "-byte salt");
+            SymmetricKeyGuard guard = null;
+            if (rtpPart instanceof SrtpKeying.Symmetric || rtcpPart instanceof SrtpKeying.Symmetric) {
+                guard = new SymmetricKeyGuard(sharedSsrcsOf(rtpPart, rtcpPart),
+                        rtpPart instanceof SrtpKeying.Symmetric, rtcpPart instanceof SrtpKeying.Symmetric,
+                        (int) Math.min((long) maxInboundSources * SrtpTransformer.RETIRED_PER_SOURCE,
+                                Integer.MAX_VALUE));
             }
-            this.overhead = Math.max(outboundFactory.rtpProtectionOverhead(), outboundFactory.rtcpProtectionOverhead());
-            this.suite = suite;
+            this.overhead = Math.max(outboundRtp.factory().rtpProtectionOverhead(),
+                    outboundRtcp.factory().rtcpProtectionOverhead());
+            this.suite = rtpSuite;
             // an AEAD policy names no authenticator: its cipher produces the tag
             this.rtpAuthenticated = rtpPolicy.isAead() || (rtpPolicy.authentication() != SrtpPolicy.Authentication.NULL
                     && rtpPolicy.authenticationTagLength() > 0);
-            this.inbound = new SrtpTransformer(inboundFactory, maxInboundSources);
+            // read under the protect lock only after the volatile read of the keys published below
             this.indexGuard = rtpPolicy.encryption() == SrtpPolicy.Encryption.NULL || untagged ? null
                     : new SrtpSendIndexGuard(rtpPolicy.authenticationTagLength());
-            this.outbound = new SrtpTransformer(outboundFactory);
+            this.keys = new Keys(outboundRtp, outboundRtcp, inboundRtp, inboundRtcp, guard);
+        }
+    }
+
+    /// {@return a factory of `key` under the two policies, added to `opened` so a later failure closes it}
+    private static SrtpContextFactory open(List<SrtpContextFactory> opened, SrtpMasterKey key, SrtpPolicy rtp,
+                                           SrtpPolicy rtcp) {
+        var factory = new SrtpContextFactory(key.keyBytes(), key.saltBytes(), rtp, rtcp, key.keyDerivationRate());
+        opened.add(factory);
+        return factory;
+    }
+
+    /// {@return the master key of what this side sends under `part`}
+    private static SrtpMasterKey localKeyOf(SrtpKeying.Single part) {
+        return switch (part) {
+            case SrtpKeying.Directional directional -> directional.local();
+            case SrtpKeying.Symmetric symmetric -> symmetric.key();
+        };
+    }
+
+    /// {@return the master key of what the peer sends under `part`}
+    private static SrtpMasterKey remoteKeyOf(SrtpKeying.Single part) {
+        return switch (part) {
+            case SrtpKeying.Directional directional -> directional.remote();
+            case SrtpKeying.Symmetric symmetric -> symmetric.key();
+        };
+    }
+
+    /// {@return the SSRCs the symmetric parts of a keying exempt from the guard, sorted and without repeats}
+    private static long[] sharedSsrcsOf(SrtpKeying.Single rtpPart, SrtpKeying.Single rtcpPart) {
+        var rtpShared = rtpPart instanceof SrtpKeying.Symmetric symmetric ? symmetric.sortedSharedSsrcs()
+                : new long[0];
+        var rtcpShared = rtcpPart instanceof SrtpKeying.Symmetric symmetric ? symmetric.sortedSharedSsrcs()
+                : new long[0];
+        return LongStream.concat(Arrays.stream(rtpShared), Arrays.stream(rtcpShared)).distinct().sorted().toArray();
+    }
+
+    /// The protection of both directions, published whole once the transport is keyed.
+    ///
+    /// Without a split, the RTP and RTCP transformers of a direction are one object. The outbound and inbound ones
+    /// are always distinct.
+    ///
+    /// @param outboundRtp  the protection of sent RTP
+    /// @param outboundRtcp the protection of sent RTCP
+    /// @param inboundRtp   the protection of received RTP
+    /// @param inboundRtcp  the protection of received RTCP
+    /// @param guard        the guard of a symmetric keying, or `null` for none
+    private record Keys(SrtpTransformer outboundRtp, SrtpTransformer outboundRtcp, SrtpTransformer inboundRtp,
+                        SrtpTransformer inboundRtcp, SymmetricKeyGuard guard) {
+        /// Closes every transformer once, wiping the session keys.
+        void close() {
+            outboundRtp.close();
+            inboundRtp.close();
+            if (outboundRtcp != outboundRtp) {
+                outboundRtcp.close();
+            }
+            if (inboundRtcp != inboundRtp) {
+                inboundRtcp.close();
+            }
         }
     }
 
@@ -705,36 +915,35 @@ public final class SrtpTransport implements RtpTransport {
 
     /// {@return the remote sources the inbound protection holds a crypto context for, `0` before keying}
     int inboundSourceCount() {
-        var transformer = inbound;
-        return transformer == null ? 0 : transformer.sourceCount();
+        var keyed = keys;
+        return keyed == null ? 0 : keyed.inboundRtp().sourceCount();
     }
 
-    /// {@return the outbound protection, keying from DTLS first if needed}
+    /// {@return the protection of both directions, keying from DTLS first if needed}
     ///
     /// @throws ClosedChannelException if the transport is closed or not keyed yet
-    private SrtpTransformer requireOutbound() throws ClosedChannelException {
+    private Keys requireKeys() throws ClosedChannelException {
         if (closed) {
             throw new ClosedChannelException();
         }
-        var transformer = outbound;
-        if (transformer == null) {
-            transformer = tryKeyFromDtls();
+        var keyed = keys;
+        if (keyed == null) {
+            keyed = tryKeyFromDtls();
         }
-        if (transformer == null) {
+        if (keyed == null) {
             throw new ClosedChannelException();
         }
-        return transformer;
+        return keyed;
     }
 
-    /// {@return the outbound protection after keying from the DTLS transport's exported keys, or `null` before they
-    /// exist}
-    private SrtpTransformer tryKeyFromDtls() {
+    /// {@return the protection after keying from the DTLS transport's exported keys, or `null` before they exist}
+    private Keys tryKeyFromDtls() {
         if (dtls == null) {
-            return outbound;
+            return keys;
         }
-        var keys = dtls.srtpKeys();
-        keys.ifPresent(this::key);
-        return outbound;
+        var exported = dtls.srtpKeys();
+        exported.ifPresent(this::key);
+        return keys;
     }
 
     /// Protects a packet, in place when the buffer allows it, heap or direct, and otherwise in a scratch buffer of
@@ -759,7 +968,7 @@ public final class SrtpTransport implements RtpTransport {
             int protectedLength;
             protectLock.lock();
             try {
-                var transformer = requireOutbound();
+                var keyed = requireKeys();
                 if ((rtcp ? rtcpPacketsProtected : rtpPacketsProtected) >= sendLifetime - 1) {
                     throw new IOException("the SDES key lifetime of " + sendLifetime + " packets is exhausted");
                 }
@@ -767,6 +976,14 @@ public final class SrtpTransport implements RtpTransport {
                     var ssrc = SrtpSendIndexGuard.networkInt(packet, packet.position() + (rtcp ? 4 : 8));
                     if (Arrays.binarySearch(retiredSources, ssrc) >= 0) {
                         throw new IOException("SSRC " + ssrc + " was retired and sends nothing more");
+                    }
+                }
+                var keyGuard = keyed.guard();
+                if (keyGuard != null) {
+                    var ssrc = SrtpSendIndexGuard.networkInt(packet, packet.position() + (rtcp ? 4 : 8));
+                    if (rtcp ? !keyGuard.admitLocalRtcp(ssrc) : !keyGuard.admitLocal(ssrc)) {
+                        throw new IOException("SSRC " + ssrc + " sends " + (rtcp ? "RTCP" : "RTP") + " to this side "
+                                + "under the shared key, so sending from it would reuse its keystream");
                     }
                 }
                 var guard = rtcp ? null : indexGuard;
@@ -796,8 +1013,9 @@ public final class SrtpTransport implements RtpTransport {
                 var srtp = new SrtpPacket(datagram);
                 SrtpErrorStatus status;
                 try {
-                    status = rtcp ? transformer.protectRtcp(srtp)
-                            : source != null ? transformer.protectRtp(source, srtp) : transformer.protectRtp(srtp);
+                    status = rtcp ? keyed.outboundRtcp().protectRtcp(srtp)
+                            : source != null ? keyed.outboundRtp().protectRtp(source, srtp)
+                            : keyed.outboundRtp().protectRtp(srtp);
                 } catch (SrtpException exception) {
                     throw new IOException((rtcp ? "SRTCP" : "SRTP") + " protection failed", exception);
                 }
@@ -873,16 +1091,21 @@ public final class SrtpTransport implements RtpTransport {
             return;
         }
         var length = packet.remaining();
+        // version 2 only by default (RFC 3550 section A.1): a STUN or other non-RTP datagram on a path no ICE agent or
+        // DTLS layer demultiplexes would otherwise unprotect as media under an unauthenticated suite, or count as a
+        // forgery
+        if (length == 0 || classifier.classify(packet.get(packet.position())) != PacketClassifier.RTP_RTCP) {
+            deliverOther(packet, arrivalNanos);
+            return;
+        }
         var rtcp = length >= 2 && isRtcp(packet.get(packet.position() + 1) & 0xFF);
-        // version 2 only (RFC 3550 section A.1): a STUN or other non-RTP datagram on a path no ICE agent or DTLS layer
-        // demultiplexes would otherwise unprotect as media under an unauthenticated suite, or count as a forgery
-        if (length < (rtcp ? MIN_RTCP_LENGTH : MIN_RTP_LENGTH) || length > MAX_RECEIVED_PACKET_LENGTH
-                || (packet.get(packet.position()) & 0xC0) != 0x80) {
+        if (length < (rtcp ? MIN_RTCP_LENGTH : MIN_RTP_LENGTH) || length > maxReceivedPacketLength) {
             malformedPackets.increment();
             return;
         }
-        if (inbound == null) {
-            tryKeyFromDtls();
+        var keyed = keys;
+        if (keyed == null) {
+            keyed = tryKeyFromDtls();
         }
         // in place in the reader's buffer, heap or direct, unless the reader handed out a read-only view; the view
         // starts at index 0, so the receiver gets it as it is
@@ -891,25 +1114,43 @@ public final class SrtpTransport implements RtpTransport {
         var lock = unprotectLocks[view.get(rtcp ? 7 : 11) & (UNPROTECT_STRIPES - 1)];
         var bounded = receiveLifetime != Long.MAX_VALUE;
         var authenticatedPackets = rtcp ? rtcpPacketsAuthenticated : rtpPacketsAuthenticated;
+        var keyGuard = keyed == null ? null : keyed.guard();
+        // the SSRC is plaintext in both kinds: a reflection of this side's own packet is refused before it costs a
+        // decryption or moves a replay window
+        if (keyGuard != null && keyGuard.isReflected(Integer.toUnsignedLong(view.getInt(rtcp ? 4 : 8)), rtcp)) {
+            replayedPackets.increment();
+            return;
+        }
         var srtp = new SrtpPacket(view);
         SrtpErrorStatus status;
         lock.lock();
         try {
-            var transformer = inbound;
             if (closed) {
                 unkeyedPackets.increment();
                 return;
             }
-            if (transformer == null || (bounded && authenticatedPackets.get() >= receiveLifetime - 1)) {
+            if (keyed == null || (bounded && authenticatedPackets.get() >= receiveLifetime - 1)) {
                 unkeyedPackets.increment();
                 return;
             }
-            status = rtcp ? transformer.unprotectRtcp(srtp) : transformer.unprotectRtp(srtp);
+            status = rtcp ? keyed.inboundRtcp().unprotectRtcp(srtp) : keyed.inboundRtp().unprotectRtp(srtp);
         } finally {
             lock.unlock();
         }
         switch (status) {
             case OK -> {
+                if (keyGuard != null) {
+                    var admission = rtcp ? keyGuard.admitRemoteRtcp(Integer.toUnsignedLong(view.getInt(4)))
+                            : keyGuard.admitRemote(Integer.toUnsignedLong(view.getInt(8)));
+                    if (admission == SymmetricKeyGuard.Admission.LOCAL) {
+                        replayedPackets.increment();
+                        return;
+                    }
+                    if (admission == SymmetricKeyGuard.Admission.FULL) {
+                        unkeyedPackets.increment();
+                        return;
+                    }
+                }
                 if (bounded && authenticatedPackets.incrementAndGet() > receiveLifetime - 1) {
                     // another thread authenticated the lifetime's last packet between this one's check and here
                     unkeyedPackets.increment();
@@ -949,6 +1190,23 @@ public final class SrtpTransport implements RtpTransport {
             case AUTH_FAIL, FAIL -> {
                 authenticationFailures.increment();
                 failuresSinceAuthenticated.incrementAndGet();
+            }
+        }
+    }
+
+    /// Hands a received datagram that is not RTP or RTCP to the [other receiver][#setOtherReceiver(PacketReceiver)],
+    /// or counts it as malformed while none is set.
+    private void deliverOther(ByteBuffer packet, long arrivalNanos) {
+        var other = otherReceiver;
+        if (other == null) {
+            malformedPackets.increment();
+            return;
+        }
+        try {
+            other.receive(packet, arrivalNanos);
+        } catch (RuntimeException exception) {
+            if (LOGGER.isLoggable(Level.WARNING)) {
+                LOGGER.log(Level.WARNING, "the receiver of non-RTP datagrams failed", exception);
             }
         }
     }
