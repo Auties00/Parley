@@ -30,6 +30,7 @@
 /// | [com.github.auties00.parley.turn] | The TURN client: allocations, permissions and channels over UDP, TCP and TLS |
 /// | [com.github.auties00.parley.stun] | STUN messages, attributes, long-term and short-term credentials, client transactions |
 /// | [com.github.auties00.parley.net] | The network SPI every socket goes through, and its JDK implementation |
+/// | [com.github.auties00.parley.kernel] | The vectorized byte kernels of the packet paths, for the application's own forward error correction and payload formats |
 ///
 /// # Threading
 ///
@@ -122,7 +123,8 @@
 /// start codes) run on the incubating Vector API when the application resolves the optional
 /// `jdk.incubator.vector` module (`--add-modules jdk.incubator.vector`) on a platform whose vectors are wider than
 /// 64 bits. Without it, or with the {@systemProperty parley.vector} system property set to `false`, they run
-/// scalar code with identical results. The module descriptor does not name `jdk.incubator.vector`, so an application
+/// scalar code with identical results; [com.github.auties00.parley.kernel.ByteKernels] offers the same kernels to the
+/// application's own code. The module descriptor does not name `jdk.incubator.vector`, so an application
 /// compiles against Parley without javac's incubating-module warning, and the module is read at run time when it is
 /// resolved.
 ///
@@ -160,4 +162,5 @@ module com.github.auties00.parley {
     exports com.github.auties00.parley.turn;
     exports com.github.auties00.parley.stun;
     exports com.github.auties00.parley.net;
+    exports com.github.auties00.parley.kernel;
 }

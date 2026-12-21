@@ -33,7 +33,7 @@ Parley lets a Java program make audio and video calls and open data channels wit
 
 ## Install
 
-Parley needs [Java 26][java26] and uses no preview feature. Its two dependencies, [`srtp`][srtp] and [`sctp`][sctp] (both `1.0.1`, pure Java, on Maven Central), come in transitively.
+Parley needs [Java 26][java26] and uses no preview feature. Its two dependencies, [`srtp`][srtp] and [`sctp`][sctp] (both `1.1.0`, pure Java, on Maven Central), come in transitively.
 
 ```xml
 <dependency>
@@ -420,6 +420,8 @@ public record MediaLeg(IceParameters remoteIce, List<IceCandidate> remoteCandida
 
 An `RtpSession` needs no SDP at all. Streams bind by SSRC alone (`ReceiveStreamConfig.bySsrc`, `SendStreamConfig.bySsrc`, with `CollisionPolicy.fixedSsrcs()` for SSRCs that must never change), an `ExtensionLayout` frames the header extension block for peers that use their own profile words or send it on every packet, a `HeaderExtensionRegistry` decodes extensions Parley does not define, a `SendTimeStamper` writes an element as each packet leaves, and a raw stream carries data without a media clock. The session runs over any `RtpTransport`, an application's own `CustomRtpTransport` included, such as RTP tunnelled through a relay or a data channel.
 
+A running call is retuned in place, from any thread and while packets flow, as a deployment whose server pushes new settings mid-call needs: `reconfigure(...)` on an `RtpSendStream` (retransmission policy, RED redundancy and selector, FEC protection), an `RtpReceiveStream` (reorder delay, NACK policy, key frame escalation), an `AudioPlayoutBuffer` (delay bounds, preferred delay, packet limit, redundancy lookahead) and a `CongestionController` (bitrate bounds, pacing factor, queue limits), and `reconfigureRtcp(...)` on an `RtpSession` (report interval and grouping). Each change is atomic and rejects a setting fixed at creation. An `AudioPlayoutBuffer` takes its delay estimate from a `PlayoutDelayPolicy`, the buffer's own adaptive one by default or an application's `CustomPlayoutDelayPolicy`, and with a `FecLookahead` hands a lost frame out together with the next frame when that frame carries it as in-band redundancy, such as Opus LBRR, for the application's decoder to rebuild.
+
 ### Threads
 
 Parley runs on virtual threads by default, and the event streams and listeners of a peer connection may block. Callbacks handed to the lower layers must return quickly.
@@ -443,12 +445,15 @@ Parley runs on virtual threads by default, and the event streams and listeners o
   - a `TurnDataReceiver`, a `TransportFeedbackObserver`, an `OutgoingPacketScheduler` and an `EncodedTransform`
   - a `FrameTransform`, run in place by a send stream under its frame lock, by a receive stream on its reader or timer thread, and by an `AudioPlayoutBuffer` or a `VideoFrameAssembler` on the thread that inserts the packet, including the ones an `RtpReceiver` hands it to
   - the `PacketReceiver` of a socket or a `MediaTransport`
+  - the `PlayoutDelayPolicy` and `FecLookahead` of an `AudioPlayoutBuffer`, called with the buffer's lock held on the thread that inserts packets or the one that pulls outcomes, and the update function given to a `reconfigure(...)`, called with the lock of what it reconfigures held
   - a `DtlsCertificateVerifier`, called while the handshake processes the peer's certificate (a decision that has to wait goes through `DtlsCertificateVerifier.deferred`), and the liveness signal of a `ConsentPolicy` that disables consent checks, read on the ICE timer and sending threads
-  - the receiver of a `DataChannelDatagramTransport` and its buffered amount listener
+  - the receiver of a `DataChannelDatagramTransport`, its buffered amount listener and its `CongestionSignal`
+  - a `CustomCongestionController`, told of every sent packet on the sending thread and of feedback on the reader or timer thread, the `CongestionControllerFactory` that creates it, called while the session is built, a `RembGenerator`'s sink and estimate listener, and its `CustomSendTimeSource`, called on the reader thread for every packet carrying its element
   - the unmatched receiver of a `DatagramDemux` and the receivers of its routes
   - the other receiver of an `SrtpTransport`
   - the `StunPacketReceiver` and the `IceCheckCustomizer` of an `IceAgent`, the second called with the agent's lock held, and the `StunAttributeCodec`s of a `StunDialect`, called by whichever thread decodes or encodes
   - the `RtcpPacketDecoder`s of an `RtcpCodecRegistry`, called by whichever thread parses, and the `RtcpReportContributor`s and the `RtcpIntervalPolicy` of an `RtpSession`, called on its timer thread or a thread sending its feedback, mostly with the session's lock held
+  - the encoders and decoders of a `FecScheme`, an encoder with the session's lock held as it takes each packet and under the stream's frame lock as it flushes, a decoder on the reader thread with the session's lock held, and the `RedundancySelector` each stream creates from its `RedConfig`'s factory, called with the session's lock held as packets are built and receiver reports arrive
 - An SCTP association starts no reader thread: it processes each packet, and hands each message to its data channel, on the thread the DTLS transport received the packet on. A channel's datagram view calls its receiver on that thread too.
 - A `Pacer` sends audio it does not pace on the thread that schedules it, when no audio is queued or being sent ahead of it, so an audio stream costs no hand-off to the pacer's thread.
 
@@ -486,7 +491,7 @@ The same components commit JDK Flight Recorder events in the `Parley` category, 
 - **DTLS:** 1.2 (RFC 6347) and 1.3 (RFC 9147), client and server, with ECDSA and RSA certificates, X25519 and the NIST curves, AES-GCM and ChaCha20-Poly1305 suites, and the `use_srtp` extension (RFC 5764)
 - **SRTP:** RFC 3711 through the `srtp` library, with the AES-CM and AES-GCM (RFC 7714) profiles, cryptex, and RTP/RTCP/DTLS/STUN demultiplexing (RFC 7983); keyed by DTLS-SRTP, SDES or master keys the application brings
 - **RTP and RTCP:** RFC 3550, reduced-size RTCP (RFC 5506), rtcp-mux (RFC 5761), XR receiver reference time and DLRR (RFC 3611), feedback (RFC 4585, 5104): NACK, PLI, FIR, REMB, transport-wide feedback and RFC 8888; the application's own RTCP packets through an `RtcpCodecRegistry` and `RtcpReportContributor`s, and the report timing and grouping through `RtcpIntervalPolicy` and `RtcpCompoundPolicy`
-- **Loss recovery:** retransmission (RFC 4588), RED (RFC 2198), ULPFEC (RFC 5109) and FlexFEC (RFC 8627 and the `flexfec-03` draft)
+- **Loss recovery:** retransmission (RFC 4588), RED (RFC 2198), ULPFEC (RFC 5109) and FlexFEC (RFC 8627 and the `flexfec-03` draft); NACK, retransmission and key frame escalation tuned through `NackPolicy`, `RetransmissionPolicy` and `KeyFrameEscalationPolicy`, a forward error correction scheme of the application's own through `FecScheme` (with the vectorized XOR of `ByteKernels`), and the frames RED repeats through a `RedundancySelector`
 - **Data channels:** RFC 8831 and their establishment protocol (RFC 8832) on SCTP (RFC 9260) over DTLS (RFC 8261), with partial reliability (RFC 3758), interleaving (RFC 8260) and stream reset (RFC 6525)
 
 </details>
@@ -517,6 +522,9 @@ Parley negotiates and packetizes these formats and never encodes or decodes them
 - `Bitrates` on the configuration bounds the total: 30 kbit/s minimum, 300 kbit/s start and 10 Mbit/s maximum by default
 - An Opus encoding without a `maxBitrate` gets 32 kbit/s per channel; `Encoding.withMaxBitrate` raises it up to 510 kbit/s
 - Each track reports its share through `LocalTrackEvent.TargetBitrateChanged` and `LocalTrack.targetBitrate()`
+- Your own controller: a `CustomCongestionController` replaces Google Congestion Control under the same contract, given through `Configuration.Builder.congestionControllerFactory` or `RtpSession.Builder.congestionController`. It builds its pacer with `Pacer.builder` and drives it with `setRates`, `setCongested` and `addProbe`, and composes whichever of the estimator's blocks it needs, each tuned through its `Parameters` record: `InterArrival`, `TrendlineEstimator`, `OveruseDetector`, `AimdRateController`, `LossBasedController`, `AlrDetector`. The built-in controller, the pacer's own ALR detector and `RembGenerator` run every block at its defaults, which `CongestionConfig` does not change, so tuning a block means running it in a controller of your own
+- `CongestionSignal` brings information from outside RTCP: the send buffer level (a data channel's datagram view reports its buffered amount after every datagram once given a signal), loss measured by another layer, and an estimate made elsewhere
+- `RembGenerator` estimates from `abs-send-time`, from the RTP timestamp of the payload types it is given a clock for (`SendTimeSource.rtpTimestamp`) for a sender without it, or from a header extension of the application's own (`CustomSendTimeSource`), and can hand its estimate to a listener instead of sending REMB
 
 </details>
 
