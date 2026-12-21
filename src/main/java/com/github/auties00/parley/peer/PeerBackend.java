@@ -9,6 +9,7 @@ import com.github.auties00.parley.ice.IceCandidatePair;
 import com.github.auties00.parley.ice.IceGatheringState;
 import com.github.auties00.parley.ice.IceProtocol;
 import com.github.auties00.parley.ice.IceTransportState;
+import com.github.auties00.parley.rtp.session.FrameTransform;
 import com.github.auties00.parley.sdp.SdpAttribute;
 import com.github.auties00.parley.stats.RtcStats;
 
@@ -206,6 +207,10 @@ interface PeerBackend extends AutoCloseable {
 
     /// Applies a new jitter buffer target to a receiver.
     void updateJitterBufferTarget(RtpReceiver receiver, Optional<Duration> target);
+
+    /// Hands a receiver's in-place frame transform to its jitter buffers; a backend without them ignores it.
+    default void updateFrameTransform(RtpReceiver receiver, FrameTransform transform) {
+    }
 
     /// Asks the peer for a key frame on the streams of a receiver, or on its layer `rid`; does nothing before they
     /// exist.

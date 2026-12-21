@@ -9,6 +9,7 @@ import com.github.auties00.parley.rtp.RtpFormatException;
 import com.github.auties00.parley.rtp.RtpPacket;
 import com.github.auties00.parley.rtp.extension.AudioLevel;
 import com.github.auties00.parley.rtp.extension.VideoLayersAllocation;
+import com.github.auties00.parley.rtp.session.FrameTransform;
 import com.github.auties00.parley.stats.StatsReport;
 
 import java.lang.System.Logger.Level;
@@ -75,8 +76,10 @@ public final class RtpReceiver {
     /// The frames dropped because the encoded transform threw.
     private final AtomicLong transformFailures = new AtomicLong();
     /// The encoded transform, or `null`.
-    private volatile FrameTransform transform;
-    /// Makes the transform run for one frame at a time, as [FrameTransform] promises, when several receive streams of
+    private volatile EncodedTransform transform;
+    /// The in-place transform of the frames the receiver's jitter buffers assemble.
+    private volatile FrameTransform frameTransform = FrameTransform.NONE;
+    /// Makes the transform run for one frame at a time, as [EncodedTransform] promises, when several receive streams of
     /// the receiver (its simulcast layers) deliver frames on threads of their own.
     private final Object transformLock = new Object();
     /// The jitter buffer target the application asked for, or `null`.
@@ -272,20 +275,47 @@ public final class RtpReceiver {
     }
 
     /// {@return the encoded transform, or an empty optional when frames are delivered as assembled}
-    public Optional<FrameTransform> transform() {
+    public Optional<EncodedTransform> transform() {
         return Optional.ofNullable(transform);
     }
 
     /// Installs an encoded transform that runs on every assembled frame before the application reads it.
     ///
     /// @param newTransform the transform
-    public void setTransform(FrameTransform newTransform) {
+    public void setTransform(EncodedTransform newTransform) {
         transform = Objects.requireNonNull(newTransform, "newTransform cannot be null");
     }
 
     /// Removes the encoded transform.
     public void clearTransform() {
         transform = null;
+    }
+
+    /// Makes the receiver's jitter buffers transform each frame in place, replacing the previous transform;
+    /// [FrameTransform#NONE] removes it: a video frame once it is assembled, an audio frame, which is one payload,
+    /// as its packet arrives, before the payload format reads it.
+    ///
+    /// The receiver hands the transform to the
+    /// [playout buffers][com.github.auties00.parley.jitter.AudioPlayoutBuffer#setFrameTransform(FrameTransform)] or
+    /// [frame assemblers][com.github.auties00.parley.jitter.VideoFrameAssembler#setFrameTransform(FrameTransform)] of
+    /// its streams, those of a later negotiation included, so it opens what a sender's
+    /// [RtpSender#setFrameTransform(FrameTransform)] sealed; it runs before the
+    /// [encoded transform][#setTransform(EncodedTransform)], if there is one. A frame it drops is counted as dropped by
+    /// the jitter buffer and never reaches the track. A video frame is assembled, and told a key frame or not, from
+    /// the bytes as they arrived, which is why a sender's transform leaves the bytes the payload format reads as the
+    /// encoder wrote them ([the frame transform contract][FrameTransform##frames-and-payload-formats-heading] names
+    /// them).
+    ///
+    /// @param newTransform the transform; it runs on the network thread that inserts a frame's last packet, so it
+    ///                     must not block
+    public void setFrameTransform(FrameTransform newTransform) {
+        frameTransform = Objects.requireNonNull(newTransform, "newTransform cannot be null");
+        connection.backend().updateFrameTransform(this, newTransform);
+    }
+
+    /// {@return the in-place transform of the receiver's frames, [FrameTransform#NONE] when there is none}
+    public FrameTransform frameTransform() {
+        return frameTransform;
     }
 
     /// {@return the frames dropped because the encoded transform threw}

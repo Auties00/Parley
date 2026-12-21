@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /// A sender with an encoded transform that hands its output back later, from another thread (as an end-to-end
-/// encryption transform on a worker does, which `FrameTransform` allows), keeps its RTP timestamps moving forward
+/// encryption transform on a worker does, which `EncodedTransform` allows), keeps its RTP timestamps moving forward
 /// across `replaceTrack`: a frame of the old track still in the transform when the track is replaced must not anchor
 /// the new track's timeline in the old track's timestamp space.
 @DisplayName("sender RTP timeline with an asynchronous encoded transform")

@@ -46,6 +46,7 @@ import com.github.auties00.parley.jitter.VideoFrameAssembler;
 import com.github.auties00.parley.media.AudioFrameMetadata;
 import com.github.auties00.parley.media.Av1FrameMetadata;
 import com.github.auties00.parley.media.Codec;
+import com.github.auties00.parley.media.CustomFrameMetadata;
 import com.github.auties00.parley.media.EncodedFrame;
 import com.github.auties00.parley.media.FrameMetadata;
 import com.github.auties00.parley.media.GenericFrameMetadata;
@@ -87,6 +88,7 @@ import com.github.auties00.parley.rtp.rtcp.SenderReport;
 import com.github.auties00.parley.rtp.rtcp.TransportFeedback;
 import com.github.auties00.parley.rtp.session.FecConfig;
 import com.github.auties00.parley.rtp.session.FeedbackMechanism;
+import com.github.auties00.parley.rtp.session.FrameTransform;
 import com.github.auties00.parley.rtp.session.OutgoingPacketScheduler;
 import com.github.auties00.parley.rtp.session.PacketArrival;
 import com.github.auties00.parley.rtp.session.ReceiveStreamConfig;
@@ -2452,6 +2454,24 @@ final class TransportBackend implements PeerBackend {
                 sender.track().ifPresent(track -> track.requestKeyFrame(key.isEmpty()
                         ? Optional.empty() : Optional.of(key)));
             }
+            var frameTransform = sender.frameTransform();
+            if (frame.kind() == MediaKind.AUDIO) {
+                // An audio frame is one payload, so the stream transforms it in its own buffer as it writes it
+                if (stream.packetTransform() != frameTransform) {
+                    stream.setPacketTransform(frameTransform);
+                }
+            } else {
+                if (stream.frameTransform() != frameTransform) {
+                    stream.setFrameTransform(frameTransform);
+                }
+                if (frameTransform != FrameTransform.NONE) {
+                    var transformed = stream.transformFrame(frame);
+                    if (transformed.isEmpty()) {
+                        return true;
+                    }
+                    frame = transformed.get();
+                }
+            }
             List<PacketizedPayload> payloads;
             try {
                 var packetizer = packetizers.packetizerOf(key, codec.payloadType(), codec.codec());
@@ -2603,7 +2623,7 @@ final class TransportBackend implements PeerBackend {
                 case H264FrameMetadata _ -> sent.name().equalsIgnoreCase("H264");
                 case H265FrameMetadata _ -> sent.name().equalsIgnoreCase("H265");
                 case Av1FrameMetadata _ -> sent.name().equalsIgnoreCase("AV1");
-                case AudioFrameMetadata _, GenericFrameMetadata _ -> true;
+                case AudioFrameMetadata _, GenericFrameMetadata _, CustomFrameMetadata _ -> true;
             };
         }
 
@@ -2812,6 +2832,7 @@ final class TransportBackend implements PeerBackend {
             case H265FrameMetadata h265 -> h265.resolution();
             case Av1FrameMetadata av1 -> av1.resolution();
             case GenericFrameMetadata generic -> generic.resolution();
+            case CustomFrameMetadata custom -> custom.resolution();
             case AudioFrameMetadata ignored -> Optional.empty();
         };
     }
@@ -3252,6 +3273,7 @@ final class TransportBackend implements PeerBackend {
                         receiver::deliverPlayout, () -> !closed && !track.isEnded(), eventRates, track::deliverTone,
                         clock);
             }
+            playouts.setFrameTransform(receiver.frameTransform());
             var audio = playouts;
             var played = Map.copyOf(audioCodecs);
             java.util.function.LongFunction<StatsMapper.InboundBaseline> audioSnapshot =
@@ -3318,6 +3340,7 @@ final class TransportBackend implements PeerBackend {
                 assembler -> syncGroup.ifPresent(id -> joinSyncGroup(syncGroups, id, group -> group.add(assembler))),
                 receiver::deliverFrame, () -> !closed && !track.isEnded());
         jitterTarget.ifPresent(target -> assemblers.setJitterBufferTarget(Optional.of(target)));
+        assemblers.setFrameTransform(receiver.frameTransform());
         var session = runtime.session;
         if (session != null) {
             session.roundTripTime().ifPresent(rtt -> assemblers.updateRtt(assemblerRtt(rtt.toNanos())));
@@ -4175,6 +4198,20 @@ final class TransportBackend implements PeerBackend {
         for (var binding : receivers.values()) {
             if (binding.receiver() == receiver) {
                 applyJitterBufferTarget(binding, target);
+            }
+        }
+    }
+
+    @Override
+    public void updateFrameTransform(RtpReceiver receiver, FrameTransform transform) {
+        for (var binding : receivers.values()) {
+            if (binding.receiver() == receiver) {
+                if (binding.playout() != null) {
+                    binding.playout().setFrameTransform(transform);
+                }
+                if (binding.assembler() != null) {
+                    binding.assembler().setFrameTransform(transform);
+                }
             }
         }
     }

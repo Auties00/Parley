@@ -10,6 +10,7 @@ import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.payload.PayloadFormatException;
 import com.github.auties00.parley.payload.TelephoneEventDetector;
 import com.github.auties00.parley.rtp.RtpPacket;
+import com.github.auties00.parley.rtp.session.FrameTransform;
 import com.github.auties00.parley.rtp.session.NtpRtpMapping;
 
 import java.lang.System.Logger;
@@ -126,6 +127,9 @@ final class AudioPlayouts {
     private NtpRtpMapping senderClock;
     /// The jitter buffer target last set, applied to buffers created later; guarded by `this`.
     private Optional<Duration> target;
+
+    /// The in-place frame transform, applied to buffers created later; guarded by `this`.
+    private FrameTransform frameTransform = FrameTransform.NONE;
     /// The counters of the buffers a renegotiation closed, summed, or `null` before the first; guarded by `this`.
     private AudioPlayoutStatistics closedTotals;
     /// The packets dropped because their payload type is no negotiated audio codec.
@@ -191,6 +195,7 @@ final class AudioPlayouts {
         }
         var buffer = factory.apply(codec);
         target.ifPresent(buffer::setJitterBufferTarget);
+        buffer.setFrameTransform(frameTransform);
         if (senderClock != null) {
             buffer.setSenderClock(senderClock);
         }
@@ -539,6 +544,15 @@ final class AudioPlayouts {
         target = value;
         for (var buffer : buffers.values()) {
             value.ifPresentOrElse(buffer::setJitterBufferTarget, buffer::clearJitterBufferTarget);
+        }
+    }
+
+    /// Gives every buffer, and those created later, an in-place frame transform; under the lock buffers are created
+    /// under, so a buffer created concurrently never keeps the previous one.
+    synchronized void setFrameTransform(FrameTransform transform) {
+        frameTransform = transform;
+        for (var buffer : buffers.values()) {
+            buffer.setFrameTransform(transform);
         }
     }
 

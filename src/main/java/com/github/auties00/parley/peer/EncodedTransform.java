@@ -17,9 +17,16 @@ import java.util.function.Consumer;
 ///         .ifPresent(data -> output.accept(frame.withData(data))));   // a frame that fails to decrypt is dropped
 /// }
 ///
+/// A transform that works on the bytes in place and hands each frame back at once, such as a per-frame or per-packet
+/// cipher with a fixed overhead, goes on
+/// [RtpSender#setFrameTransform(com.github.auties00.parley.rtp.session.FrameTransform)] and
+/// [RtpReceiver#setFrameTransform(com.github.auties00.parley.rtp.session.FrameTransform)] instead, which hand it to
+/// the RTP streams, frame assemblers and playout buffers underneath, without a frame copy per transform call on the
+/// audio send path.
+///
 /// @spec https://www.w3.org/TR/webrtc-encoded-transform/ WebRTC Encoded Transform
 @FunctionalInterface
-public interface FrameTransform {
+public interface EncodedTransform {
     /// Transforms one frame, handing the result to `output`.
     ///
     /// The transform may call `output` zero times (dropping the frame), once, or several times, and may call it

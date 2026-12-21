@@ -4,6 +4,7 @@ import com.github.auties00.parley.diagnostics.ContextLogger;
 import com.github.auties00.parley.media.Codec;
 import com.github.auties00.parley.media.EncodedFrame;
 import com.github.auties00.parley.media.MediaKind;
+import com.github.auties00.parley.rtp.session.FrameTransform;
 import com.github.auties00.parley.sdp.SdpAttribute;
 import com.github.auties00.parley.stats.StatsReport;
 
@@ -100,7 +101,9 @@ public final class RtpSender {
     /// The degradation preference; written under the connection's lock, read without it.
     private volatile Optional<DegradationPreference> degradationPreference = Optional.empty();
     /// The encoded transform, or `null`.
-    private volatile FrameTransform transform;
+    private volatile EncodedTransform transform;
+    /// The in-place transform of the media of the sender's RTP streams.
+    private volatile FrameTransform frameTransform = FrameTransform.NONE;
     /// Where frames go once the sender is negotiated to send; [#IDLE] before and after.
     private volatile FrameSink pipeline = IDLE;
     /// Orders [#stop()] with [#setPipeline(FrameSink, List, List)], so a pipeline installed concurrently with the stop
@@ -579,20 +582,47 @@ public final class RtpSender {
     }
 
     /// {@return the encoded transform, or an empty optional when frames are sent as written}
-    public Optional<FrameTransform> transform() {
+    public Optional<EncodedTransform> transform() {
         return Optional.ofNullable(transform);
     }
 
     /// Installs an encoded transform that runs on every frame before packetization.
     ///
     /// @param newTransform the transform
-    public void setTransform(FrameTransform newTransform) {
+    public void setTransform(EncodedTransform newTransform) {
         transform = Objects.requireNonNull(newTransform, "newTransform cannot be null");
     }
 
     /// Removes the encoded transform.
     public void clearTransform() {
         transform = null;
+    }
+
+    /// Makes the sender's RTP streams transform their media in place, replacing the previous transform;
+    /// [FrameTransform#NONE] removes it.
+    ///
+    /// The sender hands the transform to the [RtpSendStream][com.github.auties00.parley.rtp.session.RtpSendStream] of
+    /// each encoding when it next sends a frame: an audio stream runs it on each packet's payload
+    /// ([com.github.auties00.parley.rtp.session.RtpSendStream#setPacketTransform(FrameTransform)]), which for audio is
+    /// the frame, and a video stream on each frame before packetization
+    /// ([com.github.auties00.parley.rtp.session.RtpSendStream#setFrameTransform(FrameTransform)]). It runs after the
+    /// [encoded transform][#setTransform(EncodedTransform)], if there is one, on the thread that writes the frame;
+    /// packets forwarded from a remote track and telephone events are not transformed. A receiver opens what it does
+    /// with [RtpReceiver#setFrameTransform(FrameTransform)].
+    ///
+    /// The video payload format packetizes the transformed frame and the receiver's format reads it before it is
+    /// opened, so a transform of a video sender leaves the bytes the codec's format reads as they were (the start of a
+    /// VP8 frame, the start codes and NAL unit headers of H.264 and H.265, the OBU headers of AV1), as
+    /// [FrameTransform] details.
+    ///
+    /// @param newTransform the transform
+    public void setFrameTransform(FrameTransform newTransform) {
+        frameTransform = Objects.requireNonNull(newTransform, "newTransform cannot be null");
+    }
+
+    /// {@return the in-place transform of the sender's media, [FrameTransform#NONE] when there is none}
+    public FrameTransform frameTransform() {
+        return frameTransform;
     }
 
     /// {@return the frames dropped because the encoded transform threw}

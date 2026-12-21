@@ -129,7 +129,7 @@ final class ForwardedPacketResolver {
             formatEntry = entry;
             try {
                 var format = PayloadFormat.of(entry.codec());
-                lastFormat = format instanceof GenericFormat ? null : format;
+                lastFormat = format.signalsKeyFrames() ? format : null;
             } catch (IllegalArgumentException exception) {
                 lastFormat = null;
             }

@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/// A receive [FrameTransform] runs on the thread that hands the remote track its frames, the delivery loop of the
+/// A receive [EncodedTransform] runs on the thread that hands the remote track its frames, the delivery loop of the
 /// track's jitter buffer. A transform that leaves that thread's interrupt status set (a call that restores it after
 /// catching an `InterruptedException`, as the idiom goes) must not end the delivery: the library never interrupts the
 /// loop, which stops only when the stream ends, so an interrupt status there is the transform's. Otherwise the remote

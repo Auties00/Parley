@@ -2,10 +2,12 @@ package com.github.auties00.parley.peer;
 
 import com.github.auties00.parley.media.AudioFrameMetadata;
 import com.github.auties00.parley.media.Av1FrameMetadata;
+import com.github.auties00.parley.media.CustomFrameMetadata;
 import com.github.auties00.parley.media.EncodedFrame;
 import com.github.auties00.parley.media.GenericFrameMetadata;
 import com.github.auties00.parley.media.H264FrameMetadata;
 import com.github.auties00.parley.media.H265FrameMetadata;
+import com.github.auties00.parley.media.MediaKind;
 import com.github.auties00.parley.media.Resolution;
 import com.github.auties00.parley.media.Vp8FrameMetadata;
 import com.github.auties00.parley.media.Vp9FrameMetadata;
@@ -110,6 +112,12 @@ final class SourceMeter {
                 case H265FrameMetadata metadata -> recordVideo(frame.rtpTimestamp(), metadata.resolution(), nowNanos);
                 case Av1FrameMetadata metadata -> recordVideo(frame.rtpTimestamp(), metadata.resolution(), nowNanos);
                 case GenericFrameMetadata metadata ->
+                        recordVideo(frame.rtpTimestamp(), metadata.resolution(), nowNanos);
+                case CustomFrameMetadata metadata when metadata.kind() == MediaKind.AUDIO -> {
+                    recordAudio(frame.rtpTimestamp(), AudioFrameMetadata.none(), nowNanos, clockRate);
+                    yield true;
+                }
+                case CustomFrameMetadata metadata ->
                         recordVideo(frame.rtpTimestamp(), metadata.resolution(), nowNanos);
             };
         }

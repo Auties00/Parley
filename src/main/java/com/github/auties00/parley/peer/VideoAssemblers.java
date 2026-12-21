@@ -4,6 +4,7 @@ import com.github.auties00.parley.jitter.VideoAssemblerStatistics;
 import com.github.auties00.parley.jitter.VideoFrameAssembler;
 import com.github.auties00.parley.media.Codec;
 import com.github.auties00.parley.media.EncodedFrame;
+import com.github.auties00.parley.rtp.session.FrameTransform;
 import com.github.auties00.parley.rtp.session.NtpRtpMapping;
 import com.github.auties00.parley.rtp.RtpPacket;
 
@@ -82,6 +83,9 @@ final class VideoAssemblers {
     private volatile NtpRtpMapping senderClock;
     /// The jitter buffer target last set, applied to assemblers created later.
     private volatile Optional<Duration> target = Optional.empty();
+
+    /// The in-place frame transform, applied to assemblers created later.
+    private volatile FrameTransform frameTransform = FrameTransform.NONE;
     /// The round-trip time last measured, applied to assemblers created later, or `null` before the first.
     private volatile Duration roundTripTime;
     /// The counters of the assemblers that left the stream, summed, or `null` before the first; guarded by
@@ -128,6 +132,7 @@ final class VideoAssemblers {
             assembler.setSenderClock(clock);
         }
         target.ifPresent(assembler::setJitterBufferTarget);
+        assembler.setFrameTransform(frameTransform);
         var rtt = roundTripTime;
         if (rtt != null) {
             assembler.updateRtt(rtt);
@@ -382,6 +387,14 @@ final class VideoAssemblers {
         target = value;
         for (var assembler : all()) {
             value.ifPresentOrElse(assembler::setJitterBufferTarget, assembler::clearJitterBufferTarget);
+        }
+    }
+
+    /// Gives every assembler, and those created later, an in-place frame transform.
+    void setFrameTransform(FrameTransform transform) {
+        frameTransform = transform;
+        for (var assembler : all()) {
+            assembler.setFrameTransform(transform);
         }
     }
 

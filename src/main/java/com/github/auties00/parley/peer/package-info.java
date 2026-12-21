@@ -10,7 +10,7 @@
 /// - [RtpTransceiver] pairs an [RtpSender] and an [RtpReceiver] for one media section. Media flows as encoded frames:
 ///   the application writes them into a [LocalTrack] ([LocalAudioTrack], [LocalVideoTrack]) and reads them from a
 ///   [RemoteTrack]; an SFU forwards RTP packets from a remote track through a [LocalForwardedTrack] instead.
-/// - [FrameTransform] is the encoded transform (end-to-end encryption such as SFrame), and [DtmfSender] sends
+/// - [EncodedTransform] is the encoded transform (end-to-end encryption such as SFrame), and [DtmfSender] sends
 ///   telephone events.
 /// - [PeerDtlsTransport], [PeerIceTransport] and [PeerSctpTransport] are read-only views of the running transports.
 /// - Every application-level object raises its events through `events()`, an
