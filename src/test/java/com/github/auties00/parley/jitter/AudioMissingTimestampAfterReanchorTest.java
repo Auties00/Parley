@@ -58,7 +58,7 @@ class AudioMissingTimestampAfterReanchorTest {
             now.addAndGet(1_000_000);
             Optional<AudioPlayout> outcome;
             while ((outcome = buffer.poll()).isPresent()) {
-                if (outcome.get() instanceof AudioPlayout.Missing(var rtpTimestamp, var duration) && ms > 1_500
+                if (outcome.get() instanceof AudioPlayout.Missing(var rtpTimestamp, var duration, _) && ms > 1_500
                         && ms < 3_500) {
                     missing.add(rtpTimestamp);
                 }

@@ -28,6 +28,7 @@ import java.util.OptionalDouble;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.UnaryOperator;
 
 /// An adaptive playout buffer for one incoming audio stream: it absorbs network jitter and hands out exactly one
 /// outcome per frame duration, at the instant that audio should play.
@@ -54,7 +55,13 @@ import java.util.concurrent.locks.ReentrantLock;
 ///
 /// # Delay
 ///
-/// The buffer delays each frame by a target delay: the 95th percentile of the recent packet delays (each packet's
+/// The buffer delays each frame by a target delay, which its [PlayoutDelayPolicy] estimates and the buffer keeps
+/// within the bounds the application and the sender set. The rest of this section describes the default policy,
+/// [PlayoutDelayPolicy#adaptive()]; another policy replaces the estimate and the decisions to grow or shrink the
+/// delay, while the bounds, the talkspurt restarts and the accounting of the delay the buffer added itself stay the
+/// buffer's.
+///
+/// The default target is the 95th percentile of the recent packet delays (each packet's
 /// transit time above the fastest recent one) or twice the RFC 3550 interarrival jitter, whichever is larger, kept
 /// between the configured minimum and maximum, never below the `jitterBufferTarget`, and within the bounds of the
 /// `playout-delay` header extension when the stream carries it. At the start of each
@@ -71,6 +78,23 @@ import java.util.concurrent.locks.ReentrantLock;
 /// (the delay the newest buffered packet would have had, had it arrived that fast), so the jitter of single arrivals
 /// does not alternate the two adaptations on a stationary network. A [SyncGroup] the buffer belongs to adds its
 /// share of lip-sync delay to the target.
+///
+/// # Redundancy
+///
+/// With a [FecLookahead] in its settings, a [missing][AudioPlayout.Missing] outcome whose gap the next buffered frame
+/// carries as in-band redundancy names that frame as its [lookahead][AudioPlayout.Missing#lookahead()], so the
+/// application rebuilds the missing audio from it, as Opus does from its LBRR frames, instead of concealing it. The
+/// buffer only hands the frame over; it decodes nothing, and still plays the frame at its own instant.
+///
+/// # Reconfiguration
+///
+/// [#reconfigure(UnaryOperator)] changes the settings of a running buffer from any thread, atomically: the next
+/// insert or playout instant sees every new value and none of the old ones. The delay bounds, the preferred delay,
+/// the packet limit and the redundancy lookahead may change; the clock, the default frame duration, the depacketizer
+/// settings and the delay policy are fixed when the buffer is created, since the buffer's timeline, depacketizer and
+/// policy state are built from them. A lower packet limit drops the oldest frames beyond it at once; new delay bounds
+/// apply from the next playout instant, and a buffered delay outside them is brought back by the policy's
+/// adaptations, never by a jump of the schedule.
 ///
 /// # Discontinuities
 ///
@@ -105,7 +129,8 @@ import java.util.concurrent.locks.ReentrantLock;
 ///
 /// All methods are safe to call from any thread. [#next()] is meant for one consumer thread. The frame transform runs
 /// on the thread that inserts the packet, so it must not block; it is called for one packet at a time when the
-/// packets of the stream are inserted one at a time, as a receive stream hands them over.
+/// packets of the stream are inserted one at a time, as a receive stream hands them over. The delay policy and the
+/// redundancy lookahead run under the buffer's lock, as their documentation states.
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc3550.html#appendix-A.1 RFC 3550 appendix A.1: RTP Data Header Validity Checks
 /// @spec https://www.rfc-editor.org/rfc/rfc3550.html#section-8.2 RFC 3550 section 8.2: Collision Resolution and Loop Detection
@@ -115,14 +140,12 @@ import java.util.concurrent.locks.ReentrantLock;
 /// @spec https://www.w3.org/TR/webrtc-stats/ Identifiers for WebRTC's Statistics API
 /// @spec https://webrtc.googlesource.com/src/+/refs/heads/main/docs/native-code/rtp-hdrext/playout-delay/README.md WebRTC: Playout Delay
 public final class AudioPlayoutBuffer implements AutoCloseable {
-    /// The number of recent packet delays the percentile is taken over: about two seconds of 20 ms frames.
-    private static final int HISTORY = 100;
+    /// The number of recent packet delays the fastest transit and the network delay are taken over: about two
+    /// seconds of 20 ms frames.
+    private static final int HISTORY = AdaptivePlayoutDelayPolicy.HISTORY;
 
-    /// The percentile of the packet delays the target covers.
+    /// The percentile of the packet delays the network delay of the statistics covers.
     private static final double PERCENTILE = 0.95;
-
-    /// The frames between two delay adaptations while audio plays.
-    private static final int ADAPTATION_SPACING = 10;
 
     /// How far behind the newest sequence number a packet may arrive and still be a late packet of the stream: RFC
     /// 3550 appendix A.1's `MAX_MISORDER`.
@@ -166,8 +189,14 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
     /// The clock.
     private final MonotonicClock clock;
 
-    /// The settings.
-    private final AudioPlayoutConfig config;
+    /// The settings, replaced whole by [#reconfigure(UnaryOperator)]; guarded by [#lock].
+    private AudioPlayoutConfig config;
+
+    /// The policy that estimates the delay and decides the adaptations; called under [#lock].
+    private final PlayoutDelayPolicy delayPolicy;
+
+    /// The fewest frames played between two adaptations, the policy's [PlayoutDelayPolicy#adaptationSpacing()].
+    private final int adaptationSpacing;
 
     /// The depacketizer.
     private final Depacketizer depacketizer;
@@ -198,7 +227,7 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
     /// The number of transit times in [#transits].
     private int transitCount;
 
-    /// The scratch array the percentile is selected in, so taking it allocates nothing.
+    /// The scratch array the network delay is selected in, so taking it allocates nothing.
     private final long[] transitScratch = new long[HISTORY];
 
     /// The unwrapper of RTP timestamps, replaced when the timeline is re-anchored.
@@ -282,9 +311,6 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
     /// The sum over frames of the squared audio level times their duration in seconds.
     private double totalAudioEnergy;
 
-    /// The application's preferred delay.
-    private Optional<Duration> jitterBufferTarget;
-
     /// The RFC 3550 jitter estimate, in timestamp units.
     private double jitter;
 
@@ -316,7 +342,7 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
     private long missingRunUnits;
 
     /// Frames played since the last adaptation.
-    private int framesSinceAdaptation = ADAPTATION_SPACING;
+    private int framesSinceAdaptation;
 
     /// The delay above the target, in nanoseconds, that the buffer added itself by concealing (to grow the delay, or
     /// across an underrun) and that playout has not given back yet: one concealed frame can be many frames of a
@@ -398,7 +424,10 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
         this.clock = config.clock();
         this.config = config;
         this.depacketizer = format.depacketizer(config.depacketizer());
-        this.jitterBufferTarget = config.jitterBufferTarget();
+        this.delayPolicy = Objects.requireNonNull(config.delayPolicy().create(clockRate),
+                "the delay policy factory returned null");
+        this.adaptationSpacing = Math.max(1, delayPolicy.adaptationSpacing());
+        this.framesSinceAdaptation = adaptationSpacing;
         this.frameUnits = Math.max(1, toUnits(config.defaultFrameDuration().toNanos()));
         this.packets = new SortedLongMap<>(Math.min(config.maxPackets() + 1, 64));
         this.captureClock = new CaptureClock(clockRate, config.depacketizer().absCaptureTimeExtensionId(),
@@ -488,7 +517,7 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
                 newestArrival = arrivalNanos;
                 newestRawSequence = packet.sequence();
             }
-            updateJitter(timestamp, arrivalNanos);
+            updateJitter(timestamp, arrivalNanos, packet.marker());
             if (running && timestamp < nextTimestamp) {
                 packetsLate++;
                 if (!underrunRecovery(timestamp, sequence)) {
@@ -527,11 +556,7 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
             var slot = new Slot(frame.get(), sequence, arrivalNanos);
             packets.put(timestamp, slot);
             heldBytes += slot.length();
-            var maxBytes = (long) config.maxPackets() * AudioPlayoutConfig.BYTES_PER_PACKET;
-            while (packets.size() > config.maxPackets() || heldBytes > maxBytes && packets.size() > 1) {
-                heldBytes -= packets.removeFirst().length();
-                packetsDiscarded++;
-            }
+            trimToLimit();
             if (!running) {
                 start(arrivalNanos);
                 insertSignals++;
@@ -539,6 +564,17 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
             }
         } finally {
             lock.unlock();
+        }
+    }
+
+    /// Drops the oldest buffered frames beyond the packet limit and its byte budget, counting them as discarded.
+    /// Called under the lock.
+    private void trimToLimit() {
+        var limit = config.maxPackets();
+        var maxBytes = (long) limit * AudioPlayoutConfig.BYTES_PER_PACKET;
+        while (packets.size() > limit || heldBytes > maxBytes && packets.size() > 1) {
+            heldBytes -= packets.removeFirst().length();
+            packetsDiscarded++;
         }
     }
 
@@ -785,11 +821,10 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
     /// @param target the preferred delay, `0..4000` ms
     /// @throws IllegalArgumentException if `target` is out of range
     public void setJitterBufferTarget(Duration target) {
-        var wrapped = Optional.of(target);
-        AudioPlayoutConfig.checkTarget(wrapped);
+        AudioPlayoutConfig.checkTarget(Optional.of(target));
         lock.lock();
         try {
-            jitterBufferTarget = wrapped;
+            config = config.withJitterBufferTarget(target);
         } finally {
             lock.unlock();
         }
@@ -799,7 +834,57 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
     public void clearJitterBufferTarget() {
         lock.lock();
         try {
-            jitterBufferTarget = Optional.empty();
+            config = config.withoutJitterBufferTarget();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /// {@return the settings in force, which [#reconfigure(UnaryOperator)] and the jitter buffer target setters
+    /// change}
+    public AudioPlayoutConfig config() {
+        lock.lock();
+        try {
+            return config;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /// Changes the settings of the running buffer: applies `update` to the settings in force and installs the result
+    /// at once, as one change, so a concurrent insert or playout instant sees either every old value or every new one.
+    ///
+    /// The minimum and maximum delay, the `jitterBufferTarget`, the packet limit and the [FecLookahead] may change.
+    /// The clock, the default frame duration, the depacketizer settings and the delay policy factory are fixed when
+    /// the buffer is created. A lower packet limit drops the oldest buffered frames beyond it at once, counting them
+    /// as discarded; new delay bounds apply from the next playout instant. Calls from several threads are applied one
+    /// after the other, each to the settings the previous one installed, so none is lost.
+    ///
+    /// @param update computes the new settings from the ones in force; called once, holding the buffer's lock, so it
+    ///               must be quick and must not call back into the buffer
+    /// @return the settings installed
+    /// @throws IllegalArgumentException if the new settings change a fixed setting; nothing changes then
+    public AudioPlayoutConfig reconfigure(UnaryOperator<AudioPlayoutConfig> update) {
+        Objects.requireNonNull(update, "update cannot be null");
+        lock.lock();
+        try {
+            var current = config;
+            var next = Objects.requireNonNull(update.apply(current), "update returned null");
+            if (next.clock() != current.clock()) {
+                throw new IllegalArgumentException("the clock of a playout buffer is fixed");
+            }
+            if (!next.defaultFrameDuration().equals(current.defaultFrameDuration())) {
+                throw new IllegalArgumentException("the default frame duration of a playout buffer is fixed");
+            }
+            if (!next.depacketizer().equals(current.depacketizer())) {
+                throw new IllegalArgumentException("the depacketizer settings of a playout buffer are fixed");
+            }
+            if (next.delayPolicy() != current.delayPolicy()) {
+                throw new IllegalArgumentException("the delay policy of a playout buffer is fixed");
+            }
+            config = next;
+            trimToLimit();
+            return next;
         } finally {
             lock.unlock();
         }
@@ -954,7 +1039,7 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
         nextPlayoutNanos = Math.max(arrivalNanos, clock.nanos()) + targetNanos();
         running = true;
         missingRunUnits = 0;
-        framesSinceAdaptation = ADAPTATION_SPACING;
+        framesSinceAdaptation = adaptationSpacing;
         concealedExcessNanos = 0;
     }
 
@@ -988,12 +1073,16 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
         if (now < nextPlayoutNanos) {
             return Optional.empty();
         }
-        var target = targetNanos();
+        var estimate = delayPolicy.targetDelayNanos();
+        var target = boundedTarget(estimate, sync.syncDelayNanos());
         var slot = packets.get(nextTimestamp);
-        if (slot != null && framesSinceAdaptation >= ADAPTATION_SPACING && !packets.isEmpty()) {
-            var excess = bufferedDelayNanos() - target;
+        if (slot != null && framesSinceAdaptation >= adaptationSpacing && !packets.isEmpty()) {
+            var buffered = bufferedDelayNanos();
+            var excess = buffered - target;
             concealedExcessNanos = Math.min(concealedExcessNanos, Math.max(0, excess));
-            if (excess - concealedExcessNanos > 2 * toNanos(frameUnits) && packets.size() > 1) {
+            var frameNanos = toNanos(frameUnits);
+            var action = delayPolicy.decide(buffered - concealedExcessNanos, target, frameNanos);
+            if (action == PlayoutDelayPolicy.Decision.ACCELERATE && packets.size() > 1) {
                 var units = durationOf(nextTimestamp, slot);
                 heldBytes -= packets.remove(nextTimestamp).length();
                 // the skipped frame counts as played, so a DTX gap after it is still filled with silence
@@ -1005,17 +1094,18 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
                 dropPassed();
                 framesSinceAdaptation = 0;
                 slot = packets.get(nextTimestamp);
-            } else if (excess < 0 && !lastPlayedSilent) {
+            } else if (action == PlayoutDelayPolicy.Decision.DECELERATE && !lastPlayedSilent) {
                 framesSinceAdaptation = 0;
                 insertedSamples += frameUnits;
-                concealedExcessNanos = Math.max(0, excess + toNanos(frameUnits));
-                return Optional.of(conceal(frameUnits, false));
+                // The frame concealed now is delay the buffer added itself, on top of what it added before
+                concealedExcessNanos = Math.min(Math.max(0, excess + frameNanos), concealedExcessNanos + frameNanos);
+                return Optional.of(conceal(frameUnits, false, null));
             }
         }
         if (slot != null) {
             var units = durationOf(nextTimestamp, slot);
             heldBytes -= packets.remove(nextTimestamp).length();
-            return Optional.of(play(slot, units, now, target));
+            return Optional.of(play(slot, units, now, target, boundedTarget(estimate, 0)));
         }
         var later = packets.ceiling(nextTimestamp);
         if (later >= 0) {
@@ -1026,7 +1116,7 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
                 nextPlayoutNanos += toNanos(gap);
                 return Optional.of(silence(gap));
             }
-            return Optional.of(conceal(Math.min(gap, frameUnits), true));
+            return Optional.of(conceal(Math.min(gap, frameUnits), true, lookahead(later, gap)));
         }
         if (lastPlayedSilent) {
             nextTimestamp += frameUnits;
@@ -1037,11 +1127,26 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
             running = false;
             return Optional.empty();
         }
-        return Optional.of(conceal(frameUnits, true));
+        return Optional.of(conceal(frameUnits, true, null));
+    }
+
+    /// {@return the buffered frame at index `later` when it carries the `gap` units before it as redundancy, as the
+    /// [FecLookahead] tells, or `null`}
+    private EncodedFrame lookahead(int later, long gap) {
+        var fecLookahead = config.fecLookahead();
+        if (fecLookahead == FecLookahead.NONE) {
+            return null;
+        }
+        var frame = packets.valueAt(later).frame();
+        var data = frame.data();
+        return fecLookahead.redundantTicks(data, data.position(), data.remaining()) >= gap ? frame : null;
     }
 
     /// {@return the outcome of a buffered frame played now}
-    private AudioPlayout play(Slot slot, long units, long now, long target) {
+    ///
+    /// @param target     the target delay, lip-sync delay included
+    /// @param baseTarget the target delay without the lip-sync delay
+    private AudioPlayout play(Slot slot, long units, long now, long target, long baseTarget) {
         frameUnits = units;
         var played = slot.frame();
         lastPlayedSequence = slot.sequence();
@@ -1052,7 +1157,6 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
         totalSamples += units;
         var scheduledDelay = nextPlayoutNanos - toNanos(nextTimestamp)
                 - Math.min(minimumTransitNanos(), slot.arrival() - toNanos(nextTimestamp));
-        var baseTarget = targetNanos(0);
         var absorbed = Math.clamp(scheduledDelay - baseTarget, 0, Math.max(0, target - baseTarget));
         var delayMicros = Math.max(0, now - slot.arrival()) / 1_000;
         jitterBufferDelayMicros += delayMicros * units;
@@ -1092,7 +1196,9 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
     }
 
     /// {@return a missing outcome; `advance` false keeps the timestamp to grow the delay}
-    private AudioPlayout conceal(long units, boolean advance) {
+    ///
+    /// @param lookahead the frame that carries the missing audio as redundancy, or `null`
+    private AudioPlayout conceal(long units, boolean advance, EncodedFrame lookahead) {
         if (missingRunUnits == 0) {
             concealmentEvents++;
         }
@@ -1105,7 +1211,7 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
             nextTimestamp += units;
         }
         nextPlayoutNanos += toNanos(units);
-        return new AudioPlayout.Missing(timestamp, Duration.ofNanos(toNanos(units)));
+        return new AudioPlayout.Missing(timestamp, Duration.ofNanos(toNanos(units)), Optional.ofNullable(lookahead));
     }
 
     /// {@return whether a frame is silence (DTX or comfort noise), as the format's
@@ -1176,27 +1282,28 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
         return minimum;
     }
 
-    /// {@return the target delay in nanoseconds: the estimate within the configured bounds, the playout delay bounds
-    /// the stream carries and the `jitterBufferTarget`, plus the lip-sync delay, never above the maximum}
+    /// {@return the target delay in nanoseconds: the policy's estimate within the configured bounds, the playout delay
+    /// bounds the stream carries and the `jitterBufferTarget`, plus the lip-sync delay, never above the maximum}
     private long targetNanos() {
-        return targetNanos(sync.syncDelayNanos());
+        return boundedTarget(delayPolicy.targetDelayNanos(), sync.syncDelayNanos());
     }
 
-    /// {@return the target delay in nanoseconds with a given lip-sync delay}
+    /// {@return the target delay in nanoseconds for a policy estimate and a lip-sync delay}
     ///
+    /// @param estimate       the policy's estimate
     /// @param syncDelayNanos the lip-sync delay, `0` for the target without it
-    private long targetNanos(long syncDelayNanos) {
-        var estimate = Math.max(percentileNanos(), toNanos((long) (2 * jitter)));
+    private long boundedTarget(long estimate, long syncDelayNanos) {
         var maximum = config.maximumDelay().toNanos();
         if (captureClock.maximumDelayNanos() >= 0) {
             maximum = Math.min(maximum, captureClock.maximumDelayNanos());
         }
         var minimum = Math.max(config.minimumDelay().toNanos(), captureClock.minimumDelayNanos());
-        if (jitterBufferTarget.isPresent()) {
-            minimum = Math.max(minimum, jitterBufferTarget.get().toNanos());
+        var preferred = config.jitterBufferTarget();
+        if (preferred.isPresent()) {
+            minimum = Math.max(minimum, preferred.get().toNanos());
         }
         minimum = Math.min(minimum, maximum);
-        return Math.min(Math.max(estimate, minimum) + syncDelayNanos, maximum);
+        return Math.min(Math.clamp(estimate, minimum, maximum) + syncDelayNanos, maximum);
     }
 
     /// {@return the delay the network required for the recent packets: their transit range}
@@ -1204,7 +1311,8 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
         return percentileNanos();
     }
 
-    /// {@return the 95th percentile of the recent transit times above the fastest one}
+    /// {@return the 95th percentile of the recent transit times above the fastest one, the delay the network alone
+    /// required}
     private long percentileNanos() {
         var count = transitCount;
         if (count < 2) {
@@ -1218,47 +1326,13 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
             minimum = Math.min(minimum, transit);
         }
         var index = (int) Math.ceil(PERCENTILE * count) - 1;
-        return select(values, count, Math.max(0, Math.min(index, count - 1))) - minimum;
+        return AdaptivePlayoutDelayPolicy.select(values, count, Math.max(0, Math.min(index, count - 1))) - minimum;
     }
 
-    /// {@return the `k`-th smallest of `values[0, count)`, which it reorders: a quickselect, linear on average,
-    /// rather than a full sort}
-    private static long select(long[] values, int count, int k) {
-        var low = 0;
-        var high = count - 1;
-        while (low < high) {
-            var pivot = values[(low + high) >>> 1];
-            var i = low;
-            var j = high;
-            while (i <= j) {
-                while (values[i] < pivot) {
-                    i++;
-                }
-                while (values[j] > pivot) {
-                    j--;
-                }
-                if (i <= j) {
-                    var swap = values[i];
-                    values[i] = values[j];
-                    values[j] = swap;
-                    i++;
-                    j--;
-                }
-            }
-            if (k <= j) {
-                high = j;
-            } else if (k >= i) {
-                low = i;
-            } else {
-                return values[k];
-            }
-        }
-        return values[k];
-    }
-
-    /// Feeds the jitter estimators with one packet.
-    private void updateJitter(long timestamp, long arrivalNanos) {
+    /// Feeds the jitter estimators and the delay policy with one packet.
+    private void updateJitter(long timestamp, long arrivalNanos, boolean marker) {
         var transitNanos = arrivalNanos - toNanos(timestamp);
+        delayPolicy.onPacket(transitNanos, arrivalNanos, marker);
         if (transitCount < HISTORY) {
             transits[(transitHead + transitCount) % HISTORY] = transitNanos;
             transitCount++;

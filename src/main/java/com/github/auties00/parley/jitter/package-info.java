@@ -5,6 +5,11 @@
 /// honour the `playout-delay` bounds the sender asks for, and can join a [SyncGroup] that aligns the playout of the
 /// audio and video streams of one sender.
 ///
+/// The audio buffer's delay comes from a [PlayoutDelayPolicy], its own adaptive estimate unless the application
+/// plugs in another, and a [FecLookahead] lets the application rebuild a lost frame from the in-band redundancy of
+/// the next one; the buffer still decodes nothing.
+/// [AudioPlayoutBuffer#reconfigure(java.util.function.UnaryOperator)] retunes a running audio buffer.
+///
 /// Both take packets from the thread that receives them and hand frames out through blocking calls on the thread that
 /// decodes, so they suit one virtual thread per direction. Both measure time with a
 /// [MonotonicClock][com.github.auties00.parley.net.MonotonicClock], which tests replace with a manual one.

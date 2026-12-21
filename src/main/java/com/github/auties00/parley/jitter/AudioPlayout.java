@@ -4,6 +4,7 @@ import com.github.auties00.parley.media.EncodedFrame;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Optional;
 
 /// What an [AudioPlayoutBuffer] has for one playout instant: a frame to decode, a gap to conceal, or silence.
 ///
@@ -11,7 +12,7 @@ import java.util.Objects;
 /// while (running) {
 ///     switch (buffer.next()) {
 ///         case AudioPlayout.Frame(var frame, var duration) -> speaker.play(decoder.decode(frame.data()));
-///         case AudioPlayout.Missing(var timestamp, var duration) -> speaker.play(decoder.conceal(duration));
+///         case AudioPlayout.Missing(var timestamp, var duration, _) -> speaker.play(decoder.conceal(duration));
 ///         case AudioPlayout.Silence(var duration) -> speaker.play(comfortNoise(duration));
 ///     }
 /// }
@@ -41,11 +42,17 @@ public sealed interface AudioPlayout {
     ///
     /// @param rtpTimestamp the RTP timestamp the missing audio would have had
     /// @param duration     the duration to conceal
-    record Missing(long rtpTimestamp, Duration duration) implements AudioPlayout {
+    /// @param lookahead    the buffered frame that follows the gap and carries the missing audio as in-band
+    ///                     redundancy, which the decoder can rebuild it from instead of concealing it, as the
+    ///                     buffer's [FecLookahead] tells; the buffer still plays that frame at its own instant.
+    ///                     Empty without a lookahead, when the next frame has not arrived, or when its redundancy does
+    ///                     not reach back over the whole gap
+    record Missing(long rtpTimestamp, Duration duration, Optional<EncodedFrame> lookahead) implements AudioPlayout {
         /// Creates the outcome.
         ///
         /// @param rtpTimestamp the RTP timestamp
         /// @param duration     the duration, positive
+        /// @param lookahead    the frame carrying the missing audio as redundancy, or empty
         /// @throws IllegalArgumentException if `duration` is not positive or `rtpTimestamp` is outside the unsigned
         ///                                  32-bit range
         public Missing {
@@ -53,6 +60,7 @@ public sealed interface AudioPlayout {
                 throw new IllegalArgumentException("RTP timestamp out of range: " + rtpTimestamp);
             }
             checkPositive(duration);
+            Objects.requireNonNull(lookahead, "lookahead cannot be null");
         }
     }
 

@@ -66,7 +66,7 @@ class DtxPacketSkippedForAccelerationTest {
             }
             Optional<AudioPlayout> outcome;
             while ((outcome = buffer.poll()).isPresent()) {
-                if (outcome.get() instanceof AudioPlayout.Missing(var timestamp, var duration)) {
+                if (outcome.get() instanceof AudioPlayout.Missing(var timestamp, var duration, _)) {
                     missing.add((now.get() - sent) / 1_000_000 + " ms");
                 }
             }

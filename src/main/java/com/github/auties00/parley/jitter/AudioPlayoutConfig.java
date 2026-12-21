@@ -23,10 +23,16 @@ import java.util.Optional;
 /// @param maxPackets           the most packets held at once; older ones are discarded beyond it, or once the
 ///                             frames held pass that many times [#BYTES_PER_PACKET] bytes; positive
 /// @param depacketizer         the header extensions the buffer's depacketizer reads
+/// @param delayPolicy          creates the policy that estimates the buffer's delay and decides its adaptations,
+///                             one per buffer; [PlayoutDelayPolicy#adaptive()] by default
+/// @param fecLookahead         tells how much earlier audio a frame carries as in-band redundancy, so a missing
+///                             frame is handed out with the frame it can be rebuilt from; [FecLookahead#NONE] by
+///                             default
 /// @spec https://www.w3.org/TR/webrtc-extensions/#dom-rtcrtpreceiver-jitterbuffertarget W3C WebRTC Extensions: jitterBufferTarget
 public record AudioPlayoutConfig(MonotonicClock clock, Duration minimumDelay, Duration maximumDelay,
                                  Optional<Duration> jitterBufferTarget, Duration defaultFrameDuration, int maxPackets,
-                                 DepacketizerConfig depacketizer) {
+                                 DepacketizerConfig depacketizer, PlayoutDelayPolicy.Factory delayPolicy,
+                                 FecLookahead fecLookahead) {
     /// The largest `jitterBufferTarget` the W3C extension accepts.
     public static final Duration MAX_JITTER_BUFFER_TARGET = Duration.ofMillis(4000);
 
@@ -44,6 +50,8 @@ public record AudioPlayoutConfig(MonotonicClock clock, Duration minimumDelay, Du
     /// @param defaultFrameDuration the default frame duration
     /// @param maxPackets           the packet limit
     /// @param depacketizer         the depacketizer settings
+    /// @param delayPolicy          the factory of the delay policy
+    /// @param fecLookahead         the redundancy lookahead
     /// @throws IllegalArgumentException if a value is outside its range
     public AudioPlayoutConfig {
         Objects.requireNonNull(clock, "clock cannot be null");
@@ -52,6 +60,8 @@ public record AudioPlayoutConfig(MonotonicClock clock, Duration minimumDelay, Du
         Objects.requireNonNull(jitterBufferTarget, "jitterBufferTarget cannot be null");
         Objects.requireNonNull(defaultFrameDuration, "defaultFrameDuration cannot be null");
         Objects.requireNonNull(depacketizer, "depacketizer cannot be null");
+        Objects.requireNonNull(delayPolicy, "delayPolicy cannot be null");
+        Objects.requireNonNull(fecLookahead, "fecLookahead cannot be null");
         if (minimumDelay.isNegative() || !maximumDelay.isPositive() || maximumDelay.compareTo(minimumDelay) < 0) {
             throw new IllegalArgumentException("invalid delay range " + minimumDelay + ".." + maximumDelay);
         }
@@ -64,10 +74,11 @@ public record AudioPlayoutConfig(MonotonicClock clock, Duration minimumDelay, Du
     }
 
     /// {@return the settings of a typical call: the system clock, delays from zero to two seconds, no preferred delay,
-    /// 20 ms frames until told otherwise, at most 500 packets}
+    /// 20 ms frames until told otherwise, at most 500 packets, the [adaptive][PlayoutDelayPolicy#adaptive()] delay
+    /// policy and no redundancy lookahead}
     public static AudioPlayoutConfig defaults() {
         return new AudioPlayoutConfig(MonotonicClock.system(), Duration.ZERO, Duration.ofSeconds(2), Optional.empty(),
-                Duration.ofMillis(20), 500, DepacketizerConfig.none());
+                Duration.ofMillis(20), 500, DepacketizerConfig.none(), PlayoutDelayPolicy.adaptive(), FecLookahead.NONE);
     }
 
     /// {@return a copy with another clock}
@@ -75,7 +86,7 @@ public record AudioPlayoutConfig(MonotonicClock clock, Duration minimumDelay, Du
     /// @param newClock the clock
     public AudioPlayoutConfig withClock(MonotonicClock newClock) {
         return new AudioPlayoutConfig(newClock, minimumDelay, maximumDelay, jitterBufferTarget, defaultFrameDuration,
-                maxPackets, depacketizer);
+                maxPackets, depacketizer, delayPolicy, fecLookahead);
     }
 
     /// {@return a copy measuring time on the clock of `runtime` when the clock is still [MonotonicClock#system()]}
@@ -95,7 +106,7 @@ public record AudioPlayoutConfig(MonotonicClock clock, Duration minimumDelay, Du
     /// @throws IllegalArgumentException if the range is invalid
     public AudioPlayoutConfig withDelayRange(Duration minimum, Duration maximum) {
         return new AudioPlayoutConfig(clock, minimum, maximum, jitterBufferTarget, defaultFrameDuration, maxPackets,
-                depacketizer);
+                depacketizer, delayPolicy, fecLookahead);
     }
 
     /// {@return a copy with a preferred delay}
@@ -104,13 +115,13 @@ public record AudioPlayoutConfig(MonotonicClock clock, Duration minimumDelay, Du
     /// @throws IllegalArgumentException if `target` is out of range
     public AudioPlayoutConfig withJitterBufferTarget(Duration target) {
         return new AudioPlayoutConfig(clock, minimumDelay, maximumDelay, Optional.of(target), defaultFrameDuration,
-                maxPackets, depacketizer);
+                maxPackets, depacketizer, delayPolicy, fecLookahead);
     }
 
     /// {@return a copy without a preferred delay, which lets the buffer decide}
     public AudioPlayoutConfig withoutJitterBufferTarget() {
         return new AudioPlayoutConfig(clock, minimumDelay, maximumDelay, Optional.empty(), defaultFrameDuration,
-                maxPackets, depacketizer);
+                maxPackets, depacketizer, delayPolicy, fecLookahead);
     }
 
     /// {@return a copy with other depacketizer settings}
@@ -118,7 +129,33 @@ public record AudioPlayoutConfig(MonotonicClock clock, Duration minimumDelay, Du
     /// @param config the depacketizer settings
     public AudioPlayoutConfig withDepacketizer(DepacketizerConfig config) {
         return new AudioPlayoutConfig(clock, minimumDelay, maximumDelay, jitterBufferTarget, defaultFrameDuration,
-                maxPackets, config);
+                maxPackets, config, delayPolicy, fecLookahead);
+    }
+
+    /// {@return a copy with another packet limit}
+    ///
+    /// @param limit the most packets held at once, positive
+    /// @throws IllegalArgumentException if `limit` is not positive
+    public AudioPlayoutConfig withMaxPackets(int limit) {
+        return new AudioPlayoutConfig(clock, minimumDelay, maximumDelay, jitterBufferTarget, defaultFrameDuration,
+                limit, depacketizer, delayPolicy, fecLookahead);
+    }
+
+    /// {@return a copy whose buffers estimate their delay with the policies `factory` creates}
+    ///
+    /// @param factory the factory, called once per buffer
+    public AudioPlayoutConfig withDelayPolicy(PlayoutDelayPolicy.Factory factory) {
+        return new AudioPlayoutConfig(clock, minimumDelay, maximumDelay, jitterBufferTarget, defaultFrameDuration,
+                maxPackets, depacketizer, factory, fecLookahead);
+    }
+
+    /// {@return a copy whose buffers hand a missing frame out with the frame that carries it as redundancy, as
+    /// `lookahead` tells}
+    ///
+    /// @param lookahead the lookahead; [FecLookahead#NONE] turns it off
+    public AudioPlayoutConfig withFecLookahead(FecLookahead lookahead) {
+        return new AudioPlayoutConfig(clock, minimumDelay, maximumDelay, jitterBufferTarget, defaultFrameDuration,
+                maxPackets, depacketizer, delayPolicy, lookahead);
     }
 
     /// Checks a `jitterBufferTarget`.
