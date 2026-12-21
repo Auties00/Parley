@@ -13,6 +13,10 @@ import java.util.function.Consumer;
 /// The configuration of a [CongestionController] and its [Pacer], listeners included, so nothing the controller
 /// computes can be raised before a listener exists.
 ///
+/// The built-in controller runs every estimator block at the defaults of its `Parameters` record, such as
+/// [AimdRateController.Parameters#DEFAULT], and this configuration does not change them; a deployment that tunes a
+/// block runs it in a [CustomCongestionController].
+///
 /// {@snippet lang = java :
 /// var config = CongestionConfig.defaults()
 ///         .withBitrates(50_000, 800_000, 4_000_000)

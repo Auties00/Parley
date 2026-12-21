@@ -6,6 +6,7 @@ import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.rtp.session.OutgoingPacketScheduler;
+import com.github.auties00.parley.timeout.Timeouts;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -66,6 +67,22 @@ import java.util.function.Consumer;
 /// The pacer also sends the probes of its [CongestionController] and keeps up the padding rate, taking the bytes the
 /// media queue cannot supply from the padding source the RTP session installs with
 /// [#setPaddingSource(OutgoingPacketScheduler.PaddingSource)].
+///
+/// # Building one
+///
+/// [CongestionController#gcc(CongestionConfig)] creates the pacer of its controller. A
+/// [CustomCongestionController] builds its own with [#builder(MonotonicClock, ThreadFactory)] or
+/// [#builder(ParleyRuntime)] and drives it with [#setRates(long, long)], [#setCongested(boolean, long)] and
+/// [#addProbe(ProbeCluster)]:
+///
+/// {@snippet lang = java :
+/// var pacer = Pacer.builder(runtime)
+///         .pacingRate(750_000)
+///         .failureListener(cause -> connection.fail(cause))
+///         .build();
+/// // on every new estimate
+/// pacer.setRates(estimateBps * 5 / 2, 0);
+/// }
 ///
 /// # Threading and failures
 ///
@@ -162,8 +179,10 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
     }
 
     private final MonotonicClock clock;
-    private final boolean paceAudio;
-    private final long maxQueueTimeNanos;
+    /// Whether audio waits for the budget; guarded by [#lock], changed by [#setQueueLimits(long, boolean)].
+    private boolean paceAudio;
+    /// The queue time bound; guarded by [#lock], changed by [#setQueueLimits(long, boolean)].
+    private long maxQueueTimeNanos;
     private final Consumer<? super Throwable> failureListener;
     private final ReentrantLock lock;
     private final Condition wake;
@@ -213,7 +232,8 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
     private long droppedPackets;
     private long failures;
 
-    /// Creates a pacer and, when `threadFactory` is present, starts its thread.
+    /// Creates a pacer and, when `threadFactory` is present, starts its thread; [Builder#build()] and the built-in
+    /// controller call it, and so do the benchmarks, which drive a pacer without a thread through [#process(long)].
     ///
     /// @param clock             the clock
     /// @param pacingRateBps     the initial pacing rate
@@ -318,14 +338,40 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
     /// @param bitsPerSecond the pacing rate, positive
     /// @throws IllegalArgumentException if `bitsPerSecond` is not positive
     public void setPacingRate(long bitsPerSecond) {
-        setRates(bitsPerSecond, bitsPerSecond);
+        setPacingAndTarget(bitsPerSecond, bitsPerSecond);
+    }
+
+    /// Sets the pacing rate and the padding rate together, so the pacer never runs a step with one of an old update
+    /// and the other of a new one; as with [#setPacingRate(long)], the pacer takes the pacing rate as the rate the
+    /// senders aim for when it decides whether they are application-limited ([#alrStartNanos()]).
+    ///
+    /// @param pacingBps  the pacing rate, positive
+    /// @param paddingBps the padding rate, zero or positive; see [#setPaddingRate(long)]
+    /// @throws IllegalArgumentException if `pacingBps` is not positive or `paddingBps` is negative
+    public void setRates(long pacingBps, long paddingBps) {
+        if (pacingBps <= 0) {
+            throw new IllegalArgumentException("pacingBps must be positive: " + pacingBps);
+        }
+        if (paddingBps < 0) {
+            throw new IllegalArgumentException("paddingBps must not be negative: " + paddingBps);
+        }
+        lock.lock();
+        try {
+            pacingRateBps = pacingBps;
+            paddingRateBps = paddingBps;
+            alr.setTargetBitrate(pacingBps);
+            signalled = true;
+            wake.signalAll();
+        } finally {
+            lock.unlock();
+        }
     }
 
     /// Sets the pacing rate and the target rate the application-limited detection compares the sent rate with.
     ///
     /// @param pacingBps the pacing rate, positive
     /// @param targetBps the senders' target rate, positive
-    void setRates(long pacingBps, long targetBps) {
+    void setPacingAndTarget(long pacingBps, long targetBps) {
         if (pacingBps <= 0 || targetBps <= 0) {
             throw new IllegalArgumentException("rates must be positive: " + pacingBps + ", " + targetBps);
         }
@@ -359,14 +405,35 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         }
     }
 
+    /// Changes the queue time bound and whether audio waits for the budget, as a reconfiguration of the controller
+    /// does; packets already queued are drained under the new values.
+    ///
+    /// @param maxQueueTimeNanos the queue time bound, positive
+    /// @param paceAudio         whether audio waits for the budget
+    void setQueueLimits(long maxQueueTimeNanos, boolean paceAudio) {
+        lock.lock();
+        try {
+            this.maxQueueTimeNanos = maxQueueTimeNanos;
+            this.paceAudio = paceAudio;
+            signalled = true;
+            wake.signalAll();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /// Holds every packet but audio and the rest of a probe cluster under way while `congested` is `true` and the
     /// clock has not reached `untilNanos`, as the congestion window pushback asks when more bytes are in flight than
     /// the window allows; releasing it, or reaching `untilNanos`, resumes pacing at once.
     ///
+    /// While it holds them, the pacer sends a keep-alive every 500 ms, so a sender without audio still draws the
+    /// feedback that can release it (see the class documentation). A controller sets the time to when it would stop
+    /// trusting the state it based the hold on, so a hold whose release never comes lifts on its own.
+    ///
     /// @param congested  whether the congestion window is full
-    /// @param untilNanos when the window stops applying, the moment the controller's feedback times out; ignored
-    ///                   when `congested` is `false`
-    void setCongested(boolean congested, long untilNanos) {
+    /// @param untilNanos when the window stops applying, on the pacer's clock, the moment the controller's feedback
+    ///                   times out; ignored when `congested` is `false`
+    public void setCongested(boolean congested, long untilNanos) {
         lock.lock();
         try {
             if (this.congested != congested || congested && congestedUntilNanos != untilNanos) {
@@ -569,10 +636,17 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         }
     }
 
-    /// Queues a probe cluster; clusters are sent one after the other.
+    /// Queues a probe cluster; clusters are sent one after the other, each until it sent its packets and bytes or for
+    /// at most one second, with queued media and, when the queue runs dry, padding from the session. A cluster added
+    /// after [#close()] is dropped.
+    ///
+    /// The packets of a cluster leave at its rate whatever the pacing rate, and only a probe already under way passes
+    /// a full congestion window ([#setCongested(boolean, long)]). While the pacer hands one of them to the session,
+    /// [#currentProbe()] names the cluster on the sending thread.
     ///
     /// @param cluster the cluster
-    void addProbe(ProbeCluster cluster) {
+    public void addProbe(ProbeCluster cluster) {
+        Objects.requireNonNull(cluster, "cluster");
         lock.lock();
         try {
             if (!closed) {
@@ -585,8 +659,26 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         }
     }
 
-    /// {@return when the sender became application-limited, empty when it is not}
-    OptionalLong alrStartNanos() {
+    /// {@return the probe cluster the pacer is sending a packet of on the calling thread, or `null` on any other thread
+    /// or outside such a send}
+    ///
+    /// The pacer binds the cluster while it calls the [OutgoingPacketScheduler.PacketSink] of a probe packet or asks
+    /// the session's padding source for probe padding, and the RTP session reports the packet to its
+    /// [com.github.auties00.parley.rtp.session.TransportFeedbackObserver] from inside that call, so a controller's
+    /// [CongestionController#onPacketSent(com.github.auties00.parley.rtp.session.SentPacket)] reads here which
+    /// cluster a packet belongs to.
+    ///
+    /// @apiNote The call allocates nothing, so a controller reads it for every packet it is told of.
+    public static ProbeCluster currentProbe() {
+        return PROBE.isBound() ? PROBE.get() : null;
+    }
+
+    /// {@return when the senders became application-limited, empty when they are not}
+    ///
+    /// The pacer runs an [AlrDetector] with [AlrDetector.Parameters#DEFAULT] over the bytes it sends, against the
+    /// target rate: the pacing rate given to [#setPacingRate(long)] or [#setRates(long, long)], or the target the
+    /// built-in controller sets with it. A controller that needs other thresholds runs a detector of its own.
+    public OptionalLong alrStartNanos() {
         lock.lock();
         try {
             return alr.alrStartNanos();
@@ -1067,6 +1159,120 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
             failureListener.accept(cause);
         } catch (RuntimeException exception) {
             LOGGER.log(System.Logger.Level.WARNING, "The pacer failure listener failed", exception);
+        }
+    }
+
+    /// {@return a builder of a pacer that reads time from `clock` and starts its thread from `threadFactory`}
+    ///
+    /// @param clock         the clock every time of the pacer is read from, the clock of its controller
+    /// @param threadFactory the factory of the pacer's thread; one taken from a [ParleyRuntime] starts it from the
+    ///                      runtime's [ParleyThreadRole#PACER] role
+    public static Builder builder(MonotonicClock clock, ThreadFactory threadFactory) {
+        return new Builder(Objects.requireNonNull(clock, "clock"),
+                Objects.requireNonNull(threadFactory, "threadFactory"));
+    }
+
+    /// {@return a builder of a pacer that reads time from the clock of `runtime` and starts its thread from its
+    /// [ParleyThreadRole#PACER] role}
+    ///
+    /// @param runtime the runtime
+    public static Builder builder(ParleyRuntime runtime) {
+        Objects.requireNonNull(runtime, "runtime");
+        return new Builder(runtime.clock(), runtime.threads(ParleyThreadRole.PACER));
+    }
+
+    /// Builds a [Pacer]; every setting but the clock and the thread factory has a default.
+    ///
+    /// A builder is not safe for concurrent use; the pacer it builds is.
+    public static final class Builder {
+        private final MonotonicClock clock;
+        private final ThreadFactory threadFactory;
+        private long pacingRateBps = (long) (CongestionConfig.DEFAULT_START_BITRATE_BPS
+                * CongestionConfig.DEFAULT_PACING_FACTOR);
+        private long paddingRateBps;
+        private Duration maxQueueTime = CongestionConfig.DEFAULT_MAX_QUEUE_TIME;
+        private boolean paceAudio;
+        private Consumer<? super Throwable> failureListener = _ -> {
+        };
+
+        private Builder(MonotonicClock clock, ThreadFactory threadFactory) {
+            this.clock = clock;
+            this.threadFactory = threadFactory;
+        }
+
+        /// Sets the pacing rate the pacer starts at; the default start target times the default pacing factor,
+        /// 750 kbit/s, unless set.
+        ///
+        /// @param bitsPerSecond the initial pacing rate, positive
+        /// @return this builder
+        /// @throws IllegalArgumentException if `bitsPerSecond` is not positive
+        public Builder pacingRate(long bitsPerSecond) {
+            if (bitsPerSecond <= 0) {
+                throw new IllegalArgumentException("bitsPerSecond must be positive: " + bitsPerSecond);
+            }
+            this.pacingRateBps = bitsPerSecond;
+            return this;
+        }
+
+        /// Sets the padding rate the pacer starts at; none unless set.
+        ///
+        /// @param bitsPerSecond the initial padding rate, zero or positive
+        /// @return this builder
+        /// @throws IllegalArgumentException if `bitsPerSecond` is negative
+        public Builder paddingRate(long bitsPerSecond) {
+            if (bitsPerSecond < 0) {
+                throw new IllegalArgumentException("bitsPerSecond must not be negative: " + bitsPerSecond);
+            }
+            this.paddingRateBps = bitsPerSecond;
+            return this;
+        }
+
+        /// Sets the longest a packet should wait in the pacer (see the class documentation's queue bounds);
+        /// [CongestionConfig#DEFAULT_MAX_QUEUE_TIME] unless set.
+        ///
+        /// @param maxQueueTime the queue time bound, positive, at most one day
+        /// @return this builder
+        /// @throws IllegalArgumentException if `maxQueueTime` is not positive or longer than one day
+        public Builder maxQueueTime(Duration maxQueueTime) {
+            Objects.requireNonNull(maxQueueTime, "maxQueueTime");
+            if (maxQueueTime.isNegative() || maxQueueTime.isZero()) {
+                throw new IllegalArgumentException("maxQueueTime must be positive: " + maxQueueTime);
+            }
+            Timeouts.checkSetting(maxQueueTime, "maxQueueTime");
+            this.maxQueueTime = maxQueueTime;
+            return this;
+        }
+
+        /// Sets whether audio waits for the pacing budget like the other packets; by default it does not, and leaves
+        /// inline (see the class documentation).
+        ///
+        /// @param paceAudio whether audio is paced
+        /// @return this builder
+        public Builder paceAudio(boolean paceAudio) {
+            this.paceAudio = paceAudio;
+            return this;
+        }
+
+        /// Sets the listener told once, on the pacer's thread, when the pacer stops after a failure it cannot go on
+        /// from; one that ignores it unless set.
+        ///
+        /// @param failureListener the listener
+        /// @return this builder
+        public Builder failureListener(Consumer<? super Throwable> failureListener) {
+            this.failureListener = Objects.requireNonNull(failureListener, "failureListener");
+            return this;
+        }
+
+        /// {@return the pacer, its thread started}
+        ///
+        /// @throws IllegalStateException if the thread factory refuses to create the thread
+        public Pacer build() {
+            var pacer = new Pacer(clock, pacingRateBps, maxQueueTime.toNanos(), paceAudio, threadFactory,
+                    failureListener);
+            if (paddingRateBps > 0) {
+                pacer.setPaddingRate(paddingRateBps);
+            }
+            return pacer;
         }
     }
 }

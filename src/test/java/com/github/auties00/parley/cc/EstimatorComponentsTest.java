@@ -60,14 +60,15 @@ class EstimatorComponentsTest {
         @DisplayName("produces deltas between consecutive 5 ms send groups")
         void groups() {
             var interArrival = new InterArrival();
-            assertTrue(interArrival.onPacket(0, 100 * MS, 1000).isEmpty());
-            assertTrue(interArrival.onPacket(MS, 101 * MS, 1000).isEmpty());
-            assertTrue(interArrival.onPacket(10 * MS, 112 * MS, 500).isEmpty(), "the first group completes, no previous");
-            var deltas = interArrival.onPacket(20 * MS, 125 * MS, 500).orElseThrow();
-            assertEquals(9 * MS, deltas.sendDeltaNanos());
-            assertEquals(11 * MS, deltas.arrivalDeltaNanos());
-            assertEquals(-1500, deltas.sizeDeltaBytes());
-            assertEquals(2 * MS, deltas.delayVariationNanos());
+            assertFalse(interArrival.onPacket(0, 100 * MS, 1000));
+            assertFalse(interArrival.onPacket(MS, 101 * MS, 1000));
+            assertFalse(interArrival.onPacket(10 * MS, 112 * MS, 500), "the first group completes, no previous");
+            assertTrue(interArrival.onPacket(20 * MS, 125 * MS, 500));
+            assertEquals(9 * MS, interArrival.sendDeltaNanos());
+            assertEquals(11 * MS, interArrival.arrivalDeltaNanos());
+            assertEquals(-1500, interArrival.sizeDeltaBytes());
+            assertEquals(2 * MS, interArrival.delayVariationNanos());
+            assertEquals(112 * MS, interArrival.groupArrivalNanos());
         }
 
         @Test
@@ -76,9 +77,9 @@ class EstimatorComponentsTest {
             var interArrival = new InterArrival();
             interArrival.onPacket(0, 100 * MS, 100);
             interArrival.onPacket(10 * MS, 150 * MS, 100);
-            assertTrue(interArrival.onPacket(20 * MS, 151 * MS, 100).isEmpty(), "arrived within 5 ms with negative propagation delta");
-            var deltas = interArrival.onPacket(40 * MS, 170 * MS, 100).orElseThrow();
-            assertEquals(20 * MS, deltas.sendDeltaNanos());
+            assertFalse(interArrival.onPacket(20 * MS, 151 * MS, 100), "arrived within 5 ms with negative propagation delta");
+            assertTrue(interArrival.onPacket(40 * MS, 170 * MS, 100));
+            assertEquals(20 * MS, interArrival.sendDeltaNanos());
         }
 
         @Test
@@ -86,12 +87,12 @@ class EstimatorComponentsTest {
         void outOfOrderAndJumps() {
             var interArrival = new InterArrival();
             interArrival.onPacket(100 * MS, 0, 100);
-            assertTrue(interArrival.onPacket(50 * MS, MS, 100).isEmpty());
+            assertFalse(interArrival.onPacket(50 * MS, MS, 100));
             interArrival.onPacket(110 * MS, 10 * MS, 100);
-            assertTrue(interArrival.onPacket(120 * MS, 10_000 * MS, 100).isPresent());
-            assertTrue(interArrival.onPacket(130 * MS, 10_010 * MS, 100).isEmpty(), "a 10 s arrival jump resets");
-            assertTrue(interArrival.onPacket(140 * MS, 10_020 * MS, 100).isEmpty(), "the history starts over");
-            assertTrue(interArrival.onPacket(150 * MS, 10_030 * MS, 100).isPresent());
+            assertTrue(interArrival.onPacket(120 * MS, 10_000 * MS, 100));
+            assertFalse(interArrival.onPacket(130 * MS, 10_010 * MS, 100), "a 10 s arrival jump resets");
+            assertFalse(interArrival.onPacket(140 * MS, 10_020 * MS, 100), "the history starts over");
+            assertTrue(interArrival.onPacket(150 * MS, 10_030 * MS, 100));
         }
     }
 
@@ -103,8 +104,8 @@ class EstimatorComponentsTest {
             var usage = BandwidthUsage.NORMAL;
             for (var group = 1; group <= groups; group++) {
                 var arrival = group * 10 * MS;
-                usage = trendline.update(new InterArrival.Deltas(10 * MS,
-                        10 * MS + (long) (delayGrowthMsPerGroup * MS), 0, arrival + (long) (group * delayGrowthMsPerGroup * MS)));
+                usage = trendline.update(10 * MS, 10 * MS + (long) (delayGrowthMsPerGroup * MS),
+                        arrival + (long) (group * delayGrowthMsPerGroup * MS));
             }
             return usage;
         }
@@ -135,9 +136,9 @@ class EstimatorComponentsTest {
             var arrival = 0L;
             for (var sample = 0; sample < FuzzInputs.iterations(5_000); sample++) {
                 arrival += random.nextInt(1, 50) * MS;
-                trendline.update(new InterArrival.Deltas(10 * MS, (long) ((10 + random.nextGaussian() * 30) * MS), 0, arrival));
-                assertTrue(trendline.thresholdMs() >= OveruseDetector.MIN_THRESHOLD_MS);
-                assertTrue(trendline.thresholdMs() <= OveruseDetector.MAX_THRESHOLD_MS);
+                trendline.update(10 * MS, (long) ((10 + random.nextGaussian() * 30) * MS), arrival);
+                assertTrue(trendline.thresholdMs() >= OveruseDetector.Parameters.DEFAULT.minThresholdMs());
+                assertTrue(trendline.thresholdMs() <= OveruseDetector.Parameters.DEFAULT.maxThresholdMs());
             }
         }
     }
@@ -149,9 +150,9 @@ class EstimatorComponentsTest {
         @DisplayName("increases about 8% per second far from capacity")
         void multiplicative() {
             var aimd = new AimdRateController(10_000, 1_000_000, 100_000_000);
-            aimd.update(BandwidthUsage.NORMAL, OptionalLong.empty(), 100 * MS, 0);
+            aimd.update(BandwidthUsage.NORMAL, 100 * MS, 0);
             for (var step = 1; step <= 10; step++) {
-                aimd.update(BandwidthUsage.NORMAL, OptionalLong.empty(), 100 * MS, step * 100 * MS);
+                aimd.update(BandwidthUsage.NORMAL, 100 * MS, step * 100 * MS);
             }
             assertEquals(1_080_000, aimd.estimate(), 2_000);
         }
@@ -160,7 +161,7 @@ class EstimatorComponentsTest {
         @DisplayName("decreases to 85% of the acknowledged rate on over-use and learns the link capacity")
         void decrease() {
             var aimd = new AimdRateController(10_000, 2_000_000, 100_000_000);
-            aimd.update(BandwidthUsage.OVERUSING, OptionalLong.of(1_000_000), 100 * MS, 0);
+            aimd.update(BandwidthUsage.OVERUSING, 1_000_000, 100 * MS, 0);
             assertEquals(850_000, aimd.estimate());
             assertEquals(1_000_000, aimd.linkCapacity().orElseThrow());
             assertFalse(aimd.multiplicativeRegime());
@@ -170,11 +171,11 @@ class EstimatorComponentsTest {
         @DisplayName("holds on under-use and increases additively near capacity")
         void holdAndAdditive() {
             var aimd = new AimdRateController(10_000, 2_000_000, 100_000_000);
-            aimd.update(BandwidthUsage.OVERUSING, OptionalLong.of(1_000_000), 100 * MS, 0);
-            aimd.update(BandwidthUsage.UNDERUSING, OptionalLong.of(1_000_000), 100 * MS, 100 * MS);
+            aimd.update(BandwidthUsage.OVERUSING, 1_000_000, 100 * MS, 0);
+            aimd.update(BandwidthUsage.UNDERUSING, 1_000_000, 100 * MS, 100 * MS);
             assertEquals(850_000, aimd.estimate());
-            aimd.update(BandwidthUsage.NORMAL, OptionalLong.of(900_000), 100 * MS, 200 * MS);
-            aimd.update(BandwidthUsage.NORMAL, OptionalLong.of(900_000), 100 * MS, 1200 * MS);
+            aimd.update(BandwidthUsage.NORMAL, 900_000, 100 * MS, 200 * MS);
+            aimd.update(BandwidthUsage.NORMAL, 900_000, 100 * MS, 1200 * MS);
             var increase = aimd.estimate() - 850_000;
             var multiplicative = (long) (850_000 * (Math.pow(1.08, 1.2) - 1));
             assertTrue(increase > 0 && increase < multiplicative, "additive step: " + increase);
@@ -184,9 +185,9 @@ class EstimatorComponentsTest {
         @DisplayName("never increases beyond 1.5 times the acknowledged rate")
         void throughputCap() {
             var aimd = new AimdRateController(10_000, 1_000_000, 100_000_000);
-            aimd.update(BandwidthUsage.NORMAL, OptionalLong.of(100_000), 100 * MS, 0);
+            aimd.update(BandwidthUsage.NORMAL, 100_000, 100 * MS, 0);
             for (var step = 1; step <= 100; step++) {
-                aimd.update(BandwidthUsage.NORMAL, OptionalLong.of(100_000), 100 * MS, step * 100 * MS);
+                aimd.update(BandwidthUsage.NORMAL, 100_000, 100 * MS, step * 100 * MS);
             }
             assertEquals(1_000_000, aimd.estimate(), "an estimate already above the cap is kept, not raised");
         }

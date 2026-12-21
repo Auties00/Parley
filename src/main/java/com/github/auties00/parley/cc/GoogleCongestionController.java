@@ -22,6 +22,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 /// The Google Congestion Control estimator of draft-ietf-rmcat-gcc-02, in its send-side form driven by
 /// transport-wide congestion control feedback or RFC 8888 congestion control feedback.
@@ -99,7 +100,10 @@ final class GoogleCongestionController implements CongestionController {
     /// keeps a later forward step detectable.
     private static final long REPORT_OFFSET_DECAY_NANOS = 10_000L;
 
-    private final CongestionConfig config;
+    /// The configuration in force, replaced whole by [#reconfigure(UnaryOperator)]; guarded by [#lock]. Not
+    /// volatile: the feedback path reads it under the lock, where a volatile read would cost it the scalar
+    /// replacement of its short-lived objects.
+    private CongestionConfig config;
     private final MonotonicClock clock;
     private final Pacer pacer;
     private final ReentrantLock lock;
@@ -252,7 +256,7 @@ final class GoogleCongestionController implements CongestionController {
     @Override
     public void onPacketSent(SentPacket packet) {
         Objects.requireNonNull(packet, "packet");
-        var cluster = Pacer.PROBE.isBound() ? Optional.of(Pacer.PROBE.get()) : Optional.<ProbeCluster>empty();
+        var cluster = Optional.ofNullable(Pacer.currentProbe());
         List<ProbeCluster> initialProbes = List.of();
         Update update = null;
         lock.lock();
@@ -373,6 +377,51 @@ final class GoogleCongestionController implements CongestionController {
             lock.unlock();
         }
         notifyTarget(update);
+    }
+
+    @Override
+    public CongestionConfig config() {
+        lock.lock();
+        try {
+            return config;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public CongestionConfig reconfigure(UnaryOperator<CongestionConfig> update) {
+        Objects.requireNonNull(update, "update");
+        CongestionConfig next;
+        Update result;
+        lock.lock();
+        try {
+            var current = config;
+            next = Objects.requireNonNull(update.apply(current), "update returned null");
+            if (next.clock() != current.clock() || next.threadFactory() != current.threadFactory()
+                    || next.targetListener() != current.targetListener()
+                    || next.failureListener() != current.failureListener()) {
+                throw new IllegalArgumentException("the clock, the thread factory and the listeners of a congestion "
+                        + "controller are fixed");
+            }
+            config = next;
+            var now = clock.nanos();
+            List<ProbeCluster> probes = List.of();
+            if (next.minBitrateBps() != current.minBitrateBps() || next.maxBitrateBps() != current.maxBitrateBps()) {
+                maxBitrateBps = next.maxBitrateBps();
+                minBitrateBps = next.minBitrateBps();
+                delayBased.setBounds(minBitrateBps, maxBitrateBps);
+                lossBased.setBounds(minBitrateBps, maxBitrateBps);
+                probes = probeController.onMaxBitrate(maxBitrateBps, now);
+            }
+            pacer.setQueueLimits(next.maxQueueTime().toNanos(), next.paceAudio());
+            result = recompute(now, probes);
+            applyPacing(result);
+        } finally {
+            lock.unlock();
+        }
+        notifyTarget(result);
+        return next;
     }
 
     @Override
@@ -637,10 +686,9 @@ final class GoogleCongestionController implements CongestionController {
                     probeController.onProbeResult(packet.packet().probe().get().id());
                 }
             }
-            var deltas = interArrival.onPacket(packet.packet().sendNanos(), packet.arrivalNanos(),
-                    packet.packet().sizeBytes());
-            if (deltas.isPresent()) {
-                trendline.update(deltas.get());
+            if (interArrival.onPacket(packet.packet().sendNanos(), packet.arrivalNanos(),
+                    packet.packet().sizeBytes())) {
+                trendline.update(interArrival);
             }
         }
         var usage = trendline.state();
@@ -738,7 +786,7 @@ final class GoogleCongestionController implements CongestionController {
     /// pacer always holds the state of the newest update: the pacer's own lock is the only one it takes, and it
     /// never calls back into the controller.
     private void applyPacing(Update update) {
-        pacer.setRates(update.pacingRateBps(), update.targetBps());
+        pacer.setPacingAndTarget(update.pacingRateBps(), update.targetBps());
         applyCongested(update.congested());
         update.probes().forEach(pacer::addProbe);
     }

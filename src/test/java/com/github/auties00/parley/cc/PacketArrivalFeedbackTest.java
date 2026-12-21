@@ -27,7 +27,7 @@ class PacketArrivalFeedbackTest {
 
     private static PacketArrival arrival(int sequence, OptionalInt transportSequence, OptionalInt absSendTime,
                                          long arrivalNanos) {
-        return new PacketArrival(SSRC, sequence, 1200, transportSequence, absSendTime, arrivalNanos);
+        return new PacketArrival(SSRC, 96, sequence, 1200, transportSequence, absSendTime, 0, arrivalNanos);
     }
 
     @Test
