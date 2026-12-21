@@ -40,11 +40,11 @@
 
     <properties>
         <!-- The version of the library; a -SNAPSHOT between releases. -->
-        <revision>0.4.0-SNAPSHOT</revision>
+        <revision>0.5.0-SNAPSHOT</revision>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <java.version>26</java.version>
-        <srtp.version>1.0.1</srtp.version>
-        <sctp.version>1.0.1</sctp.version>
+        <srtp.version>1.1.0</srtp.version>
+        <sctp.version>1.1.0</sctp.version>
         <junit.version>5.11.4</junit.version>
         <bouncycastle.version>1.80</bouncycastle.version>
         <!-- The JMH of jmh/pom.xml, whose benchmark sources the test suite compiles against the library -->
@@ -344,6 +344,8 @@
                 <coverage.peer.branch>0.78</coverage.peer.branch>
                 <coverage.bytes.line>0.85</coverage.bytes.line>
                 <coverage.bytes.branch>0.88</coverage.bytes.branch>
+                <coverage.kernel.line>0.85</coverage.kernel.line>
+                <coverage.kernel.branch>0.85</coverage.kernel.branch>
                 <coverage.collect.line>0.90</coverage.collect.line>
                 <coverage.collect.branch>0.85</coverage.collect.branch>
                 <coverage.cc.line>0.91</coverage.cc.line>
@@ -571,6 +573,24 @@
                                                     <counter>BRANCH</counter>
                                                     <value>COVEREDRATIO</value>
                                                     <minimum>${coverage.bytes.branch}</minimum>
+                                                </limit>
+                                            </limits>
+                                        </rule>
+                                        <rule>
+                                            <element>PACKAGE</element>
+                                            <includes>
+                                                <include>com.github.auties00.parley.kernel</include>
+                                            </includes>
+                                            <limits>
+                                                <limit>
+                                                    <counter>LINE</counter>
+                                                    <value>COVEREDRATIO</value>
+                                                    <minimum>${coverage.kernel.line}</minimum>
+                                                </limit>
+                                                <limit>
+                                                    <counter>BRANCH</counter>
+                                                    <value>COVEREDRATIO</value>
+                                                    <minimum>${coverage.kernel.branch}</minimum>
                                                 </limit>
                                             </limits>
                                         </rule>
