@@ -418,6 +418,8 @@ public record MediaLeg(IceParameters remoteIce, List<IceCandidate> remoteCandida
 }
 ```
 
+An `RtpSession` needs no SDP at all. Streams bind by SSRC alone (`ReceiveStreamConfig.bySsrc`, `SendStreamConfig.bySsrc`, with `CollisionPolicy.fixedSsrcs()` for SSRCs that must never change), an `ExtensionLayout` frames the header extension block for peers that use their own profile words or send it on every packet, a `HeaderExtensionRegistry` decodes extensions Parley does not define, a `SendTimeStamper` writes an element as each packet leaves, and a raw stream carries data without a media clock. The session runs over any `RtpTransport`, an application's own `CustomRtpTransport` included, such as RTP tunnelled through a relay or a data channel.
+
 ### Threads
 
 Parley runs on virtual threads by default, and the event streams and listeners of a peer connection may block. Callbacks handed to the lower layers must return quickly.
@@ -434,16 +436,19 @@ Parley runs on virtual threads by default, and the event streams and listeners o
 - While every stream and listener of a connection holds 256 such events (`SctpTransport.MAX_PENDING_INCOMING_CHANNELS`), the connection accepts no more of the peer's channels: up to 256 more wait in the association, and later ones are refused by resetting their streams.
 - The event listeners given to the builders of an `IceAgent` and a `MediaTransport` run serially on a dispatcher thread and may block as well.
 - Every other callback of the lower layers runs on a network, timer or sending thread, or with a lock held, and must return quickly:
-  - the listeners of an `RtpSession` and the packet receiver of an `RtpReceiveStream`
+  - the listeners of an `RtpSession`, its raw routes (`routeRaw`) and the packet receiver of an `RtpReceiveStream`
+  - a `SendTimeStamper`, called under the session's send lock as each packet leaves, and a `HeaderExtensionCodec`
   - the key frame request listener of a `SendStreamConfig`, which its `RtpSendStream` calls on the RTCP reader
   - the channel event listener of an `SctpConfig` given to a bare `SctpTransport`
-  - a `TurnDataReceiver`, a `TransportFeedbackObserver`, an `OutgoingPacketScheduler` and an encoded `FrameTransform`
+  - a `TurnDataReceiver`, a `TransportFeedbackObserver`, an `OutgoingPacketScheduler` and an `EncodedTransform`
+  - a `FrameTransform`, run in place by a send stream under its frame lock, by a receive stream on its reader or timer thread, and by an `AudioPlayoutBuffer` or a `VideoFrameAssembler` on the thread that inserts the packet, including the ones an `RtpReceiver` hands it to
   - the `PacketReceiver` of a socket or a `MediaTransport`
   - a `DtlsCertificateVerifier`, called while the handshake processes the peer's certificate (a decision that has to wait goes through `DtlsCertificateVerifier.deferred`), and the liveness signal of a `ConsentPolicy` that disables consent checks, read on the ICE timer and sending threads
   - the receiver of a `DataChannelDatagramTransport` and its buffered amount listener
   - the unmatched receiver of a `DatagramDemux` and the receivers of its routes
   - the other receiver of an `SrtpTransport`
   - the `StunPacketReceiver` and the `IceCheckCustomizer` of an `IceAgent`, the second called with the agent's lock held, and the `StunAttributeCodec`s of a `StunDialect`, called by whichever thread decodes or encodes
+  - the `RtcpPacketDecoder`s of an `RtcpCodecRegistry`, called by whichever thread parses, and the `RtcpReportContributor`s and the `RtcpIntervalPolicy` of an `RtpSession`, called on its timer thread or a thread sending its feedback, mostly with the session's lock held
 - An SCTP association starts no reader thread: it processes each packet, and hands each message to its data channel, on the thread the DTLS transport received the packet on. A channel's datagram view calls its receiver on that thread too.
 - A `Pacer` sends audio it does not pace on the thread that schedules it, when no audio is queued or being sent ahead of it, so an audio stream costs no hand-off to the pacer's thread.
 
@@ -480,7 +485,7 @@ The same components commit JDK Flight Recorder events in the `Parley` category, 
   - client transactions with caller-chosen ids, RFC, fixed or unbounded retransmission schedules, and requests replaced or cancelled while they run
 - **DTLS:** 1.2 (RFC 6347) and 1.3 (RFC 9147), client and server, with ECDSA and RSA certificates, X25519 and the NIST curves, AES-GCM and ChaCha20-Poly1305 suites, and the `use_srtp` extension (RFC 5764)
 - **SRTP:** RFC 3711 through the `srtp` library, with the AES-CM and AES-GCM (RFC 7714) profiles, cryptex, and RTP/RTCP/DTLS/STUN demultiplexing (RFC 7983); keyed by DTLS-SRTP, SDES or master keys the application brings
-- **RTP and RTCP:** RFC 3550, reduced-size RTCP (RFC 5506), rtcp-mux (RFC 5761), XR receiver reference time and DLRR (RFC 3611), feedback (RFC 4585, 5104): NACK, PLI, FIR, REMB, transport-wide feedback and RFC 8888
+- **RTP and RTCP:** RFC 3550, reduced-size RTCP (RFC 5506), rtcp-mux (RFC 5761), XR receiver reference time and DLRR (RFC 3611), feedback (RFC 4585, 5104): NACK, PLI, FIR, REMB, transport-wide feedback and RFC 8888; the application's own RTCP packets through an `RtcpCodecRegistry` and `RtcpReportContributor`s, and the report timing and grouping through `RtcpIntervalPolicy` and `RtcpCompoundPolicy`
 - **Loss recovery:** retransmission (RFC 4588), RED (RFC 2198), ULPFEC (RFC 5109) and FlexFEC (RFC 8627 and the `flexfec-03` draft)
 - **Data channels:** RFC 8831 and their establishment protocol (RFC 8832) on SCTP (RFC 9260) over DTLS (RFC 8261), with partial reliability (RFC 3758), interleaving (RFC 8260) and stream reset (RFC 6525)
 
@@ -496,6 +501,9 @@ Parley negotiates and packetizes these formats and never encodes or decodes them
 - **Repair formats:** RTX, RED, ULPFEC and FlexFEC
 - **Frame metadata:** `Vp8FrameMetadata`, `Vp9FrameMetadata`, `Av1FrameMetadata`, `H264FrameMetadata`, `H265FrameMetadata`, `AudioFrameMetadata`, attached with `EncodedFrame.withMetadata`
 - **Receiving:** an adaptive audio playout buffer (`RemoteTrack.playout()`) and a video frame assembler that drives NACK and key frame requests
+- **Your own formats:** a `CustomPayloadFormat` brings the packetizer and depacketizer of a codec Parley does not know (a `FrameDepacketizer` inside `VideoDepacketizer.of` for frames that span packets, `AudioPacketizer.of` and `AudioDepacketizer.of` for one frame per payload, with a `CustomPayloadHeader` and `CustomFrameMetadata` of its own), and a `PayloadFormatRegistry` maps media types to such formats ahead of the built-in ones through `PayloadFormat.of(codec, registry)`. The jitter buffers ask a format whether a payload is silence, how many samples one clock tick holds and whether it signals key frames, never its type, so a custom format plays and assembles as the built-in ones do
+- **Opus on another RTP clock:** `OpusFormat.of(codec, OpusRtpProfile.of(clockRate, channels))` reads the packets' durations at a clock other than RFC 7587's 48 kHz, for peers that run Opus at 8 or 16 kHz; an interoperability mode outside the RFC that `PayloadFormat.of(codec)` never chooses
+- **In-place transforms:** a `FrameTransform` seals or opens the media bytes within declared headroom and tailroom, on whole frames (`RtpSendStream.setFrameTransform`, `VideoFrameAssembler.setFrameTransform`) or on each payload (`RtpSendStream.setPacketTransform`, `RtpReceiveStream.setPacketTransform`, `AudioPlayoutBuffer.setFrameTransform`); `RtpSender.setFrameTransform` and `RtpReceiver.setFrameTransform` hand it to the streams and jitter buffers of a peer connection. A whole-frame transform of video keeps in the clear the bytes the codec's payload format reads (the start of a VP8 frame, the NAL unit headers of H.264 and H.265), since the format packetizes and assembles the transformed frame. The asynchronous W3C `EncodedTransform` stays on `setTransform`
 
 `Configuration.builder().codecs(List.of(Codec.opus(), Codec.vp8()))` replaces the default list, and `pc.getCapabilities(MediaKind.VIDEO).codecs()` lists what the connection will offer.
 
