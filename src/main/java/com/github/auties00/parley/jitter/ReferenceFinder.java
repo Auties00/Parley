@@ -4,7 +4,6 @@ import com.github.auties00.parley.media.EncodedFrame;
 import com.github.auties00.parley.media.Vp8FrameMetadata;
 import com.github.auties00.parley.media.Vp9FrameMetadata;
 import com.github.auties00.parley.media.Vp9ScalabilityStructure;
-import com.github.auties00.parley.payload.GenericFormat;
 import com.github.auties00.parley.payload.PayloadFormat;
 
 import java.util.ArrayList;
@@ -61,7 +60,8 @@ final class ReferenceFinder {
     /// The id that stands for no frame; never an id, which unwrapped counters keep far above it.
     static final long NONE = Long.MIN_VALUE;
 
-    /// Whether frames are independent (passthrough format).
+    /// Whether frames are independent: the format does not [signal key frames][PayloadFormat#signalsKeyFrames()], as
+    /// the passthrough format does not.
     private final boolean independent;
 
     /// Whether an unwrapped sequence number carried no media, so a frame numbered by sequence that follows it
@@ -122,7 +122,7 @@ final class ReferenceFinder {
     ///
     /// @param empty whether an unwrapped sequence number carried no media
     ReferenceFinder(PayloadFormat format, LongPredicate empty) {
-        this.independent = format instanceof GenericFormat;
+        this.independent = !format.signalsKeyFrames();
         this.empty = empty;
     }
 

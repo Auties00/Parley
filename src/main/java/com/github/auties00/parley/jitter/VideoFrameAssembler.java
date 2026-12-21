@@ -6,6 +6,7 @@ import com.github.auties00.parley.diagnostics.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.media.AudioFrameMetadata;
 import com.github.auties00.parley.media.Av1FrameMetadata;
+import com.github.auties00.parley.media.CustomFrameMetadata;
 import com.github.auties00.parley.media.EncodedFrame;
 import com.github.auties00.parley.media.FrameMetadata;
 import com.github.auties00.parley.media.GenericFrameMetadata;
@@ -23,6 +24,7 @@ import com.github.auties00.parley.payload.ParsedPacket;
 import com.github.auties00.parley.payload.PayloadFormat;
 import com.github.auties00.parley.payload.PayloadFormatException;
 import com.github.auties00.parley.rtp.RtpPacket;
+import com.github.auties00.parley.rtp.session.FrameTransform;
 import com.github.auties00.parley.rtp.session.NtpRtpMapping;
 import com.github.auties00.parley.timeout.Timeouts;
 
@@ -103,10 +105,18 @@ import java.util.concurrent.locks.ReentrantLock;
 /// [VideoAssemblerConfig#maximumPlayoutDelay()], and missing packets are awaited no longer than its maximum. A [SyncGroup] the assembler belongs to holds each frame back by its share of lip-sync
 /// delay.
 ///
+/// # Transform
+///
+/// A [frame transform][#setFrameTransform(FrameTransform)] runs on each frame once it is assembled, before the frame
+/// is held for its references, such as the decryption of an end-to-end encrypted frame: the frame handed out carries
+/// the transformed bytes, and a frame the transform drops counts as dropped and makes the assembler ask for a key
+/// frame, as a frame that does not assemble does.
+///
 /// # Threading
 ///
 /// All methods are safe to call from any thread; [#next()] is meant for one consumer thread. Feedback is sent
-/// outside the assembler's lock, on the thread that inserted a packet or asked for a frame.
+/// outside the assembler's lock, on the thread that inserted a packet or asked for a frame. The frame transform runs
+/// on the thread that inserted the frame's last packet, holding the assembler's lock, so it must not block.
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc4585.html RFC 4585: Extended RTP Profile for Real-time Transport Control Protocol (RTCP)-Based Feedback (RTP/AVPF)
 /// @spec https://www.rfc-editor.org/rfc/rfc5104.html RFC 5104: Codec Control Messages in the RTP Audio-Visual Profile with Feedback (AVPF)
@@ -225,6 +235,9 @@ public final class VideoFrameAssembler implements AutoCloseable {
 
     /// The times the picture ids or frame numbers restarted below the released frames.
     private long idRestarts;
+
+    /// The transform of each assembled frame.
+    private volatile FrameTransform frameTransform = FrameTransform.NONE;
 
     /// The lock that guards every field below.
     private final ReentrantLock lock = new ReentrantLock();
@@ -1023,6 +1036,22 @@ public final class VideoFrameAssembler implements AutoCloseable {
         }
     }
 
+    /// Makes every frame the assembler hands out go through a transform first, replacing the previous one;
+    /// [FrameTransform#NONE] removes it.
+    ///
+    /// The transform gets the bytes of each frame once it is assembled, with the room it declares around them, and
+    /// the frame handed out owns the result. It applies to the frames assembled from then on.
+    ///
+    /// @param transform the transform; see the class documentation for its thread
+    public void setFrameTransform(FrameTransform transform) {
+        frameTransform = Objects.requireNonNull(transform, "transform cannot be null");
+    }
+
+    /// {@return the transform of the frames the assembler hands out, [FrameTransform#NONE] when there is none}
+    public FrameTransform frameTransform() {
+        return frameTransform;
+    }
+
     /// Sets the application's preferred delay, the W3C `jitterBufferTarget`: from the next frame, a frame is released
     /// no earlier than that long after its first packet arrived, as a `playout-delay` minimum is, the larger of the
     /// two applying.
@@ -1493,6 +1522,15 @@ public final class VideoFrameAssembler implements AutoCloseable {
         frameEnds.add(end);
         try {
             var frame = trial != null ? trial : depacketizer.assemble(run);
+            var transform = frameTransform;
+            if (transform != FrameTransform.NONE) {
+                frame = FrameTransforms.apply(transform, run.getFirst().packet().ssrc(), frame);
+                if (frame == null) {
+                    framesDropped++;
+                    keyFrameNeeded = true;
+                    return end;
+                }
+            }
             framesReceived++;
             if (run.size() > 1) {
                 multiPacketFrames++;
@@ -1875,6 +1913,7 @@ public final class VideoFrameAssembler implements AutoCloseable {
             case Av1FrameMetadata av1 -> av1.spatialId() << 16 | av1.temporalId();
             case H265FrameMetadata h265 -> h265.temporalId();
             case GenericFrameMetadata generic -> generic.spatialId() << 16 | generic.temporalId();
+            case CustomFrameMetadata custom -> custom.spatialId() << 16 | custom.temporalId();
             case H264FrameMetadata ignored -> 0;
             case AudioFrameMetadata ignored -> 0;
         };
@@ -1905,6 +1944,7 @@ public final class VideoFrameAssembler implements AutoCloseable {
             case H265FrameMetadata h265 -> h265.resolution();
             case Av1FrameMetadata av1 -> av1.resolution();
             case GenericFrameMetadata generic -> generic.resolution();
+            case CustomFrameMetadata custom -> custom.resolution();
             case AudioFrameMetadata ignored -> Optional.empty();
         };
     }

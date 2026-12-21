@@ -7,15 +7,13 @@ import com.github.auties00.parley.media.AudioFrameMetadata;
 import com.github.auties00.parley.media.EncodedFrame;
 import com.github.auties00.parley.media.MediaKind;
 import com.github.auties00.parley.net.MonotonicClock;
-import com.github.auties00.parley.payload.AudioFormat;
-import com.github.auties00.parley.payload.ComfortNoiseFormat;
 import com.github.auties00.parley.payload.Depacketizer;
 import com.github.auties00.parley.payload.ParsedPacket;
-import com.github.auties00.parley.payload.OpusFormat;
 import com.github.auties00.parley.payload.PayloadFormat;
 import com.github.auties00.parley.payload.PayloadFormatException;
 import com.github.auties00.parley.rtp.RtpPacket;
 import com.github.auties00.parley.rtp.extension.AudioLevel;
+import com.github.auties00.parley.rtp.session.FrameTransform;
 import com.github.auties00.parley.rtp.session.NtpRtpMapping;
 import com.github.auties00.parley.timeout.Timeouts;
 
@@ -96,9 +94,18 @@ import java.util.concurrent.locks.ReentrantLock;
 /// `abs-capture-time` header extension when the stream carries it, else from the RTP to NTP mapping of the latest
 /// sender report, which the receiving side passes in with [#setSenderClock(NtpRtpMapping)].
 ///
+/// # Transform
+///
+/// A [frame transform][#setFrameTransform(FrameTransform)] runs on each packet's payload, which for audio is the
+/// frame, as it is inserted, before the payload format or the buffer reads it, such as the decryption of an
+/// end-to-end encrypted frame: the format then validates and times the plain frame, the frame played carries the
+/// transformed bytes, and a packet the transform drops is discarded and, when its instant comes, concealed as missing.
+///
 /// # Threading
 ///
-/// All methods are safe to call from any thread. [#next()] is meant for one consumer thread.
+/// All methods are safe to call from any thread. [#next()] is meant for one consumer thread. The frame transform runs
+/// on the thread that inserts the packet, so it must not block; it is called for one packet at a time when the
+/// packets of the stream are inserted one at a time, as a receive stream hands them over.
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc3550.html#appendix-A.1 RFC 3550 appendix A.1: RTP Data Header Validity Checks
 /// @spec https://www.rfc-editor.org/rfc/rfc3550.html#section-8.2 RFC 3550 section 8.2: Collision Resolution and Loop Detection
@@ -152,8 +159,8 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
     /// The RTP clock rate, the format's codec's: every timing of the buffer is counted in it.
     private final int clockRate;
 
-    /// The audio samples per channel one RTP clock tick holds: `2` for G.722, whose 8 kHz RTP clock carries 16 kHz
-    /// audio (RFC 3551 section 4.5.2), else `1`. The counters below run in ticks and are reported in samples.
+    /// The audio samples per channel one RTP clock tick holds, the format's
+    /// [PayloadFormat#samplesPerTimestampTick()]. The counters below run in ticks and are reported in samples.
     private final int samplesPerTick;
 
     /// The clock.
@@ -165,8 +172,8 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
     /// The depacketizer.
     private final Depacketizer depacketizer;
 
-    /// Whether the format's payloads are comfort noise or DTX by nature.
-    private final boolean comfortNoiseFormat;
+    /// The transform of each inserted frame.
+    private volatile FrameTransform frameTransform = FrameTransform.NONE;
 
     /// The lock that guards every field below.
     private final ReentrantLock lock = new ReentrantLock();
@@ -387,11 +394,10 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
     private AudioPlayoutBuffer(PayloadFormat format, AudioPlayoutConfig config) {
         this.format = format;
         this.clockRate = format.codec().clockRate();
-        this.samplesPerTick = format instanceof AudioFormat(var codec) && codec.name().equalsIgnoreCase("G722") ? 2 : 1;
+        this.samplesPerTick = format.samplesPerTimestampTick();
         this.clock = config.clock();
         this.config = config;
         this.depacketizer = format.depacketizer(config.depacketizer());
-        this.comfortNoiseFormat = format instanceof ComfortNoiseFormat;
         this.jitterBufferTarget = config.jitterBufferTarget();
         this.frameUnits = Math.max(1, toUnits(config.defaultFrameDuration().toNanos()));
         this.packets = new SortedLongMap<>(Math.min(config.maxPackets() + 1, 64));
@@ -424,6 +430,20 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
     /// @param arrivalNanos the arrival time, from the buffer's clock
     public void insert(RtpPacket packet, long arrivalNanos) {
         Objects.requireNonNull(packet, "packet cannot be null");
+        var transform = frameTransform;
+        if (transform != FrameTransform.NONE) {
+            packet = FrameTransforms.apply(transform, packet);
+            if (packet == null) {
+                lock.lock();
+                try {
+                    packetsReceived++;
+                    packetsDiscarded++;
+                } finally {
+                    lock.unlock();
+                }
+                return;
+            }
+        }
         ParsedPacket parsed;
         try {
             parsed = depacketizer.parse(packet);
@@ -529,8 +549,7 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
             return false;
         }
         for (var i = 0; i < packets.size(); i++) {
-            var data = packets.valueAt(i).frame().data();
-            if (!comfortNoiseFormat && !(format instanceof OpusFormat && OpusFormat.isDtx(data))) {
+            if (!isSilence(packets.valueAt(i).frame())) {
                 return false;
             }
         }
@@ -743,6 +762,22 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
         } finally {
             lock.unlock();
         }
+    }
+
+    /// Makes every frame the buffer plays go through a transform first, replacing the previous one;
+    /// [FrameTransform#NONE] removes it.
+    ///
+    /// The transform gets the payload of each packet as it is inserted, with the room it declares around it, and the
+    /// frame played owns the result. It applies to the packets inserted from then on.
+    ///
+    /// @param transform the transform; see the class documentation for its thread
+    public void setFrameTransform(FrameTransform transform) {
+        frameTransform = Objects.requireNonNull(transform, "transform cannot be null");
+    }
+
+    /// {@return the transform of the frames the buffer plays, [FrameTransform#NONE] when there is none}
+    public FrameTransform frameTransform() {
+        return frameTransform;
     }
 
     /// Sets the application's preferred delay, the W3C `jitterBufferTarget`; it applies from the next adaptation.
@@ -963,7 +998,7 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
                 heldBytes -= packets.remove(nextTimestamp).length();
                 // the skipped frame counts as played, so a DTX gap after it is still filled with silence
                 lastPlayedSequence = slot.sequence();
-                lastPlayedSilent = comfortNoiseFormat || format instanceof OpusFormat && OpusFormat.isDtx(slot.frame().data());
+                lastPlayedSilent = isSilence(slot.frame());
                 removedSamples += units;
                 packetsDiscarded++;
                 nextTimestamp += units;
@@ -1010,7 +1045,7 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
         frameUnits = units;
         var played = slot.frame();
         lastPlayedSequence = slot.sequence();
-        lastPlayedSilent = comfortNoiseFormat || format instanceof OpusFormat && OpusFormat.isDtx(played.data());
+        lastPlayedSilent = isSilence(played);
         missingRunUnits = 0;
         framesSinceAdaptation++;
         emittedCount += units;
@@ -1071,6 +1106,13 @@ public final class AudioPlayoutBuffer implements AutoCloseable {
         }
         nextPlayoutNanos += toNanos(units);
         return new AudioPlayout.Missing(timestamp, Duration.ofNanos(toNanos(units)));
+    }
+
+    /// {@return whether a frame is silence (DTX or comfort noise), as the format's
+    /// [PayloadFormat#isSilence(java.nio.ByteBuffer, int, int)] tells}
+    private boolean isSilence(EncodedFrame frame) {
+        var data = frame.data();
+        return format.isSilence(data, data.position(), data.remaining());
     }
 
     /// {@return a silence outcome, counting it; the caller moves the schedule}
