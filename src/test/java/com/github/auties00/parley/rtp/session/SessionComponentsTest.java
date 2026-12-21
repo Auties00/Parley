@@ -240,12 +240,12 @@ class SessionComponentsTest {
         @Test
         @DisplayName("NACKs a gap at once and again after a round trip, then gives up without asking for a key frame")
         void retries() {
-            var tracker = new NackTracker(2);
-            tracker.onPacket(10, false);
-            tracker.onPacket(13, false);
+            var tracker = new NackTracker(NackPolicy.DEFAULT.withMaxRetries(2));
+            tracker.onPacket(10, false, 0L);
+            tracker.onPacket(13, false, 0L);
             assertEquals(List.of(11L, 12L), due(tracker, 0, 50_000_000L));
             assertTrue(due(tracker, 10_000_000L, 50_000_000L).isEmpty());
-            tracker.onPacket(11, true);
+            tracker.onPacket(11, true, 0L);
             assertEquals(List.of(12L), due(tracker, 60_000_000L, 50_000_000L));
             assertTrue(due(tracker, 120_000_000L, 50_000_000L).isEmpty());
             assertFalse(tracker.takeKeyFrameNeeded());
@@ -255,9 +255,9 @@ class SessionComponentsTest {
         @Test
         @DisplayName("asks for a key frame instead of tracking a huge gap")
         void hugeGap() {
-            var tracker = new NackTracker(10);
-            tracker.onPacket(0, false);
-            tracker.onPacket(NackTracker.MAX_MISSING + 5, false);
+            var tracker = new NackTracker(NackPolicy.DEFAULT.withMaxRetries(10));
+            tracker.onPacket(0, false, 0L);
+            tracker.onPacket(NackTracker.MAX_MISSING + 5, false, 0L);
             assertEquals(0, tracker.missingCount());
             assertTrue(tracker.takeKeyFrameNeeded());
         }
@@ -265,16 +265,16 @@ class SessionComponentsTest {
         @Test
         @DisplayName("never NACKs a packet recovered ahead of the media stream, as RED redundancy that overtook it")
         void recoveredAhead() {
-            var tracker = new NackTracker(10);
-            tracker.onPacket(10, false);
+            var tracker = new NackTracker(NackPolicy.DEFAULT.withMaxRetries(10));
+            tracker.onPacket(10, false, 0L);
             // The RED packet of 13 arrives first and carries 12 as its redundant block
-            tracker.onPacket(12, true);
-            tracker.onPacket(13, false);
+            tracker.onPacket(12, true, 0L);
+            tracker.onPacket(13, false, 0L);
             assertEquals(List.of(11L), due(tracker, 0, 50_000_000L));
-            tracker.onPacket(11, false);
+            tracker.onPacket(11, false, 0L);
             assertEquals(0, tracker.missingCount());
             // Once the media stream passed it, a recovered packet is forgotten: a later gap is tracked in full
-            tracker.onPacket(16, false);
+            tracker.onPacket(16, false, 0L);
             assertEquals(List.of(14L, 15L), due(tracker, 100_000_000L, 50_000_000L));
             assertFalse(tracker.takeKeyFrameNeeded());
         }
@@ -282,12 +282,12 @@ class SessionComponentsTest {
         @Test
         @DisplayName("remembers a bounded number of packets recovered ahead")
         void recoveredAheadBounded() {
-            var tracker = new NackTracker(10);
-            tracker.onPacket(0, false);
+            var tracker = new NackTracker(NackPolicy.DEFAULT.withMaxRetries(10));
+            tracker.onPacket(0, false, 0L);
             for (var sequence = 2; sequence < 5_000; sequence++) {
-                tracker.onPacket(sequence, true);
+                tracker.onPacket(sequence, true, 0L);
             }
-            tracker.onPacket(NackTracker.MAX_MISSING, false);
+            tracker.onPacket(NackTracker.MAX_MISSING, false, 0L);
             assertEquals(List.of(1L), due(tracker, 0, 50_000_000L));
         }
 
@@ -308,16 +308,16 @@ class SessionComponentsTest {
         @Test
         @DisplayName("compacts its full list in place under sustained loss, allocating nothing per missing packet")
         void compactsInPlace() {
-            var tracker = new NackTracker(10);
-            tracker.onPacket(0, false);
+            var tracker = new NackTracker(NackPolicy.DEFAULT.withMaxRetries(10));
+            tracker.onPacket(0, false, 0L);
             // 590 packets stay missing; each step loses one more and recovers the one lost 400 steps before, which
             // leaves a hole in the middle of a list of about 990 that the next append past 1,024 slots compacts
-            tracker.onPacket(591, false);
+            tracker.onPacket(591, false, 0L);
             var highest = 591L;
             var perStep = allocatedPerStep(step -> {
-                tracker.onPacket(highest + 2L * step + 2, false);
+                tracker.onPacket(highest + 2L * step + 2, false, 0L);
                 if (step >= 400) {
-                    tracker.onPacket(highest + 2L * (step - 400) + 1, true);
+                    tracker.onPacket(highest + 2L * (step - 400) + 1, true, 0L);
                 }
             }, 2_000);
             assertEquals(990, tracker.missingCount());
@@ -328,14 +328,14 @@ class SessionComponentsTest {
         @Test
         @DisplayName("checks a gap against the packets recovered ahead without boxing")
         void recoveredAheadAllocation() {
-            var tracker = new NackTracker(10);
-            tracker.onPacket(1_000, false);
+            var tracker = new NackTracker(NackPolicy.DEFAULT.withMaxRetries(10));
+            tracker.onPacket(1_000, false, 0L);
             var perStep = allocatedPerStep(step -> {
                 var base = 1_000L + 3L * step;
                 // RED redundancy brings base + 2 ahead of the media stream, which skips base + 1 and base + 2
-                tracker.onPacket(base + 2, true);
-                tracker.onPacket(base + 3, false);
-                tracker.onPacket(base + 1, true);
+                tracker.onPacket(base + 2, true, 0L);
+                tracker.onPacket(base + 3, false, 0L);
+                tracker.onPacket(base + 1, true, 0L);
             }, 20_000);
             assertEquals(0, tracker.missingCount());
             assertTrue(perStep < 16, perStep + " bytes per step");
@@ -344,9 +344,9 @@ class SessionComponentsTest {
         @Test
         @DisplayName("forgets the packets before a key frame the receiver already has")
         void clearUpTo() {
-            var tracker = new NackTracker(10);
-            tracker.onPacket(10, false);
-            tracker.onPacket(20, false);
+            var tracker = new NackTracker(NackPolicy.DEFAULT.withMaxRetries(10));
+            tracker.onPacket(10, false, 0L);
+            tracker.onPacket(20, false, 0L);
             assertEquals(9, tracker.missingCount());
             tracker.clearUpTo(15);
             assertEquals(List.of(15L, 16L, 17L, 18L, 19L), due(tracker, 0, 50_000_000L));
@@ -359,16 +359,16 @@ class SessionComponentsTest {
         @Test
         @DisplayName("stops asking for a packet more than 10,000 sequence numbers behind the newest")
         void packetAge() {
-            var tracker = new NackTracker(10);
-            tracker.onPacket(0, false);
-            tracker.onPacket(5, false);
+            var tracker = new NackTracker(NackPolicy.DEFAULT.withMaxRetries(10));
+            tracker.onPacket(0, false, 0L);
+            tracker.onPacket(5, false, 0L);
             for (var sequence = 6L; sequence < 2 + NackTracker.MAX_PACKET_AGE; sequence++) {
-                tracker.onPacket(sequence, false);
+                tracker.onPacket(sequence, false, 0L);
             }
             assertEquals(4, tracker.missingCount(), "packet 1 is 10,000 behind");
-            tracker.onPacket(2 + NackTracker.MAX_PACKET_AGE, false);
+            tracker.onPacket(2 + NackTracker.MAX_PACKET_AGE, false, 0L);
             assertEquals(3, tracker.missingCount(), "packet 1 is 10,001 behind");
-            tracker.onPacket(10 + NackTracker.MAX_PACKET_AGE, false);
+            tracker.onPacket(10 + NackTracker.MAX_PACKET_AGE, false, 0L);
             var expected = new ArrayList<Long>();
             for (var sequence = 3L; sequence < 10; sequence++) {
                 expected.add(sequence + NackTracker.MAX_PACKET_AGE);
@@ -383,7 +383,7 @@ class SessionComponentsTest {
             var random = FuzzInputs.random(7);
             for (var round = 0; round < FuzzInputs.iterations(200); round++) {
                 var retries = 1 + random.nextInt(4);
-                var tracker = new NackTracker(retries);
+                var tracker = new NackTracker(NackPolicy.DEFAULT.withMaxRetries(retries));
                 var model = new NackModel(retries);
                 var next = 1_000L;
                 var now = 0L;
@@ -408,7 +408,7 @@ class SessionComponentsTest {
                         sequence = next++;
                         recovered = false;
                     }
-                    assertEquals(model.onPacket(sequence, recovered), tracker.onPacket(sequence, recovered));
+                    assertEquals(model.onPacket(sequence, recovered), tracker.onPacket(sequence, recovered, 0L));
                     if (random.nextInt(3) == 0) {
                         var rtt = random.nextBoolean() ? -1 : random.nextLong(1, 200_000_000L);
                         assertEquals(wire(model.due(now, rtt)), due(tracker, now, rtt));

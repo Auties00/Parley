@@ -10,25 +10,26 @@ import com.github.auties00.parley.rtp.rtcp.RtcpPacket;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.time.InstantSource;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.SplittableRandom;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /// An in-memory network of two endpoints with a shared manual clock: datagrams are queued until the test delivers
 /// them, can be dropped by predicate, and receive buffers are scribbled over after each callback so a receiver that
-/// keeps a buffer beyond its call fails.
+/// keeps a buffer beyond its call fails. Sending is safe from any thread, so a pacer's thread may send while the test
+/// delivers.
 final class TestNetwork {
     static final int OVERHEAD = 16;
 
     final ManualClock clock = new ManualClock();
     final Endpoint left = new Endpoint("left");
     final Endpoint right = new Endpoint("right");
-    private final ArrayDeque<Datagram> queue = new ArrayDeque<>();
+    private final ConcurrentLinkedQueue<Datagram> queue = new ConcurrentLinkedQueue<>();
 
     TestNetwork() {
         left.peer = right;
@@ -185,6 +186,11 @@ final class TestNetwork {
             }
             Arrays.fill(buffer.array(), (byte) 0x5A);
         }
+    }
+
+    /// {@return whether no datagram waits to be delivered}
+    boolean idle() {
+        return queue.isEmpty();
     }
 
     RtpSession.Builder session(Endpoint endpoint, long localSsrc) {

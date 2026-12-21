@@ -27,7 +27,7 @@ class GiveUpAfterRecentKeyFrameRequestTest {
         var net = new TestNetwork();
         var session = net.session(net.right, 20).build();
         var stream = session.createReceiveStream(ReceiveStreamConfig.builder(96, 90_000).ssrc(500)
-                .feedback(Set.of(FeedbackMechanism.NACK, FeedbackMechanism.PLI)).nackMaxRetries(1).build());
+                .feedback(Set.of(FeedbackMechanism.NACK, FeedbackMechanism.PLI)).nackPolicy(NackPolicy.DEFAULT.withMaxRetries(1)).build());
         net.right.rtpReceiver.receive(rtp(1), net.clock.nanos());
         // the application asks for a key frame, which arrives 5 ms later and starts at sequence number 2
         stream.requestKeyFrame();
@@ -53,7 +53,7 @@ class GiveUpAfterRecentKeyFrameRequestTest {
         var net = new TestNetwork();
         var session = net.session(net.right, 20).build();
         var stream = session.createReceiveStream(ReceiveStreamConfig.builder(96, 90_000).ssrc(500)
-                .feedback(Set.of(FeedbackMechanism.NACK, FeedbackMechanism.PLI)).nackMaxRetries(1).build());
+                .feedback(Set.of(FeedbackMechanism.NACK, FeedbackMechanism.PLI)).nackPolicy(NackPolicy.DEFAULT.withMaxRetries(1)).build());
         net.right.rtpReceiver.receive(rtp(1), net.clock.nanos());
         stream.requestKeyFrame();
         net.clock.advanceMillis(5);

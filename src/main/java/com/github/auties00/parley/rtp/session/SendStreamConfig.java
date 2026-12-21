@@ -2,9 +2,7 @@ package com.github.auties00.parley.rtp.session;
 
 import com.github.auties00.parley.rtp.extension.HeaderExtensionMap;
 import com.github.auties00.parley.rtp.extension.HeaderExtensionUris;
-import com.github.auties00.parley.timeout.Timeouts;
 
-import java.time.Duration;
 import java.util.EnumSet;
 import java.util.Map;
 import java.util.Objects;
@@ -38,8 +36,9 @@ import java.util.function.Consumer;
 /// @param feedback       the negotiated feedback mechanisms; without [FeedbackMechanism#NACK] no history is kept
 /// @param red            redundant audio, if negotiated and wanted; exclusive with [FecConfig.Ulpfec]
 /// @param fec            forward error correction, if negotiated and wanted
-/// @param historyLength  how long sent packets stay available for retransmission (`rtx-time`), positive, at most
-///                       one day; the stream keeps them for three round trips of the path instead when that is longer
+/// @param retransmission how the stream keeps sent packets and answers NACKs: the history's length (`rtx-time`) and
+///                       size, the resends of one packet, the retransmission budget; [RetransmissionPolicy#DEFAULT]
+///                       by default
 /// @param keyFrameRequestListener told of every PLI and new FIR the peer sends about the stream, on the transport's
 ///                       RTCP reader thread; it must not block
 /// @param alternatives   the other negotiated payload types the stream may send frames with, keyed by payload type,
@@ -52,7 +51,8 @@ import java.util.function.Consumer;
 public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, OptionalLong rtxSsrc, int payloadType,
                                OptionalInt rtxPayloadType, int clockRate, HeaderExtensionMap extensions,
                                Set<FeedbackMechanism> feedback, Optional<RedConfig> red, Optional<FecConfig> fec,
-                               Duration historyLength, Consumer<? super KeyFrameRequest> keyFrameRequestListener,
+                               RetransmissionPolicy retransmission,
+                               Consumer<? super KeyFrameRequest> keyFrameRequestListener,
                                Map<Integer, Alternative> alternatives, SendTimeStamper stamper) {
     /// Another payload type a stream may send its frames with.
     ///
@@ -70,15 +70,12 @@ public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, Opti
         }
     }
 
-    /// The default history length, the `rtx-time` RFC 4588 suggests for interactive video; like a browser's, the
-    /// history is stretched to three round trips on a path whose round trip is longer than a third of it.
-    public static final Duration DEFAULT_HISTORY_LENGTH = Duration.ofSeconds(1);
-
     /// Validates the fields and copies `feedback`.
     ///
     /// @throws IllegalArgumentException if a field is out of range, only one of `rtxSsrc` and `rtxPayloadType` is
-    ///                                  present, RED and ULPFEC are both configured, `historyLength` is not
-    ///                                  positive, an alternative is the media payload type, `mid` is empty while
+    ///                                  present, RED and ULPFEC are both configured, a custom FEC scheme repairs on
+    ///                                  the media or RTX SSRC, an alternative is the media payload type, `mid` is
+    ///                                  empty while
     ///                                  the MID extension is negotiated, or a stamper is given while the extensions
     ///                                  name no stamped URI, do not negotiate it, or carry a constant extension
     ///                                  ([HeaderExtensionMap#withConstantExtension(java.nio.ByteBuffer)]), which
@@ -103,11 +100,11 @@ public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, Opti
         if (red.isPresent() && fec.isPresent() && fec.get() instanceof FecConfig.Ulpfec) {
             throw new IllegalArgumentException("RED audio and ULPFEC cannot be combined");
         }
-        Objects.requireNonNull(historyLength, "historyLength cannot be null");
-        if (historyLength.isNegative() || historyLength.isZero()) {
-            throw new IllegalArgumentException("historyLength must be positive: " + historyLength);
+        if (fec.isPresent() && fec.get() instanceof FecConfig.Custom custom
+                && (custom.ssrc() == ssrc || rtxSsrc.isPresent() && custom.ssrc() == rtxSsrc.getAsLong())) {
+            throw new IllegalArgumentException("a custom FEC scheme repairs on an SSRC of its own: " + custom.ssrc());
         }
-        Timeouts.checkSetting(historyLength, "historyLength");
+        Objects.requireNonNull(retransmission, "retransmission cannot be null");
         Objects.requireNonNull(keyFrameRequestListener, "keyFrameRequestListener cannot be null");
         alternatives = Map.copyOf(alternatives);
         alternatives.keySet().forEach(value -> SessionChecks.payloadType(value, "alternative payload type"));
@@ -145,11 +142,14 @@ public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, Opti
     SendStreamConfig withReplacedSsrc(long oldSsrc, long newSsrc) {
         var media = ssrc == oldSsrc ? newSsrc : ssrc;
         var rtx = rtxSsrc.isPresent() && rtxSsrc.getAsLong() == oldSsrc ? OptionalLong.of(newSsrc) : rtxSsrc;
-        var repair = fec.map(value -> value instanceof FecConfig.Flexfec flexfec && flexfec.ssrc() == oldSsrc
-                ? new FecConfig.Flexfec(flexfec.payloadType(), newSsrc, flexfec.draft03(),
-                flexfec.protectionPercent(), flexfec.scheme()) : value);
+        var repair = fec.map(value -> switch (value) {
+            case FecConfig.Flexfec flexfec when flexfec.ssrc() == oldSsrc -> new FecConfig.Flexfec(
+                    flexfec.payloadType(), newSsrc, flexfec.draft03(), flexfec.protectionPercent(), flexfec.scheme());
+            case FecConfig.Custom custom when custom.ssrc() == oldSsrc -> custom.withSsrc(newSsrc);
+            default -> value;
+        });
         return new SendStreamConfig(mid, rid, media, rtx, payloadType, rtxPayloadType, clockRate, extensions, feedback,
-                red, repair, historyLength, keyFrameRequestListener, alternatives, stamper);
+                red, repair, retransmission, keyFrameRequestListener, alternatives, stamper);
     }
 
     /// {@return a builder with the required fields set and the rest empty or default}
@@ -185,7 +185,7 @@ public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, Opti
         private Set<FeedbackMechanism> feedback = Set.of();
         private Optional<RedConfig> red = Optional.empty();
         private Optional<FecConfig> fec = Optional.empty();
-        private Duration historyLength = DEFAULT_HISTORY_LENGTH;
+        private RetransmissionPolicy retransmission = RetransmissionPolicy.DEFAULT;
         private Consumer<? super KeyFrameRequest> keyFrameRequestListener = _ -> {
         };
         private final Map<Integer, Alternative> alternatives = new java.util.LinkedHashMap<>();
@@ -254,13 +254,12 @@ public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, Opti
             return this;
         }
 
-        /// Sets the retransmission history length, the shortest time sent packets are kept for; a path whose three
-        /// round trips last longer keeps them that long instead.
+        /// Sets how the stream keeps sent packets and answers NACKs.
         ///
-        /// @param historyLength the history length
+        /// @param retransmission the policy
         /// @return this builder
-        public Builder historyLength(Duration historyLength) {
-            this.historyLength = Objects.requireNonNull(historyLength, "historyLength cannot be null");
+        public Builder retransmission(RetransmissionPolicy retransmission) {
+            this.retransmission = Objects.requireNonNull(retransmission, "retransmission cannot be null");
             return this;
         }
 
@@ -311,7 +310,7 @@ public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, Opti
         /// @throws IllegalArgumentException if the fields are inconsistent, as [SendStreamConfig] checks
         public SendStreamConfig build() {
             return new SendStreamConfig(mid, rid, ssrc, rtxSsrc, payloadType, rtxPayloadType, clockRate, extensions,
-                    feedback, red, fec, historyLength, keyFrameRequestListener, alternatives, stamper);
+                    feedback, red, fec, retransmission, keyFrameRequestListener, alternatives, stamper);
         }
     }
 }

@@ -20,6 +20,10 @@
 ///   application's own to each report.
 /// - [FrameTransform] changes the media bytes in place within declared room, on whole frames or on each payload, as
 ///   end-to-end encryption does.
+/// - Loss recovery is tuned by policy records: [NackPolicy] (how a receive stream asks for missing packets),
+///   [KeyFrameEscalationPolicy] (when it asks for a key frame instead) and [RetransmissionPolicy] (how a send stream
+///   keeps and resends packets). A [FecScheme] of the application's own ([FecConfig.Custom]) protects a stream on a
+///   repair SSRC of its own, and a [RedundancySelector] chooses which earlier frames a RED packet repeats.
 ///
 /// Nothing here needs SDP: streams bind by SSRC alone ([ReceiveStreamConfig#bySsrc(long, int, int)],
 /// [SendStreamConfig#bySsrc(long, int, int)]), and a session runs over any `RtpTransport`, the application's own

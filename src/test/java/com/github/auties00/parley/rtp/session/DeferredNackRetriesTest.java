@@ -36,7 +36,7 @@ class DeferredNackRetriesTest {
     void retriesSpentOnlyWhenSent() {
         var net = new TestNetwork();
         var session = net.session(net.right, 20).extensions(EXTENSIONS).rtcp(FULL).build();
-        session.createReceiveStream(videoReceiver().nackMaxRetries(3)
+        session.createReceiveStream(videoReceiver().nackPolicy(NackPolicy.DEFAULT.withMaxRetries(3))
                 .feedback(Set.of(FeedbackMechanism.NACK, FeedbackMechanism.PLI)).build());
         var receiver = net.right.rtpReceiver;
         for (var sequence = 0; sequence < 5; sequence++) {

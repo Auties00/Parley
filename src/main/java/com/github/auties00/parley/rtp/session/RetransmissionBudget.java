@@ -1,8 +1,9 @@
 package com.github.auties00.parley.rtp.session;
 
-/// Bounds the bytes a send stream retransmits in answer to NACKs by the bytes of media it sent over a window as long
-/// as its history (at least [#MIN_WINDOW_NANOS], and as long as the longest the round trip stretched the history to),
-/// so NACKs can at most double the stream's rate over that window and the copies they cost are bounded by it.
+/// Bounds the bytes a send stream retransmits in answer to NACKs by a share of the bytes of media it sent over a
+/// window as long as its history (at least [#MIN_WINDOW_NANOS], and as long as the longest the round trip stretched
+/// the history to), the [RetransmissionPolicy#budgetPercent()], so NACKs can at most double the stream's rate over
+/// that window by default and the copies they cost are bounded by it.
 ///
 /// One generic NACK names thousands of sequence numbers and the peer may repeat it every few milliseconds; served
 /// without a bound, each would copy every packet still in the history and queue it ahead of new media, pushing the
@@ -30,6 +31,8 @@ final class RetransmissionBudget {
     /// The length of one bucket: the history spans at most `BUCKETS - 1` of them, so the oldest packet it keeps is
     /// still in a counted bucket.
     private long bucketNanos;
+    /// The bytes that may be resent, in percent of the media bytes; changed by [#setPercent(int)].
+    private int percent;
 
     private final long[] media = new long[BUCKETS];
     private final long[] resent = new long[BUCKETS];
@@ -42,7 +45,17 @@ final class RetransmissionBudget {
     ///
     /// @param historyNanos how long the history keeps a sent packet, positive
     RetransmissionBudget(long historyNanos) {
+        this(historyNanos, RetransmissionPolicy.DEFAULT_BUDGET_PERCENT);
+    }
+
+    /// Creates a budget for a stream whose history keeps packets for `historyNanos`, letting `percent` percent of
+    /// the media bytes be resent.
+    ///
+    /// @param historyNanos how long the history keeps a sent packet, positive
+    /// @param percent      the bytes that may be resent, in percent of the media bytes, `0..10000`
+    RetransmissionBudget(long historyNanos, int percent) {
         this.bucketNanos = bucketLength(historyNanos);
+        this.percent = percent;
     }
 
     /// {@return the bucket length of a window covering a history that keeps packets for `historyNanos`}
@@ -68,6 +81,12 @@ final class RetransmissionBudget {
         absorb(previousMedia, previousResent, previousNewest, previousLength);
     }
 
+    /// Changes the bytes that may be resent from now on, in percent of the media bytes counted in the window,
+    /// `0..10000`; the bytes already resent stay charged.
+    void setPercent(int newPercent) {
+        percent = newPercent;
+    }
+
     /// Counts media bytes that left.
     void onMedia(int bytes, long nowNanos) {
         var slot = advance(nowNanos);
@@ -80,7 +99,8 @@ final class RetransmissionBudget {
     /// @return whether it fits, in which case it is charged; a retransmission that does not fit is not charged
     boolean tryRetransmit(int bytes, long nowNanos) {
         var slot = advance(nowNanos);
-        if (resentTotal + bytes > mediaTotal) {
+        var allowed = percent == 100 ? mediaTotal : mediaTotal * percent / 100;
+        if (resentTotal + bytes > allowed) {
             return false;
         }
         resent[slot] += bytes;

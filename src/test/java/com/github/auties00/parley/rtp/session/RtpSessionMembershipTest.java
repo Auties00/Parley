@@ -608,16 +608,27 @@ class RtpSessionMembershipTest {
     }
 
     @Test
-    @DisplayName("gives a primitive observer the values the record carries, and absent extensions as the sentinel")
+    @DisplayName("gives a primitive observer the values the record carries, absent extensions as the sentinel, and the "
+            + "element of the extension it names")
     void primitiveArrivalValues() throws Exception {
         var net = new TestNetwork();
         var records = new ArrayList<PacketArrival>();
         var primitives = new ArrayList<long[]>();
         final class Both implements Consumer<PacketArrival>, PacketArrivalSink {
             @Override
-            public void onArrival(long ssrc, int sequence, int sizeBytes, int transportSequence, int absSendTime,
+            public void onArrival(long ssrc, int payloadType, int sequence, int sizeBytes, int transportSequence,
+                                  int absSendTime, long rtpTimestamp, ByteBuffer buffer, long element,
                                   long arrivalNanos) {
-                primitives.add(new long[]{ssrc, sequence, sizeBytes, transportSequence, absSendTime, arrivalNanos});
+                var offset = (int) (element >>> 32);
+                var length = (int) element;
+                var first = element == 0 ? -1 : buffer.get(offset) & 0xFF;
+                primitives.add(new long[]{ssrc, payloadType, sequence, sizeBytes, transportSequence, absSendTime,
+                        rtpTimestamp, length, first, arrivalNanos});
+            }
+
+            @Override
+            public java.net.URI extensionUri() {
+                return com.github.auties00.parley.rtp.extension.HeaderExtensionUris.MID;
             }
 
             @Override
@@ -629,7 +640,8 @@ class RtpSessionMembershipTest {
         var plainNet = new TestNetwork();
         plainNet.session(plainNet.left, 10).extensions(EXTENSIONS).arrivalObserver(records::add).build();
         var carrying = RtpPacketWriter.into(ByteBuffer.allocate(256)).payloadType(96).sequence(9).timestamp(3000)
-                .ssrc(4321).extension(4, ByteBuffer.wrap(new byte[]{0x12, 0x34}))
+                .ssrc(4321).extension(1, ByteBuffer.wrap(new byte[]{'a', 'b'}))
+                .extension(4, ByteBuffer.wrap(new byte[]{0x12, 0x34}))
                 .extension(5, ByteBuffer.wrap(new byte[]{1, 2, 3})).payload(ByteBuffer.wrap(new byte[100])).finish();
         var length = carrying.remaining();
         net.left.rtpReceiver.receive(carrying.duplicate(), 1000);
@@ -640,11 +652,11 @@ class RtpSessionMembershipTest {
         net.left.rtpReceiver.receive(bare.duplicate(), 2000);
         plainNet.left.rtpReceiver.receive(bare.duplicate(), 2000);
         assertEquals(2, primitives.size());
-        assertArrayEquals(new long[]{4321, 9, length, 0x1234, 0x010203, 1000}, primitives.get(0));
-        assertArrayEquals(new long[]{4321, 10, bareLength, -1, -1, 2000}, primitives.get(1));
-        assertEquals(List.of(new PacketArrival(4321, 9, length, OptionalInt.of(0x1234),
-                OptionalInt.of(0x010203), 1000), new PacketArrival(4321, 10, bareLength,
-                OptionalInt.empty(), OptionalInt.empty(), 2000)), records);
+        assertArrayEquals(new long[]{4321, 96, 9, length, 0x1234, 0x010203, 3000, 2, 'a', 1000}, primitives.get(0));
+        assertArrayEquals(new long[]{4321, 96, 10, bareLength, -1, -1, 6000, 0, -1, 2000}, primitives.get(1));
+        assertEquals(List.of(new PacketArrival(4321, 96, 9, length, OptionalInt.of(0x1234),
+                OptionalInt.of(0x010203), 3000, 1000), new PacketArrival(4321, 96, 10, bareLength,
+                OptionalInt.empty(), OptionalInt.empty(), 6000, 2000)), records);
     }
 
     @Test
@@ -675,7 +687,8 @@ class RtpSessionMembershipTest {
         }
 
         @Override
-        public void onArrival(long ssrc, int sequence, int sizeBytes, int transportSequence, int absSendTime,
+        public void onArrival(long ssrc, int payloadType, int sequence, int sizeBytes, int transportSequence,
+                              int absSendTime, long rtpTimestamp, ByteBuffer buffer, long element,
                               long arrivalNanos) {
             arrivals[0] += transportSequence;
             arrivals[1] += absSendTime;

@@ -31,8 +31,8 @@ import java.util.OptionalLong;
 /// @param fecPacketsDiscarded          the FEC packets among `fecPacketsReceived` whose payload no recovery used: every
 ///                                     packet they protect had arrived or been recovered, they arrived too late or
 ///                                     were malformed, or the packet they rebuilt was dropped; it never decreases
-/// @param fecSsrc                      the SSRC FEC travels on when it has its own (FlexFEC); empty for ULPFEC, which
-///                                     shares the media SSRC
+/// @param fecSsrc                      the SSRC FEC travels on when it has its own (FlexFEC, a custom scheme);
+///                                     empty for ULPFEC, which shares the media SSRC
 /// @param packetsRecovered             the media packets rebuilt from FEC or RED redundancy
 /// @param nackCount                    the NACK messages sent
 /// @param pliCount                     the PLI messages sent

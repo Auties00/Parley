@@ -4,8 +4,8 @@ import com.github.auties00.parley.rtp.fec.FecDecoder;
 
 import java.util.Objects;
 
-/// Forward error correction for a video stream: ULPFEC carried in RED on the media SSRC, as browsers send it, or
-/// FlexFEC on its own SSRC.
+/// Forward error correction for a stream: ULPFEC carried in RED on the media SSRC, as browsers send it, FlexFEC on
+/// its own SSRC, or a scheme of the application's own on its own SSRC ([Custom]).
 ///
 /// ULPFEC masks are chosen per frame from the loss pattern the peer's NACKs show: masks against random loss
 /// (each media packet protected by two FEC packets where the rate allows) while losses come one at a time, and
@@ -80,6 +80,40 @@ public sealed interface FecConfig {
         ///                                  [FlexfecScheme.Mask]
         public Flexfec withScheme(FlexfecScheme scheme) {
             return new Flexfec(payloadType, ssrc, draft03, protectionPercent, scheme);
+        }
+    }
+
+    /// A scheme of the application's own ([FecScheme]) on a repair SSRC of its own, with its own payload type and
+    /// sequence numbers, which no SDP negotiates: both ends configure the same scheme, SSRC and payload type through
+    /// their own signaling.
+    ///
+    /// A send stream sends the scheme's repair payloads at the end of each frame; a receive stream routes the
+    /// packets of the SSRC, and those of the payload type on another SSRC than the media one, to the scheme's
+    /// decoder. Reception statistics count the repair packets as FEC packets.
+    ///
+    /// @apiNote Experimental in 0.x.
+    /// @param payloadType       the payload type of the repair packets, `0..127`
+    /// @param ssrc              the repair SSRC, an unsigned 32-bit value, neither the media nor the RTX SSRC
+    /// @param protectionPercent the protection rate handed to the scheme's encoder, `0..100`; a receive stream
+    ///                          ignores it
+    /// @param scheme            the scheme
+    record Custom(int payloadType, long ssrc, int protectionPercent, FecScheme scheme) implements FecConfig {
+        /// Validates the ranges.
+        ///
+        /// @throws IllegalArgumentException if a field is out of range
+        public Custom {
+            SessionChecks.payloadType(payloadType, "payloadType");
+            SessionChecks.ssrc(ssrc, "ssrc");
+            SessionChecks.percent(protectionPercent);
+            Objects.requireNonNull(scheme, "scheme cannot be null");
+        }
+
+        /// {@return a copy on another repair SSRC}
+        ///
+        /// @param ssrc the repair SSRC
+        /// @throws IllegalArgumentException if `ssrc` is not an unsigned 32-bit value
+        public Custom withSsrc(long ssrc) {
+            return new Custom(payloadType, ssrc, protectionPercent, scheme);
         }
     }
 

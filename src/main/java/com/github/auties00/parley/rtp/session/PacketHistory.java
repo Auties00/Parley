@@ -11,8 +11,8 @@ import java.util.Optional;
 /// The packets a send stream sent recently, kept so NACKs can be served, by sequence number.
 ///
 /// Entries leave when older than the history length, stretched to [#ROUND_TRIPS_KEPT] round trips of the path
-/// when that is longer, or when more than [#MAX_PACKETS] are kept. Not thread-safe: the owning stream serializes
-/// access.
+/// when that is longer, or when more than the configured bound (at most [#MAX_PACKETS]) are kept. Not thread-safe:
+/// the owning stream serializes access.
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc4588.html RFC 4588: RTP Retransmission Payload Format
 /// @spec https://www.rfc-editor.org/rfc/rfc4585.html RFC 4585: Extended RTP Profile for Real-time Transport Control Protocol (RTCP)-Based Feedback (RTP/AVPF)
@@ -32,8 +32,12 @@ final class PacketHistory {
     /// keep packets, and the retransmission budget's window, for hours.
     static final long MAX_ROUND_TRIP_AGE_NANOS = 60_000_000_000L;
 
-    /// The configured history length.
-    private final long maxAgeNanos;
+    /// The configured history length; changed by [#setMaxAge(long)].
+    private long maxAgeNanos;
+    /// How long the round trip last stretched the history to, or `0` before a round trip was measured.
+    private long roundTripAgeNanos;
+    /// The most packets kept, at most [#MAX_PACKETS]; changed by [#setMaxPackets(int)].
+    private int maxPackets;
     /// How long packets are kept: [#maxAgeNanos], or [#ROUND_TRIPS_KEPT] round trips when longer.
     private long ageNanos;
     /// The kept packets by `sequence & (slots.length - 1)`; an empty slot is `null`.
@@ -99,8 +103,16 @@ final class PacketHistory {
     }
 
     PacketHistory(long maxAgeNanos) {
+        this(maxAgeNanos, MAX_PACKETS);
+    }
+
+    /// Creates a history keeping packets for `maxAgeNanos`, at most `maxPackets` of them.
+    ///
+    /// @param maxPackets the most packets kept, `1..`[#MAX_PACKETS]
+    PacketHistory(long maxAgeNanos, int maxPackets) {
         this.maxAgeNanos = maxAgeNanos;
         this.ageNanos = maxAgeNanos;
+        this.maxPackets = maxPackets;
     }
 
     /// Keeps packets for the longer of the configured length and [#ROUND_TRIPS_KEPT] times a round trip the stream's
@@ -109,10 +121,31 @@ final class PacketHistory {
     /// @return how long packets are kept from now on, in nanoseconds
     long followRoundTrip(long rttNanos) {
         if (rttNanos >= 0) {
-            var stretched = Math.min(rttNanos, MAX_ROUND_TRIP_AGE_NANOS / ROUND_TRIPS_KEPT) * ROUND_TRIPS_KEPT;
-            ageNanos = Math.max(maxAgeNanos, stretched);
+            roundTripAgeNanos = Math.min(rttNanos, MAX_ROUND_TRIP_AGE_NANOS / ROUND_TRIPS_KEPT) * ROUND_TRIPS_KEPT;
+            ageNanos = Math.max(maxAgeNanos, roundTripAgeNanos);
         }
         return ageNanos;
+    }
+
+    /// Changes the configured history length; the round trip still stretches it, and packets older than the new
+    /// length leave at the next store.
+    ///
+    /// @param newMaxAgeNanos the history length, positive
+    /// @return how long packets are kept from now on, in nanoseconds
+    long setMaxAge(long newMaxAgeNanos) {
+        maxAgeNanos = newMaxAgeNanos;
+        ageNanos = Math.max(maxAgeNanos, roundTripAgeNanos);
+        return ageNanos;
+    }
+
+    /// Changes the most packets kept, dropping the oldest ones at once while more are kept.
+    ///
+    /// @param newMaxPackets the most packets kept, `1..`[#MAX_PACKETS]
+    void setMaxPackets(int newMaxPackets) {
+        maxPackets = newMaxPackets;
+        while (live > maxPackets) {
+            dropOldest();
+        }
     }
 
     /// {@return how long packets are kept, in nanoseconds: the configured length, or the round trip's stretch of it}
@@ -134,6 +167,7 @@ final class PacketHistory {
     /// round trip `previous` followed. `previous` is no longer used afterwards.
     void takeOver(PacketHistory previous) {
         if (previous.ageNanos > previous.maxAgeNanos) {
+            roundTripAgeNanos = previous.roundTripAgeNanos;
             ageNanos = Math.max(maxAgeNanos, previous.ageNanos);
         }
         for (var entry : previous.order) {
@@ -158,7 +192,7 @@ final class PacketHistory {
         slots[sequence & (slots.length - 1)] = entry;
         order.addLast(entry);
         live++;
-        while (live > MAX_PACKETS) {
+        while (live > maxPackets) {
             dropOldest();
         }
     }

@@ -30,7 +30,8 @@ public class ArrivalObserverBenchmark {
     /// The observer of `primitive`.
     final class PrimitiveObserver implements Consumer<PacketArrival>, PacketArrivalSink {
         @Override
-        public void onArrival(long ssrc, int sequence, int sizeBytes, int transportSequence, int absSendTime,
+        public void onArrival(long ssrc, int payloadType, int sequence, int sizeBytes, int transportSequence,
+                              int absSendTime, long rtpTimestamp, java.nio.ByteBuffer buffer, long element,
                               long arrivalNanos) {
             arrivals += transportSequence + absSendTime + sizeBytes;
         }

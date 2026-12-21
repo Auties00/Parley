@@ -422,7 +422,7 @@ class RtpSessionTest {
             var net = new TestNetwork();
             var session = net.session(net.left, 10).extensions(EXTENSIONS).build();
             var stream = session.createSendStream(video().rtx(RTX_SSRC, 97)
-                    .feedback(Set.of(FeedbackMechanism.NACK)).historyLength(Duration.ofSeconds(3)).build());
+                    .feedback(Set.of(FeedbackMechanism.NACK)).retransmission(RetransmissionPolicy.DEFAULT.withHistoryLength(Duration.ofSeconds(3))).build());
             // A 120-packet key frame, then 1.5 s of silence, as a static screen share sends
             var sequences = new ArrayList<Integer>();
             for (var i = 0; i < 120; i++) {
@@ -462,7 +462,7 @@ class RtpSessionTest {
             var stream = pair.left.createSendStream(video().rtx(RTX_SSRC, 97)
                     .feedback(Set.of(FeedbackMechanism.NACK, FeedbackMechanism.PLI))
                     .keyFrameRequestListener(requests::add).build());
-            pair.receive(videoReceiver().rtxPayloadType(97, 96).nackMaxRetries(3)
+            pair.receive(videoReceiver().rtxPayloadType(97, 96).nackPolicy(NackPolicy.DEFAULT.withMaxRetries(3))
                     .feedback(Set.of(FeedbackMechanism.NACK, FeedbackMechanism.PLI)).build());
             pair.net.left.dropRtp = packet -> packet.ssrc() == RTX_SSRC || valueOf(packet) == 1;
             for (var i = 0; i < 3; i++) {
@@ -488,7 +488,7 @@ class RtpSessionTest {
             var stream = pair.left.createSendStream(video().rtx(RTX_SSRC, 97)
                     .feedback(Set.of(FeedbackMechanism.NACK, FeedbackMechanism.PLI))
                     .keyFrameRequestListener(requests::add).build());
-            var rx = pair.receive(videoReceiver().rtxPayloadType(97, 96).nackMaxRetries(3)
+            var rx = pair.receive(videoReceiver().rtxPayloadType(97, 96).nackPolicy(NackPolicy.DEFAULT.withMaxRetries(3))
                     .feedback(Set.of(FeedbackMechanism.NACK, FeedbackMechanism.PLI)).build());
             pair.net.left.dropRtp = packet -> packet.ssrc() == RTX_SSRC || valueOf(packet) == 1;
             for (var i = 0; i < 3; i++) {

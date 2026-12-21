@@ -1,6 +1,9 @@
 package com.github.auties00.parley.rtp.session;
 
 import com.github.auties00.parley.bytes.PacketArrivalSink;
+import com.github.auties00.parley.cc.CongestionConfig;
+import com.github.auties00.parley.cc.CongestionController;
+import com.github.auties00.parley.cc.CongestionControllerFactory;
 import com.github.auties00.parley.diagnostics.ContextLogger;
 import com.github.auties00.parley.diagnostics.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
@@ -36,6 +39,7 @@ import com.github.auties00.parley.transport.RtpTransport;
 
 import java.io.IOException;
 import java.lang.System.Logger.Level;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -60,6 +64,7 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
+import java.util.function.UnaryOperator;
 import java.util.random.RandomGenerator;
 
 /// The RTP session of one BUNDLE group: every RTP and RTCP packet that crosses one [RtpTransport].
@@ -146,6 +151,24 @@ import java.util.random.RandomGenerator;
 /// transport-wide feedback, RFC 8888 feedback, REMB and reception report. Transport-wide feedback that names no
 /// packet this session could have sent is dropped and counted before it reaches the observer. On the receive side
 /// every packet's arrival is reported to the arrival observer, from which feedback is generated.
+///
+/// A [com.github.auties00.parley.cc.CongestionController] is both: given to
+/// [Builder#congestionController(com.github.auties00.parley.cc.CongestionController)], or created by the session from a
+/// [com.github.auties00.parley.cc.CongestionControllerFactory], it is the scheduler, through its pacer, and the
+/// observer, whether it is the built-in estimator or a
+/// [com.github.auties00.parley.cc.CustomCongestionController].
+///
+/// # Reconfiguration
+///
+/// A running call is retuned without rebuilding it, from any thread and while packets flow, as a deployment whose
+/// server pushes new settings mid-call does: [#reconfigureRtcp(UnaryOperator)] changes the RTCP timing and grouping,
+/// [RtpSendStream#reconfigure(UnaryOperator)] and [RtpReceiveStream#reconfigure(UnaryOperator)] the loss repair of
+/// one stream. Each applies its change atomically, under the session's lock, so a report, a packet or a timer sees
+/// either the old settings or the new ones, never a mix, and each documents which of its settings are fixed for
+/// the life of what it configures (those the peers negotiated, or the stream's identity) and rejects a change to
+/// them with nothing changed. A congestion controller that implements
+/// [com.github.auties00.parley.cc.CongestionController#reconfigure(UnaryOperator)] is retuned the same way, through
+/// [#congestionController()].
 ///
 /// # Threading
 ///
@@ -268,6 +291,10 @@ public final class RtpSession implements AutoCloseable {
     private final InstantSource wallClock;
     private final OutgoingPacketScheduler scheduler;
     private final TransportFeedbackObserver feedbackObserver;
+    /// The congestion controller the session sends through, or `null` for none.
+    private final CongestionController congestionController;
+    /// Whether the session created [#congestionController] from a factory, and so closes it.
+    private final boolean ownsCongestionController;
     /// The arrival observer as the receive path calls it, or `null` for none: the observer itself when it takes
     /// arrivals as primitives, else an adapter that builds the [PacketArrival] it takes.
     private final PacketArrivalSink arrivalSink;
@@ -278,14 +305,15 @@ public final class RtpSession implements AutoCloseable {
     private final long feedbackSenderSsrc;
     /// Whether a collision moves the local stream to a new SSRC, as [CollisionPolicy#rfc3550()] does.
     private final boolean renumberOnCollision;
-    private final RtcpConfig rtcpConfig;
+    /// The RTCP settings in force, replaced whole by [#reconfigureRtcp(UnaryOperator)] under [#lock].
+    private volatile RtcpConfig rtcpConfig;
     /// The decoders of the RTCP packets the session receives that Parley does not model.
     private final RtcpCodecRegistry rtcpCodecs;
     /// Whether each regular report leaves as one compound packet per local source
-    /// ([RtcpCompoundPolicy.Grouping#SOURCE]).
-    private final boolean compoundPerSource;
-    /// Whether the feedback the session generates leaves standalone, one entry per packet.
-    private final boolean standaloneFeedback;
+    /// ([RtcpCompoundPolicy.Grouping#SOURCE]); follows [#rtcpConfig].
+    private volatile boolean compoundPerSource;
+    /// Whether the feedback the session generates leaves standalone, one entry per packet; follows [#rtcpConfig].
+    private volatile boolean standaloneFeedback;
     /// The contributors of every regular report, in the order the builder added them.
     private final RtcpReportContributor[] contributors;
     /// Whether the contributor at the same index of [#contributors] sends its packets standalone.
@@ -332,9 +360,12 @@ public final class RtpSession implements AutoCloseable {
     /// while none is routed; replaced whole under the lock and read without it on every received packet.
     private volatile PacketReceiver[] rawRoutes;
     /// The ids the arrival observer reads, written with [#extensions] and read without the lock on every received
-    /// packet: the transport-wide sequence number's in bits 8 to 15 and the absolute send time's in bits 0 to 7,
-    /// `0` for an extension not negotiated.
+    /// packet: the id of the observer's own extension ([PacketArrivalSink#extensionUri()]) in bits 16 to 23, the
+    /// transport-wide sequence number's in bits 8 to 15 and the absolute send time's in bits 0 to 7, `0` for an
+    /// extension not negotiated.
     private volatile int arrivalIds;
+    /// The URI of the header extension the arrival observer reads besides the ones of [#arrivalIds], or `null`.
+    private final URI arrivalExtension;
     private RtpDemuxer<RtpReceiveStream> demuxer;
     private final RtcpScheduler rtcpScheduler;
     /// Whether a compound packet led by a report has gone out: reduced-size RTCP waits for it (RFC 5506 section 4).
@@ -390,9 +421,13 @@ public final class RtpSession implements AutoCloseable {
         this.clock = builder.clock != null ? builder.clock : runtime != null ? runtime.clock() : MonotonicClock.system();
         this.wallClock = builder.wallClock != null ? builder.wallClock
                 : runtime != null ? runtime.wallClock() : InstantSource.system();
-        this.scheduler = builder.scheduler;
-        this.feedbackObserver = builder.feedbackObserver;
+        if ((builder.congestionController != null || builder.congestionFactory != null)
+                && (builder.scheduler != OutgoingPacketScheduler.immediate() || builder.feedbackObserver != null)) {
+            throw new IllegalStateException("a congestion controller is the session's scheduler and feedback "
+                    + "observer, so neither can be set beside it");
+        }
         this.arrivalSink = arrivalSinkOf(builder.arrivalObserver);
+        this.arrivalExtension = arrivalSink == null ? null : arrivalSink.extensionUri();
         this.unsignaledStreamListener = builder.unsignaledStreamListener;
         this.rtcpListener = builder.rtcpListener;
         this.ssrcChangedListener = builder.ssrcChangedListener;
@@ -420,6 +455,22 @@ public final class RtpSession implements AutoCloseable {
             initialSsrc = random.nextLong(1, 1L << 32);
         }
         this.localSsrc = initialSsrc;
+        var controller = builder.congestionController;
+        if (builder.congestionFactory != null) {
+            var config = builder.congestionConfig;
+            if (config.clock() == MonotonicClock.system()) {
+                config = config.withClock(clock);
+            }
+            if (runtime != null) {
+                config = config.withRuntime(runtime);
+            }
+            controller = Objects.requireNonNull(builder.congestionFactory.create(config),
+                    "the congestion controller factory returned null");
+        }
+        this.congestionController = controller;
+        this.ownsCongestionController = builder.congestionFactory != null;
+        this.scheduler = controller != null ? controller.pacer() : builder.scheduler;
+        this.feedbackObserver = controller != null ? controller : builder.feedbackObserver;
         this.extensions = builder.extensions;
         this.receiveLayout = extensions.layout();
         this.arrivalIds = arrivalIdsOf(extensions);
@@ -429,7 +480,14 @@ public final class RtpSession implements AutoCloseable {
         var timerThreads = builder.threadFactory != null
                 ? ParleyRuntime.roleThreads(builder.threadFactory, ParleyThreadRole.TIMER)
                 : runtime != null ? runtime.threads(ParleyThreadRole.TIMER) : DEFAULT_THREAD_FACTORY;
-        this.timerThread = builder.manualTimers ? null : logContext.newThread(timerThreads, this::runTimers);
+        try {
+            this.timerThread = builder.manualTimers ? null : logContext.newThread(timerThreads, this::runTimers);
+        } catch (RuntimeException exception) {
+            if (ownsCongestionController) {
+                congestionController.close();
+            }
+            throw exception;
+        }
         transport.setRtpReceiver(this::onRtp);
         transport.setRtcpReceiver(this::onRtcp);
         scheduler.setPaddingSource(this::sendPadding);
@@ -989,6 +1047,52 @@ public final class RtpSession implements AutoCloseable {
         }
     }
 
+    /// {@return the RTCP settings in force, which [#reconfigureRtcp(UnaryOperator)] changes}
+    public RtcpConfig rtcpConfig() {
+        return rtcpConfig;
+    }
+
+    /// Changes the RTCP settings of the running session: applies `update` to the settings in force and installs the
+    /// result at once, as one change.
+    ///
+    /// The extended reports, the minimum interval, the `trr-int`, the session bandwidth, the [RtcpIntervalPolicy]
+    /// and the [RtcpCompoundPolicy] may change; whether the profile is AVPF and whether reduced-size RTCP was
+    /// negotiated are fixed, since the peer agreed to them. The next regular report is rescheduled at once from the
+    /// previous one under the new interval (immediately when that time has passed), and the timer wakes for it;
+    /// feedback waiting for a report and the size average carry over. Calls from several threads are applied one
+    /// after the other, each to the settings the previous one installed.
+    ///
+    /// @param update computes the new settings from the ones in force; called once, holding the session's lock, so
+    ///               it must be quick and must not call back into the session
+    /// @return the settings installed
+    /// @throws IllegalArgumentException if the new settings change whether the profile is AVPF or reduced-size RTCP
+    ///                                  was negotiated; nothing changes then
+    /// @spec https://www.rfc-editor.org/rfc/rfc3550.html#section-6.3 RFC 3550 section 6.3: RTCP Transmission Interval
+    public RtcpConfig reconfigureRtcp(UnaryOperator<RtcpConfig> update) {
+        Objects.requireNonNull(update, "update cannot be null");
+        RtcpConfig next;
+        lock.lock();
+        try {
+            var current = rtcpConfig;
+            next = Objects.requireNonNull(update.apply(current), "update returned null");
+            if (next.avpf() != current.avpf()) {
+                throw new IllegalArgumentException("whether the profile is AVPF is negotiated and fixed");
+            }
+            if (next.reducedSize() != current.reducedSize()) {
+                throw new IllegalArgumentException("whether reduced-size RTCP is used is negotiated and fixed");
+            }
+            rtcpConfig = next;
+            compoundPerSource = next.compoundPolicy().grouping() == RtcpCompoundPolicy.Grouping.SOURCE;
+            standaloneFeedback = next.compoundPolicy().standaloneFeedback();
+            var now = clock.nanos();
+            rtcpScheduler.reconfigure(next, now, members(now), senders(now), weSent(now));
+        } finally {
+            lock.unlock();
+        }
+        wakeTimer();
+        return next;
+    }
+
     /// Sends RTCP packets now, such as feedback generated outside the session.
     ///
     /// Packets that start with a sender or receiver report, any packets when reduced-size RTCP was negotiated and a
@@ -1208,7 +1312,16 @@ public final class RtpSession implements AutoCloseable {
                 LOGGER.log(Level.DEBUG, "could not send the closing BYE", exception);
             }
         }
+        if (ownsCongestionController) {
+            congestionController.close();
+        }
         wakeTimer();
+    }
+
+    /// {@return the congestion controller the session sends through, given to its builder or created from the
+    /// factory given to it; empty when the builder was given neither}
+    public Optional<CongestionController> congestionController() {
+        return Optional.ofNullable(congestionController);
     }
 
     /// {@return the compound packet announcing that `ssrcs` leave: a receiver report and the CNAME of
@@ -1872,9 +1985,9 @@ public final class RtpSession implements AutoCloseable {
         return switch (observer) {
             case null -> null;
             case PacketArrivalSink sink -> sink;
-            default -> (ssrc, sequence, sizeBytes, transportSequence, absSendTime, arrivalNanos) ->
-                    observer.accept(new PacketArrival(ssrc, sequence, sizeBytes,
-                            optional(transportSequence), optional(absSendTime), arrivalNanos));
+            default -> (ssrc, payloadType, sequence, sizeBytes, transportSequence, absSendTime, rtpTimestamp, _, _,
+                        arrivalNanos) -> observer.accept(new PacketArrival(ssrc, payloadType, sequence, sizeBytes,
+                    optional(transportSequence), optional(absSendTime), rtpTimestamp, arrivalNanos));
         };
     }
 
@@ -1888,7 +2001,7 @@ public final class RtpSession implements AutoCloseable {
     private void reportArrival(PacketArrivalSink sink, RtpPacket packet, long arrivalNanos) {
         var ids = arrivalIds;
         var transportSequenceValue = PacketArrivalSink.ABSENT;
-        var twccId = ids >>> 8;
+        var twccId = ids >>> 8 & 0xFF;
         if (twccId != 0) {
             var high = packet.extensionByte(twccId, 0);
             var low = packet.extensionByte(twccId, 1);
@@ -1906,13 +2019,39 @@ public final class RtpSession implements AutoCloseable {
                 absValue = high << 16 | middle << 8 | low;
             }
         }
-        sink.onArrival(packet.ssrc(), packet.sequence(), packet.length(), transportSequenceValue, absValue,
-                arrivalNanos);
+        var element = 0L;
+        var elementId = ids >>> 16;
+        if (elementId != 0) {
+            var range = packet.extensionRange(elementId);
+            if (range > 0) {
+                element = range;
+            }
+        }
+        try {
+            sink.onArrival(packet.ssrc(), packet.payloadType(), packet.sequence(), packet.length(),
+                    transportSequenceValue, absValue, packet.timestamp(), packet.backingBuffer(), element,
+                    arrivalNanos);
+        } catch (RuntimeException exception) {
+            // A failing observer costs its own estimate, never the media: the packet is still routed
+            if (!arrivalFailureLogged) {
+                arrivalFailureLogged = true;
+                LOGGER.log(Level.WARNING, "the arrival observer failed; later failures are logged at DEBUG",
+                        exception);
+            } else if (LOGGER.isLoggable(Level.DEBUG)) {
+                LOGGER.log(Level.DEBUG, "the arrival observer failed", exception);
+            }
+        }
     }
 
+    /// Whether a failure of the arrival observer was already logged at WARNING; racy by design, since a second
+    /// WARNING from a concurrent first failure is harmless.
+    private volatile boolean arrivalFailureLogged;
+
     /// {@return the [#arrivalIds] of an extension map}
-    private static int arrivalIdsOf(HeaderExtensionMap map) {
-        return map.idOf(map.transportSequenceUri()).orElse(0) << 8 | map.idOf(map.sendTimeUri()).orElse(0);
+    private int arrivalIdsOf(HeaderExtensionMap map) {
+        var element = arrivalExtension == null ? 0 : map.idOf(arrivalExtension).orElse(0);
+        return element << 16 | map.idOf(map.transportSequenceUri()).orElse(0) << 8
+                | map.idOf(map.sendTimeUri()).orElse(0);
     }
 
     /// {@return the stream a received packet was handed to, or `null` when no stream took it}
@@ -3193,7 +3332,8 @@ public final class RtpSession implements AutoCloseable {
         return !identifier.isEmpty() && identifier.getBytes(StandardCharsets.UTF_8).length <= 255;
     }
 
-    private void wakeTimer() {
+    /// Wakes the timer thread, so it recomputes its deadline after a change that may have moved it earlier.
+    void wakeTimer() {
         timerWakeUps.increment();
         if (timerThread != null) {
             LockSupport.unpark(timerThread);
@@ -3255,6 +3395,9 @@ public final class RtpSession implements AutoCloseable {
         private InstantSource wallClock;
         private OutgoingPacketScheduler scheduler = OutgoingPacketScheduler.immediate();
         private TransportFeedbackObserver feedbackObserver;
+        private CongestionController congestionController;
+        private CongestionControllerFactory congestionFactory;
+        private CongestionConfig congestionConfig;
         private Consumer<? super PacketArrival> arrivalObserver;
         private Consumer<? super UnsignaledStream> unsignaledStreamListener = _ -> {
         };
@@ -3317,8 +3460,46 @@ public final class RtpSession implements AutoCloseable {
             return this;
         }
 
+        /// Sends through `controller`: its [CongestionController#pacer()] becomes the session's scheduler and the
+        /// controller its feedback observer, so it sees every sent packet and every piece of congestion feedback.
+        /// The session does not close a controller given here; it replaces one set with
+        /// [#congestionController(CongestionControllerFactory, CongestionConfig)].
+        ///
+        /// A controller is the session's scheduler and observer, so [#build()] refuses a builder also given a
+        /// [#scheduler(OutgoingPacketScheduler)] or a [#feedbackObserver(TransportFeedbackObserver)].
+        ///
+        /// @param controller the controller, the built-in one or the application's own, which reads the session's
+        ///                   clock
+        /// @return this builder
+        public Builder congestionController(CongestionController controller) {
+            this.congestionController = Objects.requireNonNull(controller, "controller cannot be null");
+            this.congestionFactory = null;
+            this.congestionConfig = null;
+            return this;
+        }
+
+        /// Sends through a controller the session creates from `factory` when it is built, and closes with the
+        /// session; it replaces one set with [#congestionController(CongestionController)].
+        ///
+        /// The factory is given `config` with the session's clock in place of [MonotonicClock#system()], and, when
+        /// the builder has a [#runtime(ParleyRuntime)], with the runtime's settings in place of the other defaults,
+        /// as [CongestionConfig#withRuntime(ParleyRuntime)] applies them. The controller is the session's scheduler
+        /// and observer, so [#build()] refuses a builder also given a [#scheduler(OutgoingPacketScheduler)] or a
+        /// [#feedbackObserver(TransportFeedbackObserver)].
+        ///
+        /// @param factory the factory, such as [CongestionControllerFactory#gcc()] or the application's own
+        /// @param config  the configuration given to the factory, listeners included
+        /// @return this builder
+        public Builder congestionController(CongestionControllerFactory factory, CongestionConfig config) {
+            this.congestionFactory = Objects.requireNonNull(factory, "factory cannot be null");
+            this.congestionConfig = Objects.requireNonNull(config, "config cannot be null");
+            this.congestionController = null;
+            return this;
+        }
+
         /// Sets the observer of every incoming RTP packet's arrival, called on the transport's reader thread before
-        /// the packet is routed; none by default.
+        /// the packet is routed; none by default. An observer that throws is logged and the packet is still routed,
+        /// so a broken observer loses only what it measures, never the media.
         ///
         /// @param observer the observer
         /// @return this builder
@@ -3488,7 +3669,11 @@ public final class RtpSession implements AutoCloseable {
 
         /// {@return the session, receiving from its transport and running its timer}
         ///
+        /// A congestion controller factory is called here, after the builder's settings were checked.
+        ///
         /// @throws IllegalArgumentException if the local SSRC is the feedback sender SSRC
+        /// @throws IllegalStateException    if a congestion controller was set beside a scheduler or a feedback
+        ///                                  observer
         public RtpSession build() {
             return new RtpSession(this);
         }

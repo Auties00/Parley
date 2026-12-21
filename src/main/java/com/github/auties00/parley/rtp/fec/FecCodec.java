@@ -1,6 +1,6 @@
 package com.github.auties00.parley.rtp.fec;
 
-import com.github.auties00.parley.bytes.ByteKernels;
+import com.github.auties00.parley.bytes.Kernels;
 import com.github.auties00.parley.rtp.RtpFormatException;
 import com.github.auties00.parley.rtp.RtpPacket;
 
@@ -19,7 +19,7 @@ import java.util.OptionalLong;
 /// @spec https://www.rfc-editor.org/rfc/rfc8627.html RFC 8627: RTP Payload Format for Flexible Forward Error Correction (FEC)
 final class FecCodec {
     /// The kernels that XOR the parity bodies.
-    private static final ByteKernels KERNELS = ByteKernels.get();
+    private static final Kernels KERNELS = Kernels.get();
 
     private FecCodec() {
         throw new AssertionError("FecCodec cannot be instantiated");

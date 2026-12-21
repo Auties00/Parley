@@ -34,16 +34,18 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
+import java.util.function.UnaryOperator;
 
 /// One incoming RTP stream of a session: the packets the session's demultiplexer routes to it, repaired and ordered
 /// as its [ReceiveStreamConfig] negotiated.
 ///
-/// The stream unwraps RTX, decodes RED, recovers lost packets from ULPFEC or FlexFEC, drops duplicates, keeps the
-/// RFC 3550 reception statistics its receiver reports carry, sends NACKs for gaps (again after each round trip, up to
-/// the retry limit, after which the packet is given up without a key frame request) and falls back to a key frame
-/// request when a gap is too large to NACK. Its packet receiver sees
-/// media packets in sequence order; a packet recovered after later ones were delivered is delivered late, and with a
-/// non-zero reorder delay packets after a gap are held that long for the missing ones. Its
+/// The stream unwraps RTX, decodes RED, recovers lost packets from ULPFEC, FlexFEC or a custom [FecScheme], drops
+/// duplicates, keeps the RFC 3550 reception statistics its receiver reports carry, sends NACKs for gaps as its
+/// [NackPolicy] says (by default again after each round trip, up to the retry limit, after which the packet is given
+/// up) and falls back to a key frame request when its [KeyFrameEscalationPolicy] says (by default when a gap is too
+/// large to NACK). Its packet receiver sees media packets in sequence order; a packet recovered after later ones were
+/// delivered is delivered late, and with a non-zero reorder delay packets after a gap are held that long for the
+/// missing ones. Its
 /// [empty packet receiver][#setEmptyPacketReceiver(IntConsumer)] learns the sequence numbers of the packets on the
 /// media SSRC that carry no media (ULPFEC in RED, padding only), so a jitter buffer counts them as frame boundaries
 /// rather than losses.
@@ -79,6 +81,15 @@ import java.util.function.IntConsumer;
 /// transformed payload, without padding, and a packet the transform drops is never delivered (it still counts as
 /// received, and [#transformDrops()] counts it).
 ///
+/// # Reconfiguration
+///
+/// [#reconfigure(UnaryOperator)] changes the reorder delay, the [NackPolicy] (except its list size) and the
+/// [KeyFrameEscalationPolicy] of the running stream, from any thread and atomically: the next packet and the next
+/// timer run see every new value. Everything else in the [ReceiveStreamConfig] is fixed for the stream's life: the
+/// MID, RID and SSRCs bind it to its source, and the payload types, extensions, FEC and feedback mechanisms were
+/// negotiated; changing them is
+/// [RtpSession#replaceReceiveStream(RtpReceiveStream, ReceiveStreamConfig)].
+///
 /// # Ownership
 ///
 /// A packet handed to the receiver may be a view of the transport's receive buffer, or of a buffer the stream reuses
@@ -100,8 +111,6 @@ public final class RtpReceiveStream {
     /// stream took: more than any redundancy distance a sender uses, and small enough that a packet of hundreds of
     /// redundant blocks costs about as much as an ordinary one.
     static final int RED_PLACEMENT_SCAN = 32;
-    /// The shortest time between two key frame requests the stream makes on its own.
-    static final long KEY_FRAME_REQUEST_INTERVAL_NANOS = 300_000_000L;
     /// How long the media SSRC must be silent before another SSRC routed to the stream replaces it: longer than the
     /// packet interval of any live source, the 400 ms of Opus DTX comfort noise included, so two sources the
     /// demultiplexer sends to one stream never take turns.
@@ -116,7 +125,18 @@ public final class RtpReceiveStream {
     static final int LATE_PACKET_SECONDS = 10;
 
     private final RtpSession session;
-    private final ReceiveStreamConfig config;
+    /// The settings, replaced whole by [#reconfigure(UnaryOperator)] under the session lock.
+    private volatile ReceiveStreamConfig config;
+    /// The shortest time between two key frame requests, from the configuration's escalation policy; guarded by the
+    /// session lock.
+    private long keyFrameIntervalNanos;
+    /// Whether a gap too large to track asks for a key frame; guarded by the session lock.
+    private boolean escalateOnOverflow;
+    /// Whether a packet whose retries ran out asks for a key frame; guarded by the session lock.
+    private boolean escalateOnGiveUp;
+    /// The request the stream sends on its own, or `null` when its feedback did not negotiate the one the policy
+    /// names; guarded by the session lock.
+    private KeyFrameMethod escalationMethod;
     private final OptionalInt transportSequenceId;
     private final OptionalInt absSendTimeId;
     private final OptionalInt toffsetId;
@@ -127,9 +147,9 @@ public final class RtpReceiveStream {
      * The FEC and RED settings of the configuration, resolved once: every received packet asks for them, so they
      * are plain ints rather than optional chains.
      */
-    /// The FlexFEC SSRC, or `-1` without FlexFEC.
+    /// The repair SSRC of FlexFEC or a custom FEC scheme, or `-1` without either.
     private final long flexfecSsrc;
-    /// The FlexFEC payload type, or `-1` without FlexFEC.
+    /// The repair payload type of FlexFEC or a custom FEC scheme, or `-1` without either.
     private final int flexfecPayloadType;
     /// The RED payload type, of RED audio or of ULPFEC, or `-1` without RED.
     private final int redPayloadType;
@@ -201,6 +221,9 @@ public final class RtpReceiveStream {
     /// The NACK state, or `null` without NACK; replaced only when the stream continues another one.
     private NackTracker nack;
     private FecDecoder fecDecoder;
+    /// The decoder of a custom FEC scheme ([FecConfig.Custom]) for the media SSRC, or `null`; replaced with the
+    /// numbering, like [#fecDecoder].
+    private CustomFecReception customFec;
     /// The block layout of the RED packet being dispatched, reused for every RED packet of the stream; guarded by
     /// the session lock.
     private final Red.Layout redLayout = new Red.Layout();
@@ -233,9 +256,10 @@ public final class RtpReceiveStream {
     private long heldSinceNanos = Long.MIN_VALUE;
     private int firSequence;
     private long lastKeyFrameRequestNanos = Long.MIN_VALUE;
-    /// The newest unwrapped sequence number when retransmission gave up on a packet while a key frame request made
-    /// less than 300 ms earlier held the fallback back, or [Long#MIN_VALUE] when no fallback waits: the request goes
-    /// out once the interval runs out, unless a key frame starting after this number arrives or is requested first.
+    /// The newest unwrapped sequence number when retransmission gave up while a key frame request made less than the
+    /// escalation policy's interval earlier held the fallback back, or [Long#MIN_VALUE] when no fallback waits: the
+    /// request goes out once the interval runs out, unless a key frame starting after this number arrives or is
+    /// requested first.
     private long keyFrameNeededAfter = Long.MIN_VALUE;
 
     /// The clock rate of the media payload type the stream last received, in hertz: the unit of the RTP timestamps
@@ -285,24 +309,85 @@ public final class RtpReceiveStream {
         this.videoTimingId = config.extensions().idOf(HeaderExtensionUris.VIDEO_TIMING);
         this.stampedId = config.extensions().stampedUri().map(config.extensions()::idOf).orElse(OptionalInt.empty());
         var fec = config.fec().orElse(null);
-        this.flexfecSsrc = fec instanceof FecConfig.Flexfec flexfec ? flexfec.ssrc() : -1;
-        this.flexfecPayloadType = fec instanceof FecConfig.Flexfec flexfec ? flexfec.payloadType() : -1;
+        this.flexfecSsrc = RepairSsrcs.ssrcOf(config.fec());
+        this.flexfecPayloadType = RepairSsrcs.payloadTypeOf(config.fec());
         this.ulpfecPayloadType = fec instanceof FecConfig.Ulpfec ulpfec ? ulpfec.ulpfecPayloadType() : -1;
         this.redPayloadType = config.redPayloadType().isPresent() ? config.redPayloadType().getAsInt()
                 : fec instanceof FecConfig.Ulpfec ulpfec ? ulpfec.redPayloadType() : -1;
         this.mediaSsrc = config.ssrc().orElse(-1);
         this.rtxSsrc = config.rtxSsrc().orElse(-1);
-        this.nack = config.feedback().contains(FeedbackMechanism.NACK) ? new NackTracker(config.nackMaxRetries())
+        this.nack = config.feedback().contains(FeedbackMechanism.NACK) ? new NackTracker(config.nackPolicy())
                 : null;
+        applyEscalation(config);
         if (mediaSsrc >= 0) {
             lastMediaSsrcNanos = session.now();
             createFecDecoder();
         }
     }
 
-    /// {@return the configuration}
+    /// Takes the key frame escalation of `config`, the method only when its feedback negotiated it.
+    private void applyEscalation(ReceiveStreamConfig config) {
+        var escalation = config.keyFrameEscalation();
+        this.keyFrameIntervalNanos = escalation.minInterval().toNanos();
+        this.escalateOnOverflow = escalation.onOverflow();
+        this.escalateOnGiveUp = escalation.onGiveUp();
+        this.escalationMethod = escalation.method() == KeyFrameMethod.PLI
+                ? config.feedback().contains(FeedbackMechanism.PLI) ? KeyFrameMethod.PLI : null
+                : config.feedback().contains(FeedbackMechanism.FIR) ? KeyFrameMethod.FIR : null;
+    }
+
+    /// {@return the configuration in force, which [#reconfigure(UnaryOperator)] changes}
     public ReceiveStreamConfig config() {
         return config;
+    }
+
+    /// Changes the loss repair settings of the running stream: applies `update` to the settings in force and installs
+    /// the result at once, as one change.
+    ///
+    /// The reorder delay, the [NackPolicy] except its list size, and the [KeyFrameEscalationPolicy] may change; every
+    /// other setting is fixed for the stream's life. A shorter reorder delay releases the packets held longer than it
+    /// at the session's next timer run, which it wakes; a longer one holds the packets after a later gap longer. A
+    /// lower retry limit gives up, at its next retry, a packet already NACKed that often; a new round-trip multiplier
+    /// times the next retry of every missing packet; a new reorder tolerance applies to the gaps not NACKed yet,
+    /// counted from their arrival when the stream had a tolerance and from the change when it had none. The NACK list
+    /// size is fixed because it sizes the tracker. A new escalation policy applies to the next loss, and its minimum
+    /// interval to the next request. Calls from several threads are applied one after the other, each to the settings
+    /// the previous one installed.
+    ///
+    /// @param update computes the new settings from the ones in force; called once, holding the session's lock, so
+    ///               it must be quick and must not call back into the session
+    /// @return the settings installed
+    /// @throws IllegalArgumentException if the new settings change a fixed setting; nothing changes then
+    public ReceiveStreamConfig reconfigure(UnaryOperator<ReceiveStreamConfig> update) {
+        Objects.requireNonNull(update, "update cannot be null");
+        ReceiveStreamConfig next;
+        var lock = session.lock();
+        lock.lock();
+        try {
+            var current = config;
+            next = Objects.requireNonNull(update.apply(current), "update returned null");
+            SessionChecks.fixed(next.mid().equals(current.mid()), "mid");
+            SessionChecks.fixed(next.rid().equals(current.rid()), "rid");
+            SessionChecks.fixed(next.ssrc().equals(current.ssrc()), "ssrc");
+            SessionChecks.fixed(next.rtxSsrc().equals(current.rtxSsrc()), "rtxSsrc");
+            SessionChecks.fixed(next.payloadTypes().equals(current.payloadTypes()), "payloadTypes");
+            SessionChecks.fixed(next.rtxPayloadTypes().equals(current.rtxPayloadTypes()), "rtxPayloadTypes");
+            SessionChecks.fixed(next.redPayloadType().equals(current.redPayloadType()), "redPayloadType");
+            SessionChecks.fixed(next.fec().equals(current.fec()), "fec");
+            SessionChecks.fixed(next.extensions().equals(current.extensions()), "extensions");
+            SessionChecks.fixed(next.feedback().equals(current.feedback()), "feedback");
+            SessionChecks.fixed(next.nackPolicy().maxListSize() == current.nackPolicy().maxListSize(),
+                    "nackPolicy.maxListSize");
+            config = next;
+            if (nack != null) {
+                nack.setPolicy(next.nackPolicy(), session.now());
+            }
+            applyEscalation(next);
+        } finally {
+            lock.unlock();
+        }
+        session.wakeTimer();
+        return next;
     }
 
     /// Sets the receiver of the stream's media packets, replacing the previous one.
@@ -334,8 +419,9 @@ public final class RtpReceiveStream {
         this.emptyPacketReceiver = Objects.requireNonNull(receiver, "receiver cannot be null");
     }
 
-    /// Asks the sender for a key frame unless the stream asked for one less than 300 ms ago, on its own or through
-    /// this method or [#requestKeyFrame()]: the key frame the earlier request brings serves this one too, so an SFU
+    /// Asks the sender for a key frame unless the stream asked for one less than its escalation policy's interval
+    /// ago (300 ms by default, [KeyFrameEscalationPolicy#minInterval()]), on its own or through this method or
+    /// [#requestKeyFrame()]: the key frame the earlier request brings serves this one too, so an SFU
     /// passing on every request of its subscribers sends the publisher one, not one per packet held back. The request
     /// is sent whatever the stream's feedback negotiated.
     ///
@@ -354,7 +440,7 @@ public final class RtpReceiveStream {
             session.checkOpen();
             var now = session.now();
             if (mediaSsrc >= 0 && lastKeyFrameRequestNanos != Long.MIN_VALUE
-                    && now - lastKeyFrameRequestNanos < KEY_FRAME_REQUEST_INTERVAL_NANOS) {
+                    && now - lastKeyFrameRequestNanos < keyFrameIntervalNanos) {
                 return false;
             }
             packet = keyFrameRequest(method, now).orElseThrow(() ->
@@ -367,7 +453,7 @@ public final class RtpReceiveStream {
     }
 
     /// Asks the sender for a key frame now, however recently the stream asked for one and whatever its feedback
-    /// negotiated. The request restarts the 300 ms interval [#requestKeyFrame(KeyFrameMethod)] coalesces within.
+    /// negotiated. The request restarts the interval [#requestKeyFrame(KeyFrameMethod)] coalesces within.
     ///
     /// @apiNote Prefer [#requestKeyFrame(KeyFrameMethod)] for requests passed on from elsewhere, such as an SFU's
     ///          subscribers: one request per call can flood the sender while the key frame is on its way.
@@ -548,10 +634,9 @@ public final class RtpReceiveStream {
         return lastPacketNanos;
     }
 
-    /// {@return the FlexFEC SSRC, when FEC travels on its own SSRC}
+    /// {@return the repair SSRC, when FEC travels on its own SSRC}
     private OptionalLong fecSsrc() {
-        return config.fec().filter(fec -> fec instanceof FecConfig.Flexfec)
-                .map(fec -> OptionalLong.of(((FecConfig.Flexfec) fec).ssrc())).orElse(OptionalLong.empty());
+        return flexfecSsrc < 0 ? OptionalLong.empty() : OptionalLong.of(flexfecSsrc);
     }
 
     /// {@return the session the stream belongs to}
@@ -565,8 +650,7 @@ public final class RtpReceiveStream {
     }
 
     boolean ownsSsrc(long ssrc) {
-        return ssrc == mediaSsrc || ssrc == rtxSsrc || config.fec().filter(fec ->
-                fec instanceof FecConfig.Flexfec flexfec && flexfec.ssrc() == ssrc).isPresent();
+        return ssrc == mediaSsrc || ssrc == rtxSsrc || flexfecSsrc >= 0 && ssrc == flexfecSsrc;
     }
 
     /// {@return the route the demultiplexer uses for this stream}
@@ -586,6 +670,10 @@ public final class RtpReceiveStream {
                 case FecConfig.Flexfec flexfec -> {
                     payloadTypes.add(flexfec.payloadType());
                     ssrcs.add(flexfec.ssrc());
+                }
+                case FecConfig.Custom custom -> {
+                    payloadTypes.add(custom.payloadType());
+                    ssrcs.add(custom.ssrc());
                 }
             }
         });
@@ -610,11 +698,14 @@ public final class RtpReceiveStream {
     }
 
     private void createFecDecoder() {
-        config.fec().ifPresent(fec -> fecDecoder = switch (fec) {
-            case FecConfig.Ulpfec ignored -> new FecDecoder(FecFormat.ULPFEC, mediaSsrc, layout());
-            case FecConfig.Flexfec flexfec -> new FecDecoder(flexfec.draft03() ? FecFormat.FLEXFEC_03
+        switch (config.fec().orElse(null)) {
+            case FecConfig.Ulpfec _ -> fecDecoder = new FecDecoder(FecFormat.ULPFEC, mediaSsrc, layout());
+            case FecConfig.Flexfec flexfec -> fecDecoder = new FecDecoder(flexfec.draft03() ? FecFormat.FLEXFEC_03
                     : FecFormat.FLEXFEC, mediaSsrc, layout());
-        });
+            case FecConfig.Custom custom -> customFec = new CustomFecReception(custom.scheme().newDecoder(mediaSsrc));
+            case null -> {
+            }
+        }
     }
 
     /// What receiving one packet, or one timer tick, produced: packets to deliver in order and feedback to send,
@@ -739,6 +830,11 @@ public final class RtpReceiveStream {
                 } catch (RtpFormatException exception) {
                     discarded++;
                 }
+            } else if (customFec != null) {
+                var headerLength = packet.headerLength();
+                var length = headerLength + packet.payloadLength();
+                packet.backingBuffer().get(packet.offset(), customFec.scratch(length), 0, length);
+                recoverCustom(customFec.addRepair(headerLength, length), arrivalNanos, work);
             } else {
                 fecDiscarded++;
             }
@@ -875,6 +971,7 @@ public final class RtpReceiveStream {
         sourceHighestSequence = Long.MIN_VALUE;
         ssrcChanges++;
         fecDecoder = null;
+        customFec = null;
         createFecDecoder();
     }
 
@@ -912,6 +1009,7 @@ public final class RtpReceiveStream {
             fecDiscarded += fecDecoder.discardedCount() + fecDecoder.pendingCount();
         }
         fecDecoder = null;
+        customFec = null;
         createFecDecoder();
     }
 
@@ -1256,6 +1354,8 @@ public final class RtpReceiveStream {
             for (var recoveredPacket : fecDecoder.addShared(bytes, stampedRanges(packet))) {
                 recover(recoveredPacket, arrivalNanos, work);
             }
+        } else if (customFec != null && origin == Origin.NETWORK) {
+            recoverCustom(customFec.addMedia(unstampedCopy(packet, customFec)), arrivalNanos, work);
         }
         order(sequence, packet, arrivalNanos, work, owned);
         return true;
@@ -1282,7 +1382,7 @@ public final class RtpReceiveStream {
         if (nack == null || mediaSsrcEnded) {
             return false;
         }
-        var nacked = nack.onPacket(unwrapper.peek(wireSequence), origin != Origin.NETWORK);
+        var nacked = nack.onPacket(unwrapper.peek(wireSequence), origin != Origin.NETWORK, nowNanos);
         collectNacks(nowNanos, work);
         return nacked;
     }
@@ -1448,6 +1548,53 @@ public final class RtpReceiveStream {
         return index + 2;
     }
 
+    /// Copies a media packet into the scratch array of a custom FEC decoder with the values a sender stamps after
+    /// computing its repair data zeroed, as [#stampedRanges(RtpPacket)] lists them, without listing them.
+    ///
+    /// @return the packet's length
+    private int unstampedCopy(RtpPacket packet, CustomFecReception reception) {
+        var length = packet.length();
+        var base = packet.offset();
+        var bytes = reception.scratch(length);
+        packet.backingBuffer().get(base, bytes, 0, length);
+        zero(bytes, base, stampedRange(packet, transportSequenceId));
+        zero(bytes, base, stampedRange(packet, absSendTimeId));
+        zero(bytes, base, stampedRange(packet, toffsetId));
+        zero(bytes, base, stampedRange(packet, stampedId));
+        var timing = stampedRange(packet, videoTimingId);
+        if ((int) timing > VIDEO_TIMING_PACER_EXIT_OFFSET) {
+            zero(bytes, base, timing + ((long) VIDEO_TIMING_PACER_EXIT_OFFSET << 32) - VIDEO_TIMING_PACER_EXIT_OFFSET);
+        }
+        return length;
+    }
+
+    /// Zeroes in `bytes`, a copy of a packet that starts at `base` in its backing buffer, the range packed as
+    /// `offset << 32 | length` there; `0` zeroes nothing.
+    private static void zero(byte[] bytes, int base, long range) {
+        if (range != 0) {
+            var from = (int) (range >>> 32) - base;
+            Arrays.fill(bytes, from, from + (int) range, (byte) 0);
+        }
+    }
+
+    /// Handles the `count` packets the custom FEC decoder rebuilt as recovered packets: one that is not an RTP
+    /// packet of the media SSRC counts as discarded.
+    private void recoverCustom(int count, long arrivalNanos, Work work) {
+        if (count == 0) {
+            return;
+        }
+        var reception = customFec;
+        for (var index = 0; index < count; index++) {
+            var packet = owned(reception.recovered(index));
+            if (packet == null || packet.ssrc() != mediaSsrc) {
+                fecDiscarded++;
+                continue;
+            }
+            recover(packet, arrivalNanos, work);
+        }
+        reception.clearRecovered();
+    }
+
     /// {@return the offset and length of an extension element packed as `offset << 32 | length`, or `0` without it}
     private static long stampedRange(RtpPacket packet, OptionalInt id) {
         if (id.isEmpty()) {
@@ -1487,10 +1634,14 @@ public final class RtpReceiveStream {
             nackCount += pieces.size();
             markNacked(nack.dueSequences(), due);
         }
-        if (nack.takeKeyFrameNeeded()) {
+        var overflowed = nack.takeKeyFrameNeeded();
+        if (overflowed) {
             nack.clear();
+        }
+        var givenUp = nack.takeGivenUp();
+        if (overflowed && escalateOnOverflow || givenUp && escalateOnGiveUp) {
             if (keyFrameRequestDelayed(nowNanos)) {
-                keyFrameNeededAfter = nack.highest();
+                keyFrameNeededAfter = Math.max(keyFrameNeededAfter, nack.highest());
             } else {
                 requestKeyFrame(nowNanos, work);
             }
@@ -1499,21 +1650,22 @@ public final class RtpReceiveStream {
         }
     }
 
-    /// {@return whether a key frame request was made less than 300 ms before `nowNanos`, so the stream's own
-    /// fallback waits for the interval to run out}
+    /// {@return whether a key frame request was made less than the escalation policy's interval before `nowNanos`,
+    /// so the stream's own fallback waits for the interval to run out}
     private boolean keyFrameRequestDelayed(long nowNanos) {
         return lastKeyFrameRequestNanos != Long.MIN_VALUE
-                && nowNanos - lastKeyFrameRequestNanos < KEY_FRAME_REQUEST_INTERVAL_NANOS;
+                && nowNanos - lastKeyFrameRequestNanos < keyFrameIntervalNanos;
     }
 
-    /// Asks for a key frame as the stream's own reaction to a loss: by PLI only, since a FIR must not be sent in
-    /// reaction to picture losses, so a stream that negotiated FIR without PLI sends nothing.
+    /// Asks for a key frame as the stream's own reaction to a loss, by the escalation policy's method when the
+    /// stream's feedback negotiated it, else not at all; the default policy sends a PLI, since a FIR is not meant to
+    /// be sent in reaction to picture losses.
     ///
     /// @spec https://www.rfc-editor.org/rfc/rfc5104.html#section-4.3.1.2 RFC 5104 section 4.3.1.2: Semantics
     private void requestKeyFrame(long nowNanos, Work work) {
         keyFrameNeededAfter = Long.MIN_VALUE;
-        if (config.feedback().contains(FeedbackMechanism.PLI)) {
-            keyFrameRequest(KeyFrameMethod.PLI, nowNanos).ifPresent(work::addFeedback);
+        if (escalationMethod != null) {
+            keyFrameRequest(escalationMethod, nowNanos).ifPresent(work::addFeedback);
         }
     }
 
@@ -1575,7 +1727,7 @@ public final class RtpReceiveStream {
             deadline = Math.min(deadline, heldSinceNanos + config.reorderDelay().toNanos());
         }
         if (nack != null && keyFrameNeededAfter != Long.MIN_VALUE) {
-            deadline = Math.min(deadline, lastKeyFrameRequestNanos + KEY_FRAME_REQUEST_INTERVAL_NANOS);
+            deadline = Math.min(deadline, lastKeyFrameRequestNanos + keyFrameIntervalNanos);
         }
         return deadline;
     }
@@ -1914,11 +2066,14 @@ public final class RtpReceiveStream {
         rtxSource = previous.rtxSource;
         fecSource = previous.fecSource;
         unwrapper = previous.unwrapper;
-        if (nack != null && previous.nack != null && previous.config.nackMaxRetries() == config.nackMaxRetries()) {
+        if (nack != null && previous.nack != null && previous.config.nackPolicy().equals(config.nackPolicy())) {
             nack = previous.nack;
         }
         fecDiscarded = previous.fecDiscarded;
-        if (previous.fecDecoder != null && previous.config.fec().equals(config.fec())) {
+        var sameFec = previous.config.fec().equals(config.fec());
+        if (sameFec && previous.customFec != null) {
+            customFec = previous.customFec;
+        } else if (sameFec && previous.fecDecoder != null) {
             fecDecoder = previous.fecDecoder;
         } else {
             if (previous.fecDecoder != null) {
@@ -1931,6 +2086,7 @@ public final class RtpReceiveStream {
             }
         }
         previous.fecDecoder = null;
+        previous.customFec = null;
         System.arraycopy(previous.delivered, 0, delivered, 0, delivered.length);
         System.arraycopy(previous.nacked, 0, nacked, 0, nacked.length);
         highestDelivered = previous.highestDelivered;

@@ -29,4 +29,15 @@ final class SessionChecks {
             throw new IllegalArgumentException("clockRate must be positive: " + clockRate);
         }
     }
+
+    /// Rejects a reconfiguration that changes a setting fixed for the life of what it configures.
+    ///
+    /// @param unchanged whether the new value equals the one in force
+    /// @param name      the setting's name
+    /// @throws IllegalArgumentException if `unchanged` is `false`
+    static void fixed(boolean unchanged, String name) {
+        if (!unchanged) {
+            throw new IllegalArgumentException(name + " is fixed and cannot be reconfigured");
+        }
+    }
 }

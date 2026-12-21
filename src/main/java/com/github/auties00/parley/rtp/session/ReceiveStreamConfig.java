@@ -47,17 +47,19 @@ import java.util.Set;
 /// @param reorderDelay    how long a packet after a gap is held for the missing ones before being delivered out of
 ///                        a gap, at most one day; zero delivers every packet as it arrives (recovered packets then
 ///                        arrive late)
-/// @param nackMaxRetries  how many NACKs are sent for one missing packet before giving up, `1..255`
+/// @param nackPolicy      how the stream asks for missing packets when [FeedbackMechanism#NACK] is negotiated,
+///                        [NackPolicy#DEFAULT] by default
+/// @param keyFrameEscalation when the stream gives retransmission up for a key frame request, and how often it asks,
+///                        [KeyFrameEscalationPolicy#DEFAULT] by default; its interval also coalesces the requests of
+///                        [RtpReceiveStream#requestKeyFrame()]
 /// @spec https://www.rfc-editor.org/rfc/rfc4585.html RFC 4585: Extended RTP Profile for Real-time Transport Control Protocol (RTCP)-Based Feedback (RTP/AVPF)
 /// @spec https://www.rfc-editor.org/rfc/rfc4588.html RFC 4588: RTP Retransmission Payload Format
 public record ReceiveStreamConfig(Optional<String> mid, Optional<String> rid, OptionalLong ssrc,
                                   OptionalLong rtxSsrc, Map<Integer, Integer> payloadTypes,
                                   Map<Integer, Integer> rtxPayloadTypes, OptionalInt redPayloadType,
                                   Optional<FecConfig> fec, HeaderExtensionMap extensions,
-                                  Set<FeedbackMechanism> feedback, Duration reorderDelay, int nackMaxRetries) {
-    /// The NACK retries browsers allow per missing packet.
-    public static final int DEFAULT_NACK_MAX_RETRIES = 10;
-
+                                  Set<FeedbackMechanism> feedback, Duration reorderDelay, NackPolicy nackPolicy,
+                                  KeyFrameEscalationPolicy keyFrameEscalation) {
     /// Validates the fields and copies the collections.
     ///
     /// @throws IllegalArgumentException if a field is out of range, no payload type is given, or `reorderDelay` is
@@ -93,9 +95,8 @@ public record ReceiveStreamConfig(Optional<String> mid, Optional<String> rid, Op
             throw new IllegalArgumentException("reorderDelay cannot be negative: " + reorderDelay);
         }
         Timeouts.checkSetting(reorderDelay, "reorderDelay");
-        if (nackMaxRetries < 1 || nackMaxRetries > 255) {
-            throw new IllegalArgumentException("nackMaxRetries must be in 1..255: " + nackMaxRetries);
-        }
+        Objects.requireNonNull(nackPolicy, "nackPolicy cannot be null");
+        Objects.requireNonNull(keyFrameEscalation, "keyFrameEscalation cannot be null");
     }
 
     /// {@return a builder for a stream with one media payload type}
@@ -133,7 +134,8 @@ public record ReceiveStreamConfig(Optional<String> mid, Optional<String> rid, Op
         private HeaderExtensionMap extensions = HeaderExtensionMap.empty();
         private Set<FeedbackMechanism> feedback = Set.of();
         private Duration reorderDelay = Duration.ZERO;
-        private int nackMaxRetries = DEFAULT_NACK_MAX_RETRIES;
+        private NackPolicy nackPolicy = NackPolicy.DEFAULT;
+        private KeyFrameEscalationPolicy keyFrameEscalation = KeyFrameEscalationPolicy.DEFAULT;
 
         private Builder(int payloadType, int clockRate) {
             payloadTypes.put(payloadType, clockRate);
@@ -242,12 +244,22 @@ public record ReceiveStreamConfig(Optional<String> mid, Optional<String> rid, Op
             return this;
         }
 
-        /// Sets the NACK retries per missing packet.
+        /// Sets how the stream asks for missing packets.
         ///
-        /// @param nackMaxRetries the retries
+        /// @param nackPolicy the policy
         /// @return this builder
-        public Builder nackMaxRetries(int nackMaxRetries) {
-            this.nackMaxRetries = nackMaxRetries;
+        public Builder nackPolicy(NackPolicy nackPolicy) {
+            this.nackPolicy = Objects.requireNonNull(nackPolicy, "nackPolicy cannot be null");
+            return this;
+        }
+
+        /// Sets when the stream asks for a key frame instead of retransmissions, and how often at most.
+        ///
+        /// @param keyFrameEscalation the policy
+        /// @return this builder
+        public Builder keyFrameEscalation(KeyFrameEscalationPolicy keyFrameEscalation) {
+            this.keyFrameEscalation = Objects.requireNonNull(keyFrameEscalation,
+                    "keyFrameEscalation cannot be null");
             return this;
         }
 
@@ -256,7 +268,7 @@ public record ReceiveStreamConfig(Optional<String> mid, Optional<String> rid, Op
         /// @throws IllegalArgumentException if a field is out of range, as [ReceiveStreamConfig] checks
         public ReceiveStreamConfig build() {
             return new ReceiveStreamConfig(mid, rid, ssrc, rtxSsrc, payloadTypes, rtxPayloadTypes, redPayloadType,
-                    fec, extensions, feedback, reorderDelay, nackMaxRetries);
+                    fec, extensions, feedback, reorderDelay, nackPolicy, keyFrameEscalation);
         }
     }
 }

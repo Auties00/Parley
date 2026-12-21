@@ -40,9 +40,10 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 /// One outgoing RTP stream of a session: a sequence number space, an SSRC, its retransmission history and its
-/// repair streams (RTX, RED, ULPFEC or FlexFEC), as negotiated in its [SendStreamConfig].
+/// repair streams (RTX, RED, ULPFEC, FlexFEC or a custom [FecScheme]), as negotiated in its [SendStreamConfig].
 ///
 /// [#send(List, long, OutgoingPacketScheduler.Priority)] turns already packetized payloads into RTP packets: it
 /// assigns sequence numbers, writes the MID, RID and caller-supplied header extensions, reserves the transport-wide
@@ -68,6 +69,15 @@ import java.util.function.Consumer;
 /// more bytes than the media sent over that window, however many packets the peer NACKs, so every packet still in
 /// the history stays paid for by the media sent with it. PLI and FIR requests reach the configuration's
 /// [SendStreamConfig#keyFrameRequestListener()].
+///
+/// # Reconfiguration
+///
+/// [#reconfigure(UnaryOperator)] changes the loss repair of the running stream, from any thread, atomically between
+/// two frames: the [RetransmissionPolicy], the key frame request listener, the redundancy of RED audio (its distance,
+/// payload size limit and [RedundancySelector]) and the protection of FEC (its rate and, for FlexFEC, its scheme), as
+/// a deployment that tunes repair to the loss it measures does. Everything else in the [SendStreamConfig] is fixed for
+/// the stream's life: the SSRCs, MID and RID identify it, and the payload types, extensions, feedback mechanisms and
+/// the presence of RTX, RED and FEC were negotiated with the peer.
 ///
 /// # Lifecycle
 ///
@@ -248,7 +258,12 @@ public final class RtpSendStream {
     /// The bytes before the payload of the repair packet last written (its header, and the RED header of a ULPFEC
     /// packet), which the FEC encoder leaves free in the next repair payloads so they are written in place.
     private int fecHeadroom;
-    private final RedEncoder redEncoder;
+    /// The RED encoder, or `null` without RED; replaced by [#reconfigure(UnaryOperator)] holding [#frameLock] and the
+    /// session lock, and read under both.
+    private RedEncoder redEncoder;
+    /// The selector of [#redEncoder], told of every reception report about the stream; `null` without RED. Replaced
+    /// with [#redEncoder].
+    private RedundancySelector redSelector;
     /// The RED encoder whose header [#write] puts after the prefix of the packet being written, so the redundant
     /// frames go from the history straight into the packet; `null` outside [#buildMedia] of a RED stream.
     private RedEncoder writingRed;
@@ -257,6 +272,9 @@ public final class RtpSendStream {
     /// The RTP timestamp of the frame [#writingRed] wraps.
     private long writingRedTimestamp;
     private FecEncoder fecEncoder;
+    /// The encoder of a custom FEC scheme ([FecConfig.Custom]), or `null`; replaced, like [#fecEncoder], when the
+    /// media SSRC changes.
+    private FecScheme.Encoder customFecEncoder;
     /// The block layout of the last forwarded ULPFEC-in-RED packet, reused for every one; guarded by the session
     /// lock, created at the first.
     private Red.Layout forwardedRed;
@@ -306,7 +324,6 @@ public final class RtpSendStream {
             return size() > MAX_FIR_REQUESTERS;
         }
     };
-    private final Consumer<? super KeyFrameRequest> keyFrameListener;
     private RtpStreamRewriter rewriter;
     private boolean forwardingKeyFrame;
     /// The payload bytes of the forwarded frame so far.
@@ -334,6 +351,9 @@ public final class RtpSendStream {
     private long reportedOctets;
     /// Bounds what NACKs make the stream resend.
     private final RetransmissionBudget retransmissionBudget;
+    /// How many times one packet of the history is resent at most; changed by [#reconfigure(UnaryOperator)] under the
+    /// session lock, and read under it.
+    private int maxResends;
     /// The NACKed packets not resent because the retransmission budget was spent.
     private long retransmissionsDeclined;
     private long retransmittedPacketsSent;
@@ -394,7 +414,6 @@ public final class RtpSendStream {
         this.session = session;
         this.clockless = clockless;
         this.config = config;
-        this.keyFrameListener = config.keyFrameRequestListener();
         var extensions = config.extensions();
         this.midId = extensions.idOf(HeaderExtensionUris.MID);
         this.ridId = config.rid().isPresent() ? extensions.idOf(HeaderExtensionUris.RTP_STREAM_ID)
@@ -412,11 +431,18 @@ public final class RtpSendStream {
         this.toffsetId = extensions.idOf(HeaderExtensionUris.TOFFSET);
         this.videoTimingId = extensions.idOf(HeaderExtensionUris.VIDEO_TIMING);
         this.extensionForm = ExtensionForm.of(config);
+        var retransmission = config.retransmission();
         this.history = config.feedback().contains(FeedbackMechanism.NACK)
-                ? new PacketHistory(config.historyLength().toNanos()) : null;
-        this.retransmissionBudget = new RetransmissionBudget(config.historyLength().toNanos());
-        this.redEncoder = config.red().map(red -> new RedEncoder(red.distance(), red.maxPayloadSize())).orElse(null);
+                ? new PacketHistory(retransmission.historyLength().toNanos(), retransmission.maxHistoryPackets())
+                : null;
+        this.retransmissionBudget = new RetransmissionBudget(retransmission.historyLength().toNanos(),
+                retransmission.budgetPercent());
+        this.maxResends = retransmission.maxResends();
+        this.redSelector = config.red().map(RtpSendStream::createRedSelector).orElse(null);
+        this.redEncoder = config.red().map(red -> new RedEncoder(red.distance(), red.maxPayloadSize(),
+                redSelector)).orElse(null);
         this.fecEncoder = createFecEncoder(config);
+        this.customFecEncoder = createCustomFecEncoder(config);
         encodeConstants(config);
         this.sequence = initialSequence & 0xFFFF;
         this.rtxSequence = initialRtxSequence & 0xFFFF;
@@ -451,7 +477,22 @@ public final class RtpSendStream {
                 case FecConfig.FlexfecScheme.Retransmission _ ->
                         FecEncoder.retransmission(config.ssrc(), flexfec.protectionPercent());
             };
+            case FecConfig.Custom _ -> null;
         }).orElse(null);
+    }
+
+    /// {@return the selector the factory of `red` creates for this stream}
+    private static RedundancySelector createRedSelector(RedConfig red) {
+        return Objects.requireNonNull(red.selectorFactory().create(), "the selector factory returned no selector");
+    }
+
+    /// {@return the encoder of the configuration's custom FEC scheme for its media SSRC, or `null` without one}
+    private static FecScheme.Encoder createCustomFecEncoder(SendStreamConfig config) {
+        if (config.fec().orElse(null) instanceof FecConfig.Custom custom) {
+            return Objects.requireNonNull(custom.scheme().newEncoder(config.ssrc(), custom.protectionPercent()),
+                    "the FEC scheme returned no encoder");
+        }
+        return null;
     }
 
     /// What the send statistics record of a frame: whether it is a key frame, and what the encoder reports about it
@@ -1026,24 +1067,34 @@ public final class RtpSendStream {
     private void protectFrame(long rtpTimestamp, long now, List<RtpSession.Outgoing> outgoing) {
         var lock = session.lock();
         FecEncoder encoder;
+        FecScheme.Encoder custom;
+        int headroom;
+        int tailroom;
         lock.lock();
         try {
             encoder = fecEncoder;
-            if (encoder == null) {
+            custom = customFecEncoder;
+            if (encoder == null && custom == null) {
                 return;
             }
-            encoder.setMaskType(fecMaskType);
-            encoder.reserve(fecHeadroom, session.tailroom());
+            headroom = fecHeadroom;
+            tailroom = session.tailroom();
+            if (encoder != null) {
+                encoder.setMaskType(fecMaskType);
+                encoder.reserve(headroom, tailroom);
+            } else {
+                custom.lossPattern(fecMaskType == FecMaskType.BURSTY);
+            }
         } finally {
             lock.unlock();
         }
-        var payloads = encoder.flush();
+        var payloads = encoder != null ? encoder.flush() : RepairPayloads.flush(custom, headroom, tailroom);
         if (payloads.isEmpty()) {
             return;
         }
         lock.lock();
         try {
-            if (encoder == fecEncoder && !removed) {
+            if ((encoder != null ? encoder == fecEncoder : custom == customFecEncoder) && !removed) {
                 writeFec(payloads, rtpTimestamp, now, false, outgoing);
             }
         } finally {
@@ -1371,7 +1422,7 @@ public final class RtpSendStream {
             } else {
                 buildMedia(EMPTY, payload, packet.marker(), extensions, packet.csrcs(), payloadType, seq,
                         timestamp, priority, now, packet.marker(), outgoing);
-                if (packet.marker() && fecEncoder != null) {
+                if (packet.marker() && (fecEncoder != null || customFecEncoder != null)) {
                     buildFec(timestamp, now, true, outgoing);
                 }
             }
@@ -1483,6 +1534,125 @@ public final class RtpSendStream {
         }
     }
 
+    /// Changes the loss repair settings of the running stream: applies `update` to the settings in force and installs
+    /// the result at once, between two frames, as one change.
+    ///
+    /// These settings may change:
+    ///
+    /// - the [RetransmissionPolicy]: packets older than a shorter history length stop being retransmitted, and a
+    ///   longer one keeps the packets sent from then on longer (the round trip still stretches it); a lower packet
+    ///   bound drops the oldest packets at once; a new resend limit and budget apply to the next NACK, the bytes
+    ///   already resent staying charged;
+    /// - the key frame request listener, which takes the requests that arrive from then on;
+    /// - the [RedConfig] distance, payload size limit and selector factory, its payload type unchanged: the
+    ///   redundancy restarts with the next frame, which repeats none of the frames sent before the change; a new
+    ///   factory creates a new selector, and the same one keeps the stream's selector;
+    /// - the [FecConfig] protection rate and, for FlexFEC, its [FecConfig.FlexfecScheme]: the next frame is
+    ///   protected under them, and the packets of a FlexFEC row or column not complete yet stay unprotected. A
+    ///   [FecConfig.Custom] keeps its [FecScheme], since the receiver decodes with it; a new rate creates a new
+    ///   encoder of the scheme for the next frame.
+    ///
+    /// Every other setting is fixed for the stream's life, RED and FEC staying on or off as negotiated. Calls from
+    /// several threads are applied one after the other, each to the settings the previous one installed; a call made
+    /// while a frame is being sent waits for that frame.
+    ///
+    /// @param update computes the new settings from the ones in force; called once, holding the session's lock, so
+    ///               it must be quick and must not call back into the session
+    /// @return the settings installed
+    /// @throws IllegalArgumentException if the new settings change a fixed setting; nothing changes then
+    /// @throws IllegalStateException    if the stream was removed from its session
+    public SendStreamConfig reconfigure(UnaryOperator<SendStreamConfig> update) {
+        Objects.requireNonNull(update, "update cannot be null");
+        frameLock.lock();
+        try {
+            var lock = session.lock();
+            lock.lock();
+            try {
+                if (removed) {
+                    throw new IllegalStateException("the stream was removed from its session");
+                }
+                var current = config;
+                var next = Objects.requireNonNull(update.apply(current), "update returned null");
+                checkFixed(current, next);
+                // The application's factories run before anything changes, so one that fails leaves the stream as is
+                var redChanged = !next.red().equals(current.red());
+                var selector = redSelector;
+                if (redChanged && next.red().orElseThrow().selectorFactory()
+                        != current.red().orElseThrow().selectorFactory()) {
+                    selector = createRedSelector(next.red().orElseThrow());
+                }
+                var fecChanged = !next.fec().equals(current.fec());
+                var customEncoder = fecChanged ? createCustomFecEncoder(next) : customFecEncoder;
+                config = next;
+                var retransmission = next.retransmission();
+                if (!retransmission.equals(current.retransmission())) {
+                    if (history != null) {
+                        if (!retransmission.historyLength().equals(current.retransmission().historyLength())) {
+                            retransmissionBudget.cover(history.setMaxAge(retransmission.historyLength().toNanos()));
+                        }
+                        history.setMaxPackets(retransmission.maxHistoryPackets());
+                    }
+                    retransmissionBudget.setPercent(retransmission.budgetPercent());
+                    maxResends = retransmission.maxResends();
+                }
+                if (redChanged) {
+                    var red = next.red().orElseThrow();
+                    redSelector = selector;
+                    redEncoder = new RedEncoder(red.distance(), red.maxPayloadSize(), selector);
+                }
+                if (fecChanged) {
+                    fecEncoder = createFecEncoder(next);
+                    customFecEncoder = customEncoder;
+                }
+                return next;
+            } finally {
+                lock.unlock();
+            }
+        } finally {
+            frameLock.unlock();
+        }
+    }
+
+    /// Checks that `next` keeps every setting of `current` that [#reconfigure(UnaryOperator)] cannot change.
+    ///
+    /// @throws IllegalArgumentException if it does not
+    private static void checkFixed(SendStreamConfig current, SendStreamConfig next) {
+        SessionChecks.fixed(next.mid().equals(current.mid()), "mid");
+        SessionChecks.fixed(next.rid().equals(current.rid()), "rid");
+        SessionChecks.fixed(next.ssrc() == current.ssrc(), "ssrc");
+        SessionChecks.fixed(next.rtxSsrc().equals(current.rtxSsrc()), "rtxSsrc");
+        SessionChecks.fixed(next.payloadType() == current.payloadType(), "payloadType");
+        SessionChecks.fixed(next.rtxPayloadType().equals(current.rtxPayloadType()), "rtxPayloadType");
+        SessionChecks.fixed(next.clockRate() == current.clockRate(), "clockRate");
+        SessionChecks.fixed(next.extensions().equals(current.extensions()), "extensions");
+        SessionChecks.fixed(next.feedback().equals(current.feedback()), "feedback");
+        SessionChecks.fixed(next.alternatives().equals(current.alternatives()), "alternatives");
+        SessionChecks.fixed(next.stamper() == current.stamper(), "stamper");
+        SessionChecks.fixed(next.red().isPresent() == current.red().isPresent()
+                && (next.red().isEmpty() || next.red().get().payloadType() == current.red().get().payloadType()),
+                "the RED payload type");
+        SessionChecks.fixed(next.fec().isPresent() == current.fec().isPresent()
+                && (next.fec().isEmpty() || sameFecIdentity(current.fec().get(), next.fec().get())),
+                "the FEC format, payload types, SSRC and custom scheme");
+    }
+
+    /// {@return whether two FEC configurations differ at most in their protection rate and FlexFEC scheme}
+    ///
+    /// A custom configuration keeps its scheme, by identity, since the receiver decodes with it.
+    private static boolean sameFecIdentity(FecConfig current, FecConfig next) {
+        return switch (current) {
+            case FecConfig.Ulpfec ulpfec -> next instanceof FecConfig.Ulpfec other
+                    && other.redPayloadType() == ulpfec.redPayloadType()
+                    && other.ulpfecPayloadType() == ulpfec.ulpfecPayloadType();
+            case FecConfig.Flexfec flexfec -> next instanceof FecConfig.Flexfec other
+                    && other.payloadType() == flexfec.payloadType() && other.ssrc() == flexfec.ssrc()
+                    && other.draft03() == flexfec.draft03();
+            case FecConfig.Custom custom -> next instanceof FecConfig.Custom other
+                    && other.payloadType() == custom.payloadType() && other.ssrc() == custom.ssrc()
+                    && other.scheme() == custom.scheme();
+        };
+    }
+
     /// Defers the SSRC change a collision on `ssrc` calls for while a frame is in progress or its packets are being
     /// dispatched. Called under the session lock.
     ///
@@ -1526,6 +1696,9 @@ public final class RtpSendStream {
             }
             if (fecEncoder != null) {
                 fecEncoder = createFecEncoder(config);
+            }
+            if (customFecEncoder != null) {
+                customFecEncoder = createCustomFecEncoder(config);
             }
             rewriter = null;
             forwardedFrameOpen = false;
@@ -1715,6 +1888,10 @@ public final class RtpSendStream {
                 } else {
                     fecEncoder.add(sent);
                 }
+            } else if (customFecEncoder != null) {
+                // The scheme reads the packet during the call only, so it needs no copy that outlives it
+                var unstamped = unstamped(sent);
+                customFecEncoder.add(unstamped, unstamped.position(), unstamped.remaining());
             }
         }
         return sent;
@@ -1772,9 +1949,15 @@ public final class RtpSendStream {
     /// @param forwarded whether the frame was forwarded, so ULPFEC packets take the sequence numbers the rewriter
     ///                  reserves after the newest forwarded one rather than the next of the stream's own count
     private void buildFec(long timestamp, long now, boolean forwarded, List<RtpSession.Outgoing> out) {
-        fecEncoder.setMaskType(fecMaskType);
-        fecEncoder.reserve(fecHeadroom, session.tailroom());
-        var payloads = fecEncoder.flush();
+        List<ByteBuffer> payloads;
+        if (fecEncoder != null) {
+            fecEncoder.setMaskType(fecMaskType);
+            fecEncoder.reserve(fecHeadroom, session.tailroom());
+            payloads = fecEncoder.flush();
+        } else {
+            customFecEncoder.lossPattern(fecMaskType == FecMaskType.BURSTY);
+            payloads = RepairPayloads.flush(customFecEncoder, fecHeadroom, session.tailroom());
+        }
         if (payloads.isEmpty()) {
             return;
         }
@@ -1820,6 +2003,10 @@ public final class RtpSendStream {
                             RtpSession.PacketKind.FEC, now));
                     fecHeadroom = writtenHeaderLength;
                 }
+                case FecConfig.Custom custom -> {
+                    out.add(customRepairPacket(custom, fecPayload, timestamp, now));
+                    fecHeadroom = writtenHeaderLength;
+                }
             }
         }
     }
@@ -1835,6 +2022,18 @@ public final class RtpSendStream {
         var packet = writePacket(flexfec.ssrc(), flexfec.payloadType(), seq, timestamp, false, Map.of(), csrcs, -1,
                 EMPTY, payload, OptionalInt.empty(), session.tailroom(), true);
         return outgoing(packet, priority, flexfec.ssrc(), kind, now, false);
+    }
+
+    /// Wraps a repair payload of a custom FEC scheme in a packet of its repair SSRC, which shares the FlexFEC
+    /// sequence space, since a stream has at most one repair SSRC.
+    private RtpSession.Outgoing customRepairPacket(FecConfig.Custom custom, ByteBuffer payload, long timestamp,
+                                                   long now) {
+        var seq = flexfecSequence;
+        flexfecSequence = (flexfecSequence + 1) & 0xFFFF;
+        var packet = writePacket(custom.ssrc(), custom.payloadType(), seq, timestamp, false, Map.of(), List.of(), -1,
+                EMPTY, payload, OptionalInt.empty(), session.tailroom(), true);
+        return outgoing(packet, OutgoingPacketScheduler.Priority.FEC, custom.ssrc(), RtpSession.PacketKind.FEC, now,
+                false);
     }
 
     /// Writes a packet with the session's reserved extensions (MID, RID or repaired RID, and the zeroed
@@ -2224,21 +2423,20 @@ public final class RtpSendStream {
         return config.ssrc();
     }
 
-    /// {@return every SSRC the stream sends on: media, RTX and FlexFEC}
+    /// {@return every SSRC the stream sends on: media, RTX and the repair SSRC of FlexFEC or a custom FEC scheme}
     List<Long> ssrcs() {
         var current = config;
         var out = new ArrayList<Long>(3);
         out.add(current.ssrc());
         current.rtxSsrc().ifPresent(out::add);
-        current.fec().ifPresent(fec -> {
-            if (fec instanceof FecConfig.Flexfec flexfec) {
-                out.add(flexfec.ssrc());
-            }
-        });
+        var repair = RepairSsrcs.ssrcOf(current.fec());
+        if (repair >= 0) {
+            out.add(repair);
+        }
         return out;
     }
 
-    /// {@return whether the stream sends on `ssrc`, as its media, RTX or FlexFEC SSRC}
+    /// {@return whether the stream sends on `ssrc`, as its media, RTX or repair SSRC}
     boolean ownsSsrc(long ssrc) {
         var current = config;
         if (current.ssrc() == ssrc) {
@@ -2248,19 +2446,18 @@ public final class RtpSendStream {
         if (rtx.isPresent() && rtx.getAsLong() == ssrc) {
             return true;
         }
-        return current.fec().orElse(null) instanceof FecConfig.Flexfec flexfec && flexfec.ssrc() == ssrc;
+        var repair = RepairSsrcs.ssrcOf(current.fec());
+        return repair >= 0 && repair == ssrc;
     }
 
-    /// {@return the media, RTX and FlexFEC SSRCs in the order of [#nextSequences()], `-1` for a role the stream has
+    /// {@return the media, RTX and repair SSRCs in the order of [#nextSequences()], `-1` for a role the stream has
     /// no SSRC for} Called under the session lock.
     long[] sequenceSsrcs() {
         var current = config;
-        var flexfec = current.fec().filter(FecConfig.Flexfec.class::isInstance).map(FecConfig.Flexfec.class::cast)
-                .map(FecConfig.Flexfec::ssrc).orElse(-1L);
-        return new long[]{current.ssrc(), current.rtxSsrc().orElse(-1L), flexfec};
+        return new long[]{current.ssrc(), current.rtxSsrc().orElse(-1L), RepairSsrcs.ssrcOf(current.fec())};
     }
 
-    /// {@return the next media, RTX and FlexFEC sequence numbers} Called under the session lock.
+    /// {@return the next media, RTX and repair sequence numbers} Called under the session lock.
     int[] nextSequences() {
         return new int[]{sequence, rtxSequence, flexfecSequence};
     }
@@ -2485,7 +2682,8 @@ public final class RtpSendStream {
     /// Serves a NACK from the history and learns the loss pattern from it. Called under the session lock.
     ///
     /// A packet is resent only while the [RetransmissionBudget] allows; the rest are counted in
-    /// [#retransmissionsDeclined()] and left for a later NACK.
+    /// [#retransmissionsDeclined()] and left for a later NACK. A packet already resent as often as the
+    /// [RetransmissionPolicy#maxResends()] allows is not resent again.
     void onNack(Nack nack, long nowNanos, long rttNanos, List<RtpSession.Outgoing> out) {
         nackCount++;
         learnLossPattern(nack);
@@ -2501,7 +2699,8 @@ public final class RtpSendStream {
                 continue;
             }
             var entry = found.get();
-            if (entry.lastResentNanos != Long.MIN_VALUE && nowNanos - entry.lastResentNanos < minimumInterval) {
+            if (entry.resends >= maxResends
+                    || entry.lastResentNanos != Long.MIN_VALUE && nowNanos - entry.lastResentNanos < minimumInterval) {
                 continue;
             }
             if (!retransmissionBudget.tryRetransmit(entry.length, nowNanos)) {
@@ -2773,7 +2972,7 @@ public final class RtpSendStream {
     }
 
     Consumer<? super KeyFrameRequest> keyFrameListener() {
-        return keyFrameListener;
+        return config.keyFrameRequestListener();
     }
 
     int firRequesters() {
@@ -2787,6 +2986,9 @@ public final class RtpSendStream {
         lastReportNanos = arrivalNanos;
         reportsReceived++;
         acknowledged = true;
+        if (redSelector != null) {
+            redSelector.onReceptionReport(report.fractionLost(), rttNanos);
+        }
         if (rttNanos >= 0) {
             lastRttNanos = rttNanos;
             totalRttNanos += rttNanos;

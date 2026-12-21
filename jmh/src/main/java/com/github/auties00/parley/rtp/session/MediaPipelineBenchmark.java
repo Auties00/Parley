@@ -131,7 +131,8 @@ public class MediaPipelineBenchmark {
     /// The arrival observer of `audioArrivals`: takes every arrival as primitives, as a peer connection's does.
     final class ArrivalSum implements Consumer<PacketArrival>, PacketArrivalSink {
         @Override
-        public void onArrival(long ssrc, int sequence, int sizeBytes, int transportSequence, int absSendTime,
+        public void onArrival(long ssrc, int payloadType, int sequence, int sizeBytes, int transportSequence,
+                              int absSendTime, long rtpTimestamp, java.nio.ByteBuffer buffer, long element,
                               long arrivalNanos) {
             arrivals += transportSequence + absSendTime;
         }

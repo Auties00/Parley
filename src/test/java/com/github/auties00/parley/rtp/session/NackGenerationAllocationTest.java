@@ -76,7 +76,7 @@ class NackGenerationAllocationTest {
                 .random(random).localSsrc(0x2000).cname("receiver").extensions(extensions).build();
         try {
             session.createReceiveStream(ReceiveStreamConfig.builder(96, 90_000).mid("0").extensions(extensions)
-                    .feedback(Set.of(FeedbackMechanism.NACK)).nackMaxRetries(255).build());
+                    .feedback(Set.of(FeedbackMechanism.NACK)).nackPolicy(NackPolicy.DEFAULT.withMaxRetries(255)).build());
             var packet = ByteBuffer.allocate(1200);
             var payload = ByteBuffer.wrap(new byte[100]);
             var mid = new Mid("0").encode();

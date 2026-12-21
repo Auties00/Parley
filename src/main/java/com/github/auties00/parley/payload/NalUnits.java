@@ -1,6 +1,6 @@
 package com.github.auties00.parley.payload;
 
-import com.github.auties00.parley.bytes.ByteKernels;
+import com.github.auties00.parley.bytes.Kernels;
 import com.github.auties00.parley.media.Resolution;
 
 import java.nio.ByteBuffer;
@@ -66,7 +66,7 @@ final class NalUnits {
 
     /// {@return the absolute index of the next `00 00 01` at or after `from` and before `limit`, or `-1`}
     private static int nextStartCode(ByteBuffer stream, int from, int limit) {
-        return ByteKernels.get().indexOfStartCode(stream, from, limit);
+        return Kernels.get().indexOfStartCode(stream, from, limit);
     }
 
     /// Removes the emulation prevention bytes (the `03` of `00 00 03`) from the first `maxLength` bytes of a NAL unit.

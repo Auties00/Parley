@@ -73,7 +73,7 @@ public class NackGenerationBenchmark {
         session = RtpSession.builder(transport).clock(() -> now).manualTimers().random(new SplittableRandom(1))
                 .localSsrc(0x2000).cname("receiver").extensions(extensions).build();
         session.createReceiveStream(ReceiveStreamConfig.builder(96, 90_000).mid("0").extensions(extensions)
-                .feedback(Set.of(FeedbackMechanism.NACK)).nackMaxRetries(255).build());
+                .feedback(Set.of(FeedbackMechanism.NACK)).nackPolicy(NackPolicy.DEFAULT.withMaxRetries(255)).build());
     }
 
     @TearDown

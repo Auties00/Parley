@@ -31,12 +31,13 @@ final class RtcpScheduler {
     /// cannot overflow the clock.
     static final long MAX_INTERVAL_NANOS = 86_400_000_000_000L;
 
-    private final RtcpConfig config;
+    /// The settings, replaced by [#reconfigure(RtcpConfig, long, int, int, boolean)].
+    private RtcpConfig config;
     private final RandomGenerator random;
     /// The configuration's interval policy.
-    private final RtcpIntervalPolicy policy;
+    private RtcpIntervalPolicy policy;
     /// Whether [#policy] reconsiders its reports.
-    private final boolean reconsiders;
+    private boolean reconsiders;
     /// The view of this scheduler [#policy] is called with, filled before each call.
     private final Context context = new Context();
     private double averageSize;
@@ -65,6 +66,17 @@ final class RtcpScheduler {
         this.averageSize = initialAverageSize + LOWER_LAYER_OVERHEAD;
         this.previousTransmissionNanos = nowNanos;
         this.nextRegularNanos = nowNanos + interval(2, 0, false);
+    }
+
+    /// Takes new settings: the next regular report is rescheduled from the previous one (or from the start, before
+    /// one) under the new interval, at the earliest now; the size average, the early feedback allowance and the
+    /// membership counted at the previous report carry over.
+    void reconfigure(RtcpConfig newConfig, long nowNanos, int members, int senders, boolean weSent) {
+        config = newConfig;
+        policy = newConfig.intervalPolicy();
+        reconsiders = policy.reconsiders();
+        var interval = initial ? interval(2, 0, false) : interval(members, senders, weSent);
+        nextRegularNanos = Math.max(nowNanos, previousTransmissionNanos + interval);
     }
 
     /// Computes the deterministic interval `Td` of RFC 3550 A.7, in seconds.
