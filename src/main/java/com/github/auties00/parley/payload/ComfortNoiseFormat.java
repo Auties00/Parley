@@ -54,4 +54,15 @@ public record ComfortNoiseFormat(Codec codec) implements PayloadFormat {
         Objects.requireNonNull(payload, "payload cannot be null");
         return OptionalInt.empty();
     }
+
+    /// {@return `true`: a comfort noise payload describes silence}
+    ///
+    /// @param buffer the buffer holding the payload
+    /// @param offset the absolute index of the payload's first byte
+    /// @param length the payload length in bytes
+    @Override
+    public boolean isSilence(ByteBuffer buffer, int offset, int length) {
+        Objects.checkFromIndexSize(offset, length, buffer.limit());
+        return true;
+    }
 }

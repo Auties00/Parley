@@ -12,6 +12,11 @@
 /// passthrough ([GenericFormat]). [Vp8PayloadRewriter] and [Vp9PayloadRewriter], both [PictureIdRewriter]s, keep
 /// picture ids continuous when a forwarding unit switches between simulcast streams.
 ///
+/// A codec Parley has no format for gets a [CustomPayloadFormat] of the application's own, built on the public
+/// [AudioPacketizer], [AudioDepacketizer], [VideoDepacketizer] and [FrameDepacketizer], and found through a
+/// [PayloadFormatRegistry] by [PayloadFormat#of(com.github.auties00.parley.media.Codec, PayloadFormatRegistry)]. An
+/// [OpusRtpProfile] runs Opus on an RTP clock other than the 48 kHz of RFC 7587, for peers that do.
+///
 /// Formats are immutable and safe to share; packetizers, depacketizers and rewriters belong to one stream and are not
 /// safe for concurrent use.
 ///

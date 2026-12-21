@@ -125,8 +125,8 @@ abstract sealed class NalDepacketizer implements FrameDepacketizer permits H264D
         return collector.units;
     }
 
-    /// {@return the units of a parsed packet, views of its payload, from the structure [#parse(RtpPacket,Optional)]
-    /// recorded}
+    /// {@return the units of a parsed packet, views of its payload, from the structure
+    /// [#parse(RtpPacket,DependencyDescriptor)] recorded}
     ///
     /// @throws PayloadFormatException if the packet was parsed by a depacketizer of another format
     final List<Unit> units(ParsedPacket packet) throws PayloadFormatException {
@@ -148,8 +148,8 @@ abstract sealed class NalDepacketizer implements FrameDepacketizer permits H264D
         return units;
     }
 
-    /// The NAL unit structure of one payload, as [#parse(RtpPacket,Optional)] reads it: every offset is relative to
-    /// the start of the payload, and a decoding order number is [#NO_DON] when the stream carries none.
+    /// The NAL unit structure of one payload, as [#parse(RtpPacket,DependencyDescriptor)] reads it: every offset is
+    /// relative to the start of the payload, and a decoding order number is [#NO_DON] when the stream carries none.
     ///
     /// Each NAL unit of a single NAL unit packet or a fragmentation unit is located once, as the packet arrives, so
     /// assembly and de-interleaving read no payload header again; those of an aggregation packet are found again.
@@ -269,8 +269,8 @@ abstract sealed class NalDepacketizer implements FrameDepacketizer permits H264D
         }
     }
 
-    /// The visitor of [NalDepacketizer#parse(RtpPacket,Optional)], reused from packet to packet, which reads the
-    /// headers in place, works out the boundaries and records the unit structure.
+    /// The visitor of [NalDepacketizer#parse(RtpPacket,DependencyDescriptor)], reused from packet to packet, which
+    /// reads the headers in place, works out the boundaries and records the unit structure.
     private final class Recorder implements UnitVisitor {
         /// The position of the payload walked, which recorded offsets are relative to.
         private int base;
@@ -359,7 +359,7 @@ abstract sealed class NalDepacketizer implements FrameDepacketizer permits H264D
         }
     }
 
-    /// The visitor [#parse(RtpPacket,Optional)] reuses; a depacketizer is not safe for concurrent use.
+    /// The visitor [#parse(RtpPacket,DependencyDescriptor)] reuses; a depacketizer is not safe for concurrent use.
     private final Recorder recorder = new Recorder();
 
     /// {@return the NAL unit type of a NAL unit header, as [Unit.Fragment#header()] holds one}
@@ -404,7 +404,7 @@ abstract sealed class NalDepacketizer implements FrameDepacketizer permits H264D
                                     Optional<Resolution> resolution);
 
     @Override
-    public final ParsedPacket parse(RtpPacket packet, Optional<DependencyDescriptor> descriptor)
+    public final ParsedPacket parse(RtpPacket packet, DependencyDescriptor descriptor)
             throws PayloadFormatException {
         var payload = packet.payload();
         recorder.reset(payload.position());

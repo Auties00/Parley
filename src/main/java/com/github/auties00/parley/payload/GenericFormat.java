@@ -57,6 +57,12 @@ public record GenericFormat(Codec codec) implements PayloadFormat {
         return false;
     }
 
+    /// {@return `false`: an opaque payload tells neither where a frame starts nor whether it is a key frame}
+    @Override
+    public boolean signalsKeyFrames() {
+        return false;
+    }
+
     /// {@return an empty optional: an opaque payload does not tell}
     ///
     /// @param payload the payload

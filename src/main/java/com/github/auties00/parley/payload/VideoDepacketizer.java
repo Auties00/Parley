@@ -9,11 +9,15 @@ import com.github.auties00.parley.rtp.extension.DependencyDescriptor.TemplateStr
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 
-/// The depacketizer of the formats whose frames span packets: the payload format underneath parses each payload and
-/// assembles the frames, and this depacketizer adds what the header extensions carry.
+/// The depacketizer of the formats whose frames span packets: the [FrameDepacketizer] of the payload format underneath
+/// parses each payload and assembles the frames, and this depacketizer adds what the header extensions carry.
+///
+/// Every built-in video format makes one, and so does a [CustomPayloadFormat] whose frames span packets, through
+/// [#of(FrameDepacketizer, DepacketizerConfig)].
 ///
 /// When the AV1 dependency descriptor is negotiated, a packet's descriptor gives its frame boundaries, and the first
 /// packet's descriptor the frame's id (its unwrapped 16-bit frame number) and dependencies (the ids its frame
@@ -27,7 +31,7 @@ import java.util.OptionalInt;
 ///
 /// @spec https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension RTP Payload Format For AV1, Appendix A: Dependency Descriptor RTP Header Extension
 /// @spec https://www.3gpp.org/ftp/Specs/archive/26_series/26.114/ 3GPP TS 26.114: IP Multimedia Subsystem (IMS); Multimedia telephony; Media handling and interaction
-final class VideoDepacketizer implements Depacketizer {
+public final class VideoDepacketizer implements Depacketizer {
     /// Reads a dependency descriptor, the seam tests replace.
     @FunctionalInterface
     interface DescriptorReader {
@@ -91,7 +95,12 @@ final class VideoDepacketizer implements Depacketizer {
 
     /// {@return the depacketizer of a payload format, reading the dependency descriptor and the frames'
     /// presentation from the header extensions `config` names}
-    static VideoDepacketizer of(FrameDepacketizer inner, DepacketizerConfig config) {
+    ///
+    /// @param inner  the format's own depacketizer, which the returned one owns from now on
+    /// @param config the header extensions to read
+    public static VideoDepacketizer of(FrameDepacketizer inner, DepacketizerConfig config) {
+        Objects.requireNonNull(inner, "inner cannot be null");
+        Objects.requireNonNull(config, "config cannot be null");
         return new VideoDepacketizer(inner, config.dependencyDescriptorExtensionId(), PARSER,
                 PresentationReader.of(config));
     }
@@ -123,18 +132,18 @@ final class VideoDepacketizer implements Depacketizer {
         return frame;
     }
 
-    /// {@return the descriptor of a packet, remembering the structure it carries; empty when the extension is not
+    /// {@return the descriptor of a packet, remembering the structure it carries; `null` when the extension is not
     /// negotiated or absent, or is shorter than its mandatory fields and does not parse}
     ///
     /// @throws PayloadFormatException if the descriptor does not parse against the structure of its frame, or no
     ///                                structure known applies to its frame
-    private Optional<DependencyDescriptor> descriptor(RtpPacket packet) throws PayloadFormatException {
+    private DependencyDescriptor descriptor(RtpPacket packet) throws PayloadFormatException {
         if (extensionId.isEmpty()) {
-            return Optional.empty();
+            return null;
         }
         var value = packet.extension(extensionId.getAsInt());
         if (value.isEmpty()) {
-            return Optional.empty();
+            return null;
         }
         var bytes = value.get();
         if (bytes.remaining() < MANDATORY_LENGTH) {
@@ -143,9 +152,9 @@ final class VideoDepacketizer implements Depacketizer {
                 if (descriptor.structure().isPresent()) {
                     structure = descriptor.structure();
                 }
-                return Optional.of(descriptor);
+                return descriptor;
             } catch (RtpFormatException exception) {
-                return Optional.empty();
+                return null;
             }
         }
         var number = Payloads.u16(bytes, bytes.position() + 1);
@@ -182,6 +191,6 @@ final class VideoDepacketizer implements Depacketizer {
                 previousStructure = descriptor.structure();
             }
         }
-        return Optional.of(descriptor);
+        return descriptor;
     }
 }

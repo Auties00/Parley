@@ -10,12 +10,15 @@ import java.util.OptionalInt;
 /// bandwidth.
 ///
 /// The format reads only the table-of-contents byte of a packet, to tell its duration and validity; it never decodes
-/// audio.
+/// audio. With a [profile][OpusRtpProfile] other than [OpusRtpProfile#RFC_7587], an interoperability mode outside
+/// RFC 7587 for a peer that runs Opus on another RTP clock, the durations are scaled to the profile's clock.
 ///
-/// @param codec the Opus codec, `audio/opus` at 48 kHz with two channels
+/// @param codec   the Opus codec: `audio/opus` at the profile's clock rate and channel count, at 48 kHz with two
+///                channels under RFC 7587
+/// @param profile the RTP clock and channel count the stream runs at
 /// @spec https://www.rfc-editor.org/rfc/rfc7587.html RFC 7587: RTP Payload Format for the Opus Speech and Audio Codec
 /// @spec https://www.rfc-editor.org/rfc/rfc6716.html RFC 6716: Definition of the Opus Audio Codec
-public record OpusFormat(Codec codec) implements PayloadFormat {
+public record OpusFormat(Codec codec, OpusRtpProfile profile) implements PayloadFormat {
     /// The duration of one Opus frame of each configuration of the TOC byte, in 48 kHz samples.
     private static final int[] FRAME_SAMPLES = {
             480, 960, 1920, 2880, 480, 960, 1920, 2880, 480, 960, 1920, 2880,
@@ -28,19 +31,40 @@ public record OpusFormat(Codec codec) implements PayloadFormat {
 
     /// Creates the format.
     ///
+    /// @param codec   the codec
+    /// @param profile the profile
+    /// @throws IllegalArgumentException if the codec is not Opus at the profile's clock rate with its channel count
+    public OpusFormat {
+        Objects.requireNonNull(codec, "codec cannot be null");
+        Objects.requireNonNull(profile, "profile cannot be null");
+        if (!codec.name().equalsIgnoreCase("opus") || codec.clockRate() != profile.clockRate()
+                || codec.channelCount() != profile.channels()) {
+            throw new IllegalArgumentException("not opus/" + profile.clockRate() + "/" + profile.channels() + ": "
+                    + codec);
+        }
+    }
+
+    /// Creates the format of RFC 7587.
+    ///
     /// @param codec the codec
     /// @throws IllegalArgumentException if the codec is not Opus at 48 kHz with two channels, the only form RFC 7587
     ///                                  allows in SDP
-    public OpusFormat {
-        Objects.requireNonNull(codec, "codec cannot be null");
-        if (!codec.name().equalsIgnoreCase("opus") || codec.clockRate() != 48000 || codec.channelCount() != 2) {
-            throw new IllegalArgumentException("not opus/48000/2: " + codec);
-        }
+    public OpusFormat(Codec codec) {
+        this(codec, OpusRtpProfile.RFC_7587);
     }
 
     /// {@return the format of [Codec#opus()]}
     public static OpusFormat defaults() {
         return new OpusFormat(Codec.opus());
+    }
+
+    /// {@return the format of an Opus codec on an RTP clock and channel count of its own}
+    ///
+    /// @param codec   the codec, `audio/opus` at the profile's clock rate and channel count
+    /// @param profile the profile, [OpusRtpProfile#RFC_7587] for the format of RFC 7587
+    /// @throws IllegalArgumentException if the codec is not Opus at the profile's clock rate with its channel count
+    public static OpusFormat of(Codec codec, OpusRtpProfile profile) {
+        return new OpusFormat(codec, profile);
     }
 
     /// {@return the Opus parameters of the codec's format parameters}
@@ -68,14 +92,25 @@ public record OpusFormat(Codec codec) implements PayloadFormat {
         return true;
     }
 
-    /// {@return the duration of the Opus packet from its TOC byte and frame count, in 48 kHz samples, or an empty
-    /// optional for a malformed packet}
+    /// {@return the duration of the Opus packet from its TOC byte and frame count, in ticks of the profile's clock
+    /// (48 kHz samples under RFC 7587), or an empty optional for a malformed packet}
     ///
     /// @param payload the payload
     @Override
     public OptionalInt timestampDuration(ByteBuffer payload) {
         var samples = samples(payload);
-        return samples > 0 ? OptionalInt.of(samples) : OptionalInt.empty();
+        return samples > 0 ? OptionalInt.of(profile.ticks(samples)) : OptionalInt.empty();
+    }
+
+    /// {@return whether the payload is a discontinuous-transmission packet, as [#isDtx(ByteBuffer)] tells}
+    ///
+    /// @param buffer the buffer holding the payload
+    /// @param offset the absolute index of the payload's first byte
+    /// @param length the payload length in bytes
+    @Override
+    public boolean isSilence(ByteBuffer buffer, int offset, int length) {
+        Objects.checkFromIndexSize(offset, length, buffer.limit());
+        return length > 0 && length <= 2;
     }
 
     /// Tests whether an Opus packet is a discontinuous-transmission packet, which the encoder sends instead of audio

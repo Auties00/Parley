@@ -21,10 +21,15 @@ import java.util.OptionalInt;
 /// sendStream.send(packetizer.packetize(frame), frame.rtpTimestamp(), OutgoingPacketScheduler.Priority.VIDEO);
 /// }
 ///
+/// A codec Parley has no format for gets one of its own through a [CustomPayloadFormat], found by
+/// [#of(Codec, PayloadFormatRegistry)] in a [PayloadFormatRegistry]. The jitter buffers and the RTP session ask a
+/// format, never its type, what they need to know about its payloads ([#isSilence(ByteBuffer, int, int)],
+/// [#samplesPerTimestampTick()], [#signalsKeyFrames()]), so a custom format is handled as the built-in ones are.
+///
 /// @spec https://www.rfc-editor.org/rfc/rfc3550.html RFC 3550: RTP: A Transport Protocol for Real-Time Applications
 /// @spec https://www.rfc-editor.org/rfc/rfc3551.html RFC 3551: RTP Profile for Audio and Video Conferences with Minimal Control
 public sealed interface PayloadFormat permits OpusFormat, AudioFormat, ComfortNoiseFormat, TelephoneEventFormat,
-        Vp8Format, Vp9Format, H264Format, H265Format, Av1Format, GenericFormat {
+        Vp8Format, Vp9Format, H264Format, H265Format, Av1Format, GenericFormat, CustomPayloadFormat {
     /// {@return the payload format of a codec}
     ///
     /// | Codec name (any case) | Format |
@@ -39,7 +44,8 @@ public sealed interface PayloadFormat permits OpusFormat, AudioFormat, ComfortNo
     /// @param codec the codec
     /// @throws IllegalArgumentException if the codec is a repair or redundancy format (`rtx`, `red`, `ulpfec`,
     ///                                  `flexfec`, `flexfec-03`), which carries other packets rather than frames, or
-    ///                                  if it violates its format (Opus at a clock rate other than 48 kHz)
+    ///                                  if it violates its format (Opus at a clock rate other than 48 kHz, which only
+    ///                                  an explicit [OpusRtpProfile] accepts)
     static PayloadFormat of(Codec codec) {
         var name = codec.name().toLowerCase(Locale.ROOT);
         return switch (name) {
@@ -55,6 +61,24 @@ public sealed interface PayloadFormat permits OpusFormat, AudioFormat, ComfortNo
             case "av1" -> new Av1Format(codec);
             default -> codec.kind() == MediaKind.AUDIO ? new AudioFormat(codec) : new GenericFormat(codec);
         };
+    }
+
+    /// {@return the payload format of a codec, from `registry` when it has a format for the codec's media type, else
+    /// from the built-in formats as [#of(Codec)] chooses them}
+    ///
+    /// The registry is consulted once, here, so a stream resolves its format when it is built and never looks it up
+    /// per packet.
+    ///
+    /// @param codec    the codec
+    /// @param registry the formats that take precedence over the built-in ones
+    /// @throws IllegalArgumentException if the registry has no format for the codec and [#of(Codec)] rejects it, or
+    ///                                  the registry's factory rejects the codec
+    /// @throws IllegalStateException    if the registry's factory returns `null` or a format of another codec
+    static PayloadFormat of(Codec codec, PayloadFormatRegistry registry) {
+        Objects.requireNonNull(codec, "codec cannot be null");
+        Objects.requireNonNull(registry, "registry cannot be null");
+        var custom = registry.resolve(codec);
+        return custom != null ? custom : of(codec);
     }
 
     /// {@return the codec the format carries}
@@ -131,4 +155,47 @@ public sealed interface PayloadFormat permits OpusFormat, AudioFormat, ComfortNo
     ///
     /// @param payload the payload, from position to limit; neither its position nor its content changes
     OptionalInt timestampDuration(ByteBuffer payload);
+
+    /// Tests whether one RTP payload stands for silence rather than media: a discontinuous-transmission frame or a
+    /// comfort noise description, which a playout buffer plays without counting it as audio and discards first when
+    /// a talkspurt starts.
+    ///
+    /// It reads the bytes in place by absolute index, so a playout buffer calls it on every frame it holds without
+    /// a view or an allocation.
+    ///
+    /// @implSpec The default implementation returns `false`: every payload is media. An implementation must not
+    /// change the buffer's position, limit or content, and must not keep the buffer.
+    /// @param buffer the buffer holding the payload
+    /// @param offset the absolute index of the payload's first byte
+    /// @param length the payload length in bytes
+    /// @return whether the payload is silence
+    /// @throws IndexOutOfBoundsException if the range is outside the buffer
+    default boolean isSilence(ByteBuffer buffer, int offset, int length) {
+        Objects.checkFromIndexSize(offset, length, buffer.limit());
+        return false;
+    }
+
+    /// {@return the audio samples per channel one tick of the RTP clock stands for: `1` for every format whose RTP
+    /// clock runs at its sampling rate, `2` for G.722, whose 8 kHz RTP clock carries 16 kHz audio (RFC 3551 section
+    /// 4.5.2)}
+    ///
+    /// A playout buffer counts in clock ticks and reports its concealment and time-stretching counters in samples
+    /// with it.
+    ///
+    /// @implSpec The default implementation returns `1`. An implementation returns a positive constant.
+    default int samplesPerTimestampTick() {
+        return 1;
+    }
+
+    /// {@return whether the format's payloads tell where a frame starts and whether it is a key frame, so a receiver
+    /// can find each frame's references}
+    ///
+    /// A format that does not, such as the opaque [GenericFormat], has its frames handed out as independent of one
+    /// another (unless a dependency descriptor or the frames' metadata names their references), and every one of its
+    /// packets is taken as a point a forwarding unit can switch at.
+    ///
+    /// @implSpec The default implementation returns `true`.
+    default boolean signalsKeyFrames() {
+        return true;
+    }
 }

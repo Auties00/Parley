@@ -8,7 +8,6 @@ import com.github.auties00.parley.rtp.extension.DependencyDescriptor;
 
 import java.nio.ByteBuffer;
 import java.util.List;
-import java.util.Optional;
 
 /// The depacketizer of [GenericFormat]: every payload is media without a header, the marker bit ends a frame, and
 /// nothing in the payload tells where a frame starts or whether it is a key frame.
@@ -26,7 +25,7 @@ final class GenericDepacketizer implements FrameDepacketizer {
     }
 
     @Override
-    public ParsedPacket parse(RtpPacket packet, Optional<DependencyDescriptor> descriptor)
+    public ParsedPacket parse(RtpPacket packet, DependencyDescriptor descriptor)
             throws PayloadFormatException {
         if (packet.payloadLength() == 0) {
             throw new PayloadFormatException("empty payload");

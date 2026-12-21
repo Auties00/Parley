@@ -31,7 +31,7 @@ final class Vp8Depacketizer implements FrameDepacketizer {
     }
 
     @Override
-    public ParsedPacket parse(RtpPacket packet, Optional<DependencyDescriptor> dependencyDescriptor)
+    public ParsedPacket parse(RtpPacket packet, DependencyDescriptor dependencyDescriptor)
             throws PayloadFormatException {
         var payload = packet.payload();
         var descriptor = Vp8Descriptor.parse(payload);

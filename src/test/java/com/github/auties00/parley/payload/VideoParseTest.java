@@ -159,7 +159,7 @@ class VideoParseTest {
     private static Optional<Boundaries> parsed(NalDepacketizer depacketizer, RtpPacket packet) {
         ParsedPacket parsed;
         try {
-            parsed = depacketizer.parse(packet, Optional.empty());
+            parsed = depacketizer.parse(packet, null);
         } catch (PayloadFormatException exception) {
             return Optional.empty();
         }

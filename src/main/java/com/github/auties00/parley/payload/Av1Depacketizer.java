@@ -121,7 +121,7 @@ final class Av1Depacketizer implements FrameDepacketizer {
     }
 
     @Override
-    public ParsedPacket parse(RtpPacket packet, Optional<DependencyDescriptor> descriptor)
+    public ParsedPacket parse(RtpPacket packet, DependencyDescriptor descriptor)
             throws PayloadFormatException {
         var payload = packet.payload();
         var count = walk(payload);

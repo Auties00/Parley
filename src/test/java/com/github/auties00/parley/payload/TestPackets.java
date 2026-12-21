@@ -129,7 +129,7 @@ public final class TestPackets {
     public static List<EncodedFrame> add(Deinterleaver deinterleaver, RtpPacket packet) {
         ParsedPacket parsed;
         try {
-            parsed = new H265Depacketizer(Codec.h265(), List.of(), true).parse(packet, Optional.empty());
+            parsed = new H265Depacketizer(Codec.h265(), List.of(), true).parse(packet, null);
         } catch (PayloadFormatException exception) {
             deinterleaver.skip();
             return List.of();

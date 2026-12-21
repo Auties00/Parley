@@ -12,7 +12,8 @@ import java.util.OptionalLong;
 ///
 /// Video metadata shares a vocabulary: a frame id names a frame within its stream (an unwrapped picture id, frame
 /// number or arrival counter, increasing in decode order), and the dependencies are the frame ids of the frames it
-/// references, empty for a key frame and for a frame whose references are unknown.
+/// references, empty for a key frame and for a frame whose references are unknown. A payload format the application
+/// defines carries a [CustomFrameMetadata] of its own.
 ///
 /// {@snippet lang = java :
 /// switch (frame.metadata()) {
@@ -22,7 +23,7 @@ import java.util.OptionalLong;
 /// }
 /// }
 public sealed interface FrameMetadata permits AudioFrameMetadata, Vp8FrameMetadata, Vp9FrameMetadata,
-        H264FrameMetadata, H265FrameMetadata, Av1FrameMetadata, GenericFrameMetadata {
+        H264FrameMetadata, H265FrameMetadata, Av1FrameMetadata, GenericFrameMetadata, CustomFrameMetadata {
     /// {@return the kind of media the metadata describes}
     MediaKind kind();
 

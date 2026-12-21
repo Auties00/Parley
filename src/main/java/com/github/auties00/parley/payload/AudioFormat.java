@@ -49,6 +49,12 @@ public record AudioFormat(Codec codec) implements PayloadFormat {
         return true;
     }
 
+    /// {@return `2` for G.722, whose 8 kHz RTP clock carries 16 kHz audio (RFC 3551 section 4.5.2), else `1`}
+    @Override
+    public int samplesPerTimestampTick() {
+        return codec.name().equalsIgnoreCase("G722") ? 2 : 1;
+    }
+
     /// {@return the samples per channel in the payload, in clock units}
     ///
     /// | Codec | Duration |

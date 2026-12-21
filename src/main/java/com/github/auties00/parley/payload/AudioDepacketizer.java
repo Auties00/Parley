@@ -9,6 +9,7 @@ import com.github.auties00.parley.rtp.RtpPacket;
 
 import java.nio.ByteBuffer;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.function.Predicate;
@@ -16,8 +17,10 @@ import java.util.function.Predicate;
 /// The depacketizer of the audio formats, one frame per payload.
 ///
 /// The frame's metadata carries the contributing sources of the packet and, when the `ssrc-audio-level` extension
-/// is negotiated, the level and voice activity flag of its one-byte value.
-final class AudioDepacketizer implements Depacketizer {
+/// is negotiated, the level and voice activity flag of its one-byte value. Every built-in audio format makes one,
+/// and so does a [CustomPayloadFormat] for an audio codec without a payload header, through
+/// [#of(Codec, DepacketizerConfig)].
+public final class AudioDepacketizer implements Depacketizer {
     /// The test a payload must pass to be valid.
     private final Predicate<ByteBuffer> validity;
 
@@ -36,6 +39,21 @@ final class AudioDepacketizer implements Depacketizer {
         this.header = new RawPayload(codec);
         this.validity = validity;
         this.audioLevelId = config.audioLevelExtensionId();
+    }
+
+    /// {@return the depacketizer of an audio codec whose payload is the frame itself, with no payload header: every
+    /// non-empty payload is one frame}
+    ///
+    /// @param codec  the codec, which every frame names
+    /// @param config the header extensions to read
+    /// @throws IllegalArgumentException if the codec is not audio
+    public static AudioDepacketizer of(Codec codec, DepacketizerConfig config) {
+        Objects.requireNonNull(codec, "codec cannot be null");
+        Objects.requireNonNull(config, "config cannot be null");
+        if (codec.kind() != MediaKind.AUDIO) {
+            throw new IllegalArgumentException("not an audio codec: " + codec);
+        }
+        return new AudioDepacketizer(codec, ByteBuffer::hasRemaining, config);
     }
 
     @Override

@@ -38,7 +38,7 @@ final class Vp9Depacketizer implements FrameDepacketizer {
     private Optional<Vp9ScalabilityStructure> structure = Optional.empty();
 
     @Override
-    public ParsedPacket parse(RtpPacket packet, Optional<DependencyDescriptor> dependencyDescriptor)
+    public ParsedPacket parse(RtpPacket packet, DependencyDescriptor dependencyDescriptor)
             throws PayloadFormatException {
         var descriptor = Vp9Descriptor.parse(packet.payload());
         var keyFrame = descriptor.begin() && !descriptor.interPicturePredicted() && !descriptor.interLayerPredicted();
