@@ -2,6 +2,7 @@ package com.github.auties00.parley.transport;
 
 import com.github.auties00.parley.dtls.DtlsAlert;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
@@ -73,16 +74,26 @@ public sealed interface MediaTransportFailure {
 
     /// The datagram path failed: the socket could not be read any more.
     ///
-    /// @param reason a description of the failure
-    record PathFailed(String reason) implements MediaTransportFailure {
+    /// The message and the string form name only the type of [#cause()], never its text, so an application that logs
+    /// or wraps the failure decides itself whether the socket's own message may be shown. Two failures are equal when
+    /// their causes are the same exception object, since an exception compares by identity.
+    ///
+    /// @param cause the failure of the socket that ended the path
+    record PathFailed(IOException cause) implements MediaTransportFailure {
         /// Checks the components.
         public PathFailed {
-            Objects.requireNonNull(reason, "reason cannot be null");
+            Objects.requireNonNull(cause, "cause cannot be null");
         }
 
         @Override
         public String message() {
-            return "the media path failed: " + reason;
+            return "the media path failed: " + cause.getClass().getName();
+        }
+
+        /// {@return the record's name and the type of [#cause()], without the cause's message}
+        @Override
+        public String toString() {
+            return "PathFailed[cause=" + cause.getClass().getName() + "]";
         }
     }
 }

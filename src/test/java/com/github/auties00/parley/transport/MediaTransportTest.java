@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -676,7 +677,11 @@ class MediaTransportTest {
         try {
             stack.failing.countDown();
             var failed = next(events, MediaTransportEvent.Failed.class);
-            assertInstanceOf(MediaTransportFailure.PathFailed.class, failed.failure());
+            var pathFailed = assertInstanceOf(MediaTransportFailure.PathFailed.class, failed.failure());
+            assertEquals("cannot rebind", pathFailed.cause().getMessage(), "the socket's own failure is the cause");
+            assertFalse(pathFailed.message().contains("cannot rebind"), "the message copies the socket's text");
+            assertFalse(pathFailed.toString().contains("cannot rebind"), "the string form copies the socket's text");
+            assertFalse(failed.toString().contains("cannot rebind"), "the event's string form copies the socket's text");
             assertTrue(stack.closed.await(5, TimeUnit.SECONDS), "the endpoint stayed open after the read failure");
             assertThrows(IllegalStateException.class, () -> transport.establishSdes(LOOPBACK,
                     SdesCrypto.generate(1, SrtpCryptoSuite.AES_CM_128_HMAC_SHA1_80),

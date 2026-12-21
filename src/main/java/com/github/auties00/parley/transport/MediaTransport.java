@@ -769,8 +769,7 @@ public final class MediaTransport implements AutoCloseable {
     /// Fails the transport because its UDP path can no longer be read, whether it is established or not: the path
     /// will never deliver another packet, so a transport waiting on it would wait for nothing.
     private void failPath(IOException exception) {
-        var reason = exception.getMessage();
-        fail(new MediaTransportFailure.PathFailed(reason != null ? reason : exception.getClass().getSimpleName()));
+        fail(new MediaTransportFailure.PathFailed(exception));
     }
 
     /// {@return the RTP transport}

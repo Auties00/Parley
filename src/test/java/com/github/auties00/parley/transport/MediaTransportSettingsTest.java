@@ -167,7 +167,7 @@ class MediaTransportSettingsTest {
         assertThrows(NullPointerException.class, () -> new MediaTransportProtection.DtlsSrtp(null));
         assertThrows(NullPointerException.class, () -> new MediaTransportEvent.Failed(null));
         assertThrows(NullPointerException.class, () -> new MediaTransportFailure.DtlsFailed(null));
-        assertThrows(NullPointerException.class, () -> new MediaTransportFailure.PathFailed(null));
+        assertThrows(NullPointerException.class, () -> new MediaTransportFailure.PathFailed((java.io.IOException) null));
         assertThrows(NullPointerException.class, () -> new RtpDemuxer.Result.Matched<String>(null));
         assertThrows(NullPointerException.class, () -> new RtpDemuxer.Result.Unmatched<String>(null));
     }
