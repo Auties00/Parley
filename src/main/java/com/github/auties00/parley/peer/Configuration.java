@@ -1,5 +1,7 @@
 package com.github.auties00.parley.peer;
 
+import com.github.auties00.parley.cc.CongestionConfig;
+import com.github.auties00.parley.cc.CongestionControllerFactory;
 import com.github.auties00.parley.datachannel.SctpConfig;
 import com.github.auties00.parley.dtls.DtlsCertificate;
 import com.github.auties00.parley.dtls.DtlsVersion;
@@ -105,8 +107,9 @@ import java.util.function.Predicate;
 ///                             `a=sctp-port`), the largest message it accepts (announced in `a=max-message-size`),
 ///                             its send and receive buffers, the bound on each channel's buffered amount, message
 ///                             interleaving and a channel event listener; its thread factory is replaced by
-///                             `threadFactory`. The connection calls the channel event listener in order on a thread
-///                             of its own from `threadFactory`, as it calls its other listeners, so unlike on a bare
+///                             `threadFactory` and its clock by `clock`. The connection calls the channel event
+///                             listener in order on a thread of its own from `threadFactory`, as it calls its other
+///                             listeners, so unlike on a bare
 ///                             [com.github.auties00.parley.datachannel.SctpTransport] it may block and call back into
 ///                             the channel; it holds at most [com.github.auties00.parley.event.EventSource#DEFAULT_CAPACITY]
 ///                             undelivered events, dropping the oldest
@@ -126,6 +129,9 @@ import java.util.function.Predicate;
 ///                             their own
 /// @param tcpMuxes             the shared listening sockets passive TCP host candidates are gathered on, or empty for
 ///                             listeners of their own
+/// @param congestionControllerFactory the factory of the congestion controller of each transport's RTP session,
+///                             called with the configuration's bitrates, clock and thread factory and the listeners
+///                             the connection allocates its senders' bitrates and handles a pacer failure with
 /// @spec https://www.w3.org/TR/webrtc/ WebRTC: Real-Time Communication in Browsers
 /// @spec https://www.rfc-editor.org/rfc/rfc5764.html RFC 5764: Datagram Transport Layer Security (DTLS) Extension to Establish Keys for the Secure Real-time Transport Protocol (SRTP)
 public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTransportPolicy,
@@ -142,7 +148,7 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
                             boolean virtualInterfaceCandidates, int maxCandidatePairs,
                             Optional<Duration> networkPollInterval, Optional<PortRange> portRange,
                             Map<InetAddress, InetAddress> announcedAddresses, List<IceUdpMux> udpMuxes,
-                            List<IceTcpMux> tcpMuxes) {
+                            List<IceTcpMux> tcpMuxes, CongestionControllerFactory congestionControllerFactory) {
     /// Creates a configuration, copying its collections.
     ///
     /// A certificate that has expired is accepted here: [PeerConnection#create(Configuration)] refuses it, as W3C
@@ -196,6 +202,7 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
         announcedAddresses = Map.copyOf(announcedAddresses);
         udpMuxes = List.copyOf(udpMuxes);
         tcpMuxes = List.copyOf(tcpMuxes);
+        Objects.requireNonNull(congestionControllerFactory, "congestionControllerFactory cannot be null");
         if (maxCandidatePairs < 1) {
             throw new IllegalArgumentException("maxCandidatePairs must be positive");
         }
@@ -241,7 +248,8 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
     /// DTLS 1.2 and 1.3, every SRTP profile with AES-GCM first, every codec Parley packetizes, jitter-buffered
     /// remote tracks, [Bitrates#DEFAULT], a 30-second handshake timeout and TCP candidates, gathered on every
     /// non-link-local address of every interface, virtual ones included, on ephemeral ports, with
-    /// [IceAgent#DEFAULT_MAX_CANDIDATE_PAIRS] pairs and no polling of the interfaces.
+    /// [IceAgent#DEFAULT_MAX_CANDIDATE_PAIRS] pairs, no polling of the interfaces, and Google Congestion Control
+    /// ([CongestionControllerFactory#gcc()]).
     public static Builder builder() {
         return new Builder();
     }
@@ -283,6 +291,7 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
         builder.announcedAddresses = announcedAddresses;
         builder.udpMuxes = udpMuxes;
         builder.tcpMuxes = tcpMuxes;
+        builder.congestionControllerFactory = congestionControllerFactory;
         return builder;
     }
 
@@ -354,6 +363,8 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
         private List<IceUdpMux> udpMuxes = List.of();
         /// The shared listening sockets.
         private List<IceTcpMux> tcpMuxes = List.of();
+        /// The factory of each transport's congestion controller.
+        private CongestionControllerFactory congestionControllerFactory = CongestionControllerFactory.gcc();
 
         /// The address filter every builder starts with, one instance so configurations built apart compare equal.
         private static final Predicate<NetworkInterfaceAddress> EVERY_ADDRESS = _ -> true;
@@ -752,10 +763,28 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
         /// the memory each connection's channels may hold here, and an application that sends large messages raises
         /// the size it announces.
         ///
-        /// @param config the association's configuration; its thread factory is replaced by the connection's
+        /// @param config the association's configuration; its thread factory and clock are replaced by the connection's
         /// @return this builder
         public Builder dataChannels(SctpConfig config) {
             dataChannels = Objects.requireNonNull(config, "config cannot be null");
+            return this;
+        }
+
+        /// Sets the factory of the congestion controller of each transport's RTP session;
+        /// [CongestionControllerFactory#gcc()] unless set.
+        ///
+        /// The connection calls it each time it wires a transport's RTP session, with a configuration that carries
+        /// the [#bitrates(Bitrates)], the [#clock(MonotonicClock)], the [#threadFactory(ThreadFactory)] and the
+        /// listeners through which the connection splits each new target among its senders and fails the transport
+        /// when the pacer stops; a controller of the application's own honours them as
+        /// [CongestionControllerFactory#create(CongestionConfig)] requires. The connection closes the controller with
+        /// the transport, and takes its target, its pacer and its bytes in flight for the senders' encodings and the
+        /// statistics.
+        ///
+        /// @param factory the factory
+        /// @return this builder
+        public Builder congestionControllerFactory(CongestionControllerFactory factory) {
+            congestionControllerFactory = Objects.requireNonNull(factory, "factory cannot be null");
             return this;
         }
 
@@ -771,7 +800,7 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
                     tcpCandidates, loopbackCandidates, dataChannels, addressFilter, remoteAddressFilter,
                     linkLocalCandidates,
                     virtualInterfaceCandidates, maxCandidatePairs, networkPollInterval, portRange, announcedAddresses,
-                    udpMuxes, tcpMuxes);
+                    udpMuxes, tcpMuxes, congestionControllerFactory);
         }
     }
 }

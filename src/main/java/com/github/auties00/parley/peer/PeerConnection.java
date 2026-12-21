@@ -735,6 +735,7 @@ public final class PeerConnection implements AutoCloseable {
                         || !current.networkStack().equals(newConfiguration.networkStack())
                         || current.threadFactory() != newConfiguration.threadFactory()
                         || current.clock() != newConfiguration.clock()
+                        || current.congestionControllerFactory() != newConfiguration.congestionControllerFactory()
                         || current.tcpCandidates() != newConfiguration.tcpCandidates()
                         || current.loopbackCandidates() != newConfiguration.loopbackCandidates()
                         || current.addressFilter() != newConfiguration.addressFilter()
@@ -747,8 +748,9 @@ public final class PeerConnection implements AutoCloseable {
                         || !current.announcedAddresses().equals(newConfiguration.announcedAddresses())
                         || !current.udpMuxes().equals(newConfiguration.udpMuxes())
                         || !current.tcpMuxes().equals(newConfiguration.tcpMuxes())
-                        || !current.dataChannels().withThreadFactory(current.threadFactory()).equals(
-                                newConfiguration.dataChannels().withThreadFactory(current.threadFactory()))) {
+                        || !current.dataChannels().withThreadFactory(current.threadFactory())
+                                .withClock(current.clock()).equals(newConfiguration.dataChannels()
+                                        .withThreadFactory(current.threadFactory()).withClock(current.clock()))) {
                     throw new InvalidModificationException("only the ICE servers, the ICE transport and host "
                             + "candidate policies, the candidate pool size, the bitrates and the handshake timeout can "
                             + "change");

@@ -661,8 +661,8 @@ final class TransportBackend implements PeerBackend {
         }
 
         @Override
-        public void onArrival(long ssrc, int sequence, int sizeBytes, int transportSequence, int absSendTime,
-                              long arrivalNanos) {
+        public void onArrival(long ssrc, int payloadType, int sequence, int sizeBytes, int transportSequence,
+                              int absSendTime, long rtpTimestamp, ByteBuffer buffer, long element, long arrivalNanos) {
             var feedback = runtime.feedback;
             if (feedback != null && transportSequence != ABSENT) {
                 feedback.onPacketReceived(ssrc, transportSequence, sizeBytes, arrivalNanos);
@@ -681,9 +681,9 @@ final class TransportBackend implements PeerBackend {
         /// calls [#onArrival] instead.
         @Override
         public void accept(PacketArrival arrival) {
-            onArrival(arrival.ssrc(), arrival.sequence(), arrival.sizeBytes(),
+            onArrival(arrival.ssrc(), arrival.payloadType(), arrival.sequence(), arrival.sizeBytes(),
                     arrival.transportSequence().orElse(ABSENT), arrival.absSendTime().orElse(ABSENT),
-                    arrival.arrivalNanos());
+                    arrival.rtpTimestamp(), null, 0, arrival.arrivalNanos());
         }
     }
 
@@ -1575,12 +1575,14 @@ final class TransportBackend implements PeerBackend {
     /// extension map the caller set; the caller holds the transport's wiring lock.
     private void buildSession(TransportRuntime runtime, List<Negotiated.Media> media) {
         var bitrates = configuration.bitrates();
-        var congestion = CongestionController.gcc(CongestionConfig.defaults()
-                .withBitrates(bitrates.minBps(), bitrates.startBps(), bitrates.maxBps())
-                .withClock(configuration.clock())
-                .withThreadFactory(configuration.threadFactory())
-                .withTargetListener(target -> allocate(runtime, target))
-                .withFailureListener(cause -> onPacerFailed(runtime, cause)));
+        var congestion = Objects.requireNonNull(configuration.congestionControllerFactory().create(
+                CongestionConfig.defaults()
+                        .withBitrates(bitrates.minBps(), bitrates.startBps(), bitrates.maxBps())
+                        .withClock(configuration.clock())
+                        .withThreadFactory(configuration.threadFactory())
+                        .withTargetListener(target -> allocate(runtime, target))
+                        .withFailureListener(cause -> onPacerFailed(runtime, cause))),
+                "the congestion controller factory returned null");
         runtime.congestion = congestion;
         var rtcp = rtcpConfig(media);
         var holder = new RtpSession[1];
@@ -2027,6 +2029,7 @@ final class TransportBackend implements PeerBackend {
         var deliveries = applicationChannelEventsLocked(configured.channelEventListener());
         var association = logContext.call(() -> SctpTransport.overDatagrams(path, configured
                 .withThreadFactory(configuration.threadFactory())
+                .withClock(configuration.clock())
                 .withChannelEventListener((DataChannel channel, DataChannelEvent event) -> {
                     onChannelEvent(channel, event);
                     deliveries.ifPresent(source -> source.publish(new ChannelEventDelivery(channel, event)));

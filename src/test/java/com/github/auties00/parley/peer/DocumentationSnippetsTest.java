@@ -147,7 +147,7 @@ class DocumentationSnippetsTest {
         while (running) {
             switch (buffer.next()) {
                 case AudioPlayout.Frame(var frame, var duration) -> speaker.play(decoder.decode(frame.data()));
-                case AudioPlayout.Missing(var timestamp, var duration) -> speaker.play(decoder.conceal(duration));
+                case AudioPlayout.Missing(var timestamp, var duration, _) -> speaker.play(decoder.conceal(duration));
                 case AudioPlayout.Silence(var duration) -> speaker.play(comfortNoise(duration));
             }
         }
