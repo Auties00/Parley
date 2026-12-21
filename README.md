@@ -443,6 +443,7 @@ Parley runs on virtual threads by default, and the event streams and listeners o
   - the receiver of a `DataChannelDatagramTransport` and its buffered amount listener
   - the unmatched receiver of a `DatagramDemux` and the receivers of its routes
   - the other receiver of an `SrtpTransport`
+  - the `StunPacketReceiver` and the `IceCheckCustomizer` of an `IceAgent`, the second called with the agent's lock held, and the `StunAttributeCodec`s of a `StunDialect`, called by whichever thread decodes or encodes
 - An SCTP association starts no reader thread: it processes each packet, and hands each message to its data channel, on the thread the DTLS transport received the packet on. A channel's datagram view calls its receiver on that thread too.
 - A `Pacer` sends audio it does not pace on the thread that schedules it, when no audio is queued or being sent ahead of it, so an audio stream costs no hand-off to the pacer's thread.
 
@@ -475,6 +476,8 @@ The same components commit JDK Flight Recorder events in the `Parley` category, 
   - procedures: trickle (RFC 8838), restarts, dual-stack pairing (RFC 8421), consent freshness (RFC 7675)
   - DSCP markings (RFC 8837)
 - **STUN and TURN:** STUN (RFC 8489) with OpaqueString passwords (RFC 8265); a TURN client (RFC 8656) over UDP, TCP and TLS; `stun:`, `stuns:`, `turn:` and `turns:` URIs (RFC 7064, 7065)
+  - open vocabulary: every method number decodes, and a per-socket dialect names a vendor's methods, declares its attributes, decodes and encodes its own through codecs, and sets legacy (RFC 3489) or proprietary cookies
+  - client transactions with caller-chosen ids, RFC, fixed or unbounded retransmission schedules, and requests replaced or cancelled while they run
 - **DTLS:** 1.2 (RFC 6347) and 1.3 (RFC 9147), client and server, with ECDSA and RSA certificates, X25519 and the NIST curves, AES-GCM and ChaCha20-Poly1305 suites, and the `use_srtp` extension (RFC 5764)
 - **SRTP:** RFC 3711 through the `srtp` library, with the AES-CM and AES-GCM (RFC 7714) profiles, cryptex, and RTP/RTCP/DTLS/STUN demultiplexing (RFC 7983); keyed by DTLS-SRTP, SDES or master keys the application brings
 - **RTP and RTCP:** RFC 3550, reduced-size RTCP (RFC 5506), rtcp-mux (RFC 5761), XR receiver reference time and DLRR (RFC 3611), feedback (RFC 4585, 5104): NACK, PLI, FIR, REMB, transport-wide feedback and RFC 8888
