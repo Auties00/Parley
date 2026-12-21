@@ -4317,6 +4317,11 @@ public final class IceAgent implements IceTransport {
                 }
                 // An interrupt from outside the agent is one more failure, not a reason to stop reading.
                 Thread.interrupted();
+                // A close stops the deliveries before it interrupts the readers, so a reader whose interrupt was just
+                // cleared, or that a close is about to interrupt, ends here instead of pausing past the close
+                if (deliveriesStopped) {
+                    return;
+                }
                 try {
                     Thread.sleep(backoff);
                 } catch (InterruptedException interrupted) {
@@ -4589,8 +4594,10 @@ public final class IceAgent implements IceTransport {
             } finally {
                 deliveries[0]--;
                 startingDeliveries.decrementAndGet();
-                // every caller is a reader thread of the library, which nothing interrupts, so an interrupt status is
-                // one the receiver left set, which would otherwise fail the reader's next read of its socket
+                // every caller is a reader thread of the library, whose interrupt status here was left set by the
+                // receiver, or set by a close, which stops the deliveries and closes the socket before it interrupts
+                // the readers, so the reader ends at its next read either way; clearing it keeps a receiver's stray
+                // interrupt from failing that read on a socket still open
                 Thread.interrupted();
             }
         } finally {

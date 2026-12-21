@@ -382,6 +382,12 @@ public final class TurnClient implements AutoCloseable {
         }
         var tlsName = response.attribute(StunAttribute.AlternateDomain.class)
                 .map(StunAttribute.AlternateDomain::value).orElse(server.host());
+        // a closing client opens no new connection, whose writer thread its close would not wait for
+        synchronized (lock) {
+            if (closing) {
+                throw new IOException("the TURN client is closed");
+            }
+        }
         // the old server may already have closed its connection after the 300, which ends only that link's
         // transactions: the new link brings its own
         var replacement = open(alternate, tlsName, remaining(deadline));
@@ -412,8 +418,17 @@ public final class TurnClient implements AutoCloseable {
             markQuietly(replacement, dscp);
         }
         if (!startThread(reader)) {
-            // the client closed meanwhile, and its close may have seen the previous link only
+            // the client closed meanwhile, and its close may have seen either link only: both are closed here and
+            // their writer threads joined before the Allocate this redirect belongs to ends, which the close waits
+            // for up to its close timeout
             replacement.close();
+            previous.close();
+            awaitThreads(List.of(), replacement);
+            awaitThreads(List.of(), previous);
+            if (dropped != null) {
+                dropped.forget();
+            }
+            throw new IOException("the TURN client is closed");
         }
         previous.close();
         if (dropped != null) {
