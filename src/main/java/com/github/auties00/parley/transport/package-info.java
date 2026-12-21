@@ -1,6 +1,6 @@
 /// Provides the media path: [RtpTransport] and its implementations [SrtpTransport], which protects RTP and RTCP with
 /// SRTP keyed by DTLS-SRTP, SDES or master keys the application brings ([SrtpKeying]), and [PlainRtpTransport], which carries them unprotected for peers that offer no
-/// SRTP, and [MediaTransport], which ties ICE or a fixed UDP address, the keying and the protection together for
+/// SRTP, with [CustomRtpTransport] for a transport the application implements, and [MediaTransport], which ties ICE or a fixed UDP address, the keying and the protection together for
 /// applications that do not use the W3C object model.
 ///
 /// Every datagram on the media path is classified by its first byte (RFC 7983): STUN to ICE, DTLS to the

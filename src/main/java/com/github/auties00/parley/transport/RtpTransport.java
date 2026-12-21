@@ -10,7 +10,8 @@ import java.nio.ByteBuffer;
 ///
 /// [SrtpTransport] protects them with SRTP, keyed by DTLS-SRTP or SDES (`UDP/TLS/RTP/SAVPF`, `RTP/SAVP`); it is the
 /// only one WebRTC allows. [PlainRtpTransport] carries them unprotected, for peers that offer only `RTP/AVP` or
-/// `RTP/AVPF`, such as many SIP trunks.
+/// `RTP/AVPF`, such as many SIP trunks. A [CustomRtpTransport] is the application's own: a path or a protection
+/// Parley does not provide, held to the same buffer and threading contract.
 ///
 /// RTP and RTCP share the path (`rtcp-mux`); a received packet whose second byte is 192 to 223 is RTCP, anything else
 /// RTP. Reduced-size RTCP (a compound packet that does not start with a sender or receiver report) is accepted as
@@ -37,7 +38,8 @@ import java.nio.ByteBuffer;
 /// @spec https://www.rfc-editor.org/rfc/rfc3711.html RFC 3711: The Secure Real-time Transport Protocol (SRTP)
 /// @spec https://www.rfc-editor.org/rfc/rfc5761.html RFC 5761: Multiplexing RTP Data and Control Packets on a Single Port
 /// @spec https://www.rfc-editor.org/rfc/rfc5506.html RFC 5506: Support for Reduced-Size Real-Time Transport Control Protocol (RTCP): Opportunities and Consequences
-public sealed interface RtpTransport extends AutoCloseable permits SrtpTransport, PlainRtpTransport {
+public sealed interface RtpTransport extends AutoCloseable permits SrtpTransport, PlainRtpTransport,
+        CustomRtpTransport {
     /// Protects and sends one RTP packet.
     ///
     /// @param plainRtp the packet between position and limit

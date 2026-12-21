@@ -646,6 +646,7 @@ public final class MediaTransport implements AutoCloseable {
                 case null -> true;
                 case SrtpTransport srtp -> srtp.isClosed();
                 case PlainRtpTransport plain -> plain.isClosed();
+                case CustomRtpTransport _ -> throw new AssertionError("a media transport builds its own transports");
             };
             return closedRtp && (dtls == null || dtls.state() == DtlsState.CLOSED);
         }
