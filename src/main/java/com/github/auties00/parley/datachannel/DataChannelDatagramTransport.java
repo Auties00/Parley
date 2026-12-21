@@ -1,7 +1,9 @@
 package com.github.auties00.parley.datachannel;
 
+import com.github.auties00.parley.cc.CongestionSignal;
 import com.github.auties00.parley.diagnostics.ContextLogger;
 import com.github.auties00.parley.net.DatagramTransport;
+import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.PacketReceiver;
 
 import java.io.IOException;
@@ -36,9 +38,10 @@ import java.util.function.LongConsumer;
 /// [PacketReceiver] says: the receiver may modify it in place, as an SRTP layer decrypting does, and copies what it
 /// keeps. The copy goes into a buffer the view reuses for the next message, so receiving allocates nothing. Messages
 /// never wait in the channel, so the channel's receive bounds and [DataChannel#receive()] do not apply. The arrival
-/// time passed with each datagram is that of the lower-layer datagram that completed the message, on the clock of the
-/// transport below the association (DTLS stamps its records with the clock of its configuration, which a runtime
-/// sets), so layers above that share that clock can compare it with their own readings.
+/// time passed with each datagram is when the association completed the message, read from the association's
+/// [SctpConfig#clock()] on the thread that pushed the last lower-layer datagram in. A configuration built with
+/// [SctpConfig#withRuntime(com.github.auties00.parley.net.ParleyRuntime)] holds the runtime's clock, so layers above
+/// that share the runtime, such as an RTP session built on it, can compare the arrival with their own readings.
 ///
 /// Messages the association kept for the channel before it could receive them (that arrived before a negotiated
 /// channel was created, or while the stream's previous channel was closing) reach the receiver too, in order and
@@ -53,7 +56,20 @@ import java.util.function.LongConsumer;
 /// channel's send buffer are the sender's backpressure signal: a listener set with
 /// [#setBufferedAmountListener(LongConsumer)] is told the channel's [DataChannel#bufferedAmount()] after every
 /// datagram the view sends or drops, on the sending thread, and when the amount falls to the channel's
-/// [DataChannel#bufferedAmountLowThreshold()], on the association's thread.
+/// [DataChannel#bufferedAmountLowThreshold()], on the association's thread. A [CongestionSignal] set with
+/// [#setCongestionSignal(CongestionSignal, MonotonicClock)], such as the congestion controller of the RTP session that
+/// sends through the view, is told the same amount at the same moments through
+/// [CongestionSignal#onSendBufferLevel(long, long)], so a controller that acts on that report sees the data
+/// channel's backlog build before any RTP feedback reports it. The built-in estimator,
+/// [com.github.auties00.parley.cc.CongestionController#gcc(com.github.auties00.parley.cc.CongestionConfig)], ignores
+/// the report: only a controller of the application's own that implements it, such as one for a path whose
+/// bottleneck is the send buffer, acts on it.
+///
+/// {@snippet lang = java :
+/// var carrier = channel.asDatagramTransport(53);
+/// // a custom controller of the RTP session over the carrier, and the clock of the configuration it was built from
+/// carrier.setCongestionSignal(controller, config.clock());
+/// }
 ///
 /// # Threading
 ///
@@ -70,6 +86,17 @@ public final class DataChannelDatagramTransport implements DatagramTransport {
     private static final LongConsumer NO_LISTENER = _ -> {
     };
 
+    /// A congestion signal and the clock its reports are stamped with, swapped as one so a report never pairs a
+    /// signal with another signal's clock.
+    ///
+    /// @param signal the signal
+    /// @param clock  the clock of the signal's controller
+    private record SignalBinding(CongestionSignal signal, MonotonicClock clock) {
+    }
+
+    /// The binding until the application sets a signal: nothing is told.
+    private static final SignalBinding NO_SIGNAL = new SignalBinding(CongestionSignal.none(), MonotonicClock.system());
+
     /// The largest message whose copy goes into the reused receive buffer, which never grows past it: a larger one is
     /// copied into a buffer of its own.
     static final int MAX_RECEIVE_SCRATCH = 64 * 1024;
@@ -82,6 +109,9 @@ public final class DataChannelDatagramTransport implements DatagramTransport {
 
     /// The listener of the buffered amount; [#NO_LISTENER] until one is set.
     private volatile LongConsumer bufferedAmountListener;
+
+    /// The congestion signal told of the buffered amount; [#NO_SIGNAL] until one is set.
+    private volatile SignalBinding congestionSignal;
 
     /// The array received messages are copied into, reused for the next one; only the delivery thread touches it.
     private byte[] scratch;
@@ -114,6 +144,7 @@ public final class DataChannelDatagramTransport implements DatagramTransport {
         this.channel = channel;
         this.ppid = ppid;
         this.bufferedAmountListener = NO_LISTENER;
+        this.congestionSignal = NO_SIGNAL;
         this.scratch = new byte[1500];
         this.scratchView = ByteBuffer.wrap(scratch);
         this.datagramsSent = new AtomicLong();
@@ -152,10 +183,7 @@ public final class DataChannelDatagramTransport implements DatagramTransport {
         } else {
             droppedSends.incrementAndGet();
         }
-        var listener = bufferedAmountListener;
-        if (listener != NO_LISTENER) {
-            notifyListener(listener);
-        }
+        notifyBufferedAmount();
     }
 
     /// Sets the receiver of incoming datagrams, replacing the previous one; datagrams that arrive while none is set
@@ -177,6 +205,26 @@ public final class DataChannelDatagramTransport implements DatagramTransport {
     /// @param listener the listener
     public void setBufferedAmountListener(LongConsumer listener) {
         this.bufferedAmountListener = Objects.requireNonNull(listener, "listener");
+    }
+
+    /// Sets the congestion signal told of the channel's buffered amount, replacing the previous one; the same
+    /// signal again with another clock replaces the clock.
+    ///
+    /// The signal's [CongestionSignal#onSendBufferLevel(long, long)] is called with [DataChannel#bufferedAmount()]
+    /// and the time `clock` reads, at the moments the listener of [#setBufferedAmountListener(LongConsumer)] is: after
+    /// each datagram the view sends or drops, on the sending thread, and when the amount falls to the channel's
+    /// [DataChannel#bufferedAmountLowThreshold()], on the association's thread. It runs with no lock held but on
+    /// threads that carry traffic, so it must not block; an exception it throws is logged. [CongestionSignal#none()]
+    /// turns the reports off. A signal that does not implement the report ignores it, as the built-in estimator does.
+    ///
+    /// @param signal the signal, such as the [com.github.auties00.parley.cc.CongestionController] of the RTP
+    ///               session that sends through the view
+    /// @param clock  the clock the reports are stamped with, the controller's: the clock of the
+    ///               [com.github.auties00.parley.cc.CongestionConfig] it was created from
+    public void setCongestionSignal(CongestionSignal signal, MonotonicClock clock) {
+        Objects.requireNonNull(signal, "signal");
+        Objects.requireNonNull(clock, "clock");
+        this.congestionSignal = signal == CongestionSignal.none() ? NO_SIGNAL : new SignalBinding(signal, clock);
     }
 
     /// {@return the largest datagram the view sends: the channel's [DataChannel#maxMessageSize()], the negotiated
@@ -224,18 +272,34 @@ public final class DataChannelDatagramTransport implements DatagramTransport {
     /// Tells the listener of the buffered amount, if any, the channel's amount now; called on the association's
     /// thread when the amount fell to the channel's threshold.
     void onBufferedAmountLow() {
-        var listener = bufferedAmountListener;
-        if (listener != NO_LISTENER) {
-            notifyListener(listener);
-        }
+        notifyBufferedAmount();
     }
 
-    private void notifyListener(LongConsumer listener) {
-        try {
-            listener.accept(channel.bufferedAmount());
-        } catch (RuntimeException exception) {
-            if (LOGGER.isLoggable(System.Logger.Level.WARNING)) {
-                LOGGER.log(System.Logger.Level.WARNING, "a buffered amount listener failed", exception);
+    /// Tells the listener of the buffered amount and the congestion signal, when either is set, the channel's amount
+    /// now, read once for both.
+    private void notifyBufferedAmount() {
+        var listener = bufferedAmountListener;
+        var binding = congestionSignal;
+        if (listener == NO_LISTENER && binding == NO_SIGNAL) {
+            return;
+        }
+        var amount = channel.bufferedAmount();
+        if (listener != NO_LISTENER) {
+            try {
+                listener.accept(amount);
+            } catch (RuntimeException exception) {
+                if (LOGGER.isLoggable(System.Logger.Level.WARNING)) {
+                    LOGGER.log(System.Logger.Level.WARNING, "a buffered amount listener failed", exception);
+                }
+            }
+        }
+        if (binding != NO_SIGNAL) {
+            try {
+                binding.signal().onSendBufferLevel(amount, binding.clock().nanos());
+            } catch (RuntimeException exception) {
+                if (LOGGER.isLoggable(System.Logger.Level.WARNING)) {
+                    LOGGER.log(System.Logger.Level.WARNING, "a congestion signal failed", exception);
+                }
             }
         }
     }
@@ -244,7 +308,7 @@ public final class DataChannelDatagramTransport implements DatagramTransport {
     ///
     /// @param messagePpid  the message's payload protocol identifier
     /// @param payload      the message, read-only, between its position and limit; its position is not changed
-    /// @param arrivalNanos the arrival time of the datagram that completed the message
+    /// @param arrivalNanos when the association completed the message, on its clock
     void deliver(long messagePpid, ByteBuffer payload, long arrivalNanos) {
         if (!acknowledged) {
             acknowledged = true;

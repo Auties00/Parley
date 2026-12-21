@@ -41,15 +41,14 @@ import java.util.concurrent.TimeUnit;
 ///   channel carries through SCTP and DTLS to the relay, which unprotects it.
 ///
 /// Every step runs on the thread that sent the packet, so the operation waits for the delivery by spinning, which
-/// parks nothing. Run with `-prof com.github.auties00.parley.jmh.ThreadParkProfiler`: what parks remain come from the
-/// threads that run on their own beside the path (the SCTP association's timer and writer, the session's RTCP timer,
-/// the pacer), not from a hand-off of each packet. Parley's layers take no lock per packet that another thread holds
-/// for long (the view finds its channel, and the channel its room to send, without the transport's lock or the
-/// association's), so nearly all of them are the SCTP association's own: its writer thread takes over the input and
-/// the writes of a thread that finds the association's lock held, which wakes it and now and then parks the sending
-/// thread on that lock. They stay below one park per operation, and removing them takes a change in the association,
-/// not in Parley; the park check gates the figure with a fixed margin and a ceiling below one park per operation, so
-/// a hand-off of every packet in Parley's layers fails it.
+/// parks nothing. Run with `-prof com.github.auties00.parley.jmh.ThreadParkProfiler`: neither direction hands a
+/// packet to another thread. Parley's layers take no lock per packet that another thread holds for long (the view
+/// finds its channel, and the channel its room to send, without the transport's lock or the association's), and the
+/// SCTP association reads its buffered amount without its lock and writes on the sending thread, so the path parks
+/// at most about once in a thousand packets, when a thread that runs beside it (the association's timer, the
+/// session's RTCP timer, the pacer) holds a lock the packet needs. The park check gives the path a fixed margin of
+/// about a third of a park per operation over its baseline and a ceiling below one, so a hand-off of a third of the
+/// packets to another thread fails it.
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)

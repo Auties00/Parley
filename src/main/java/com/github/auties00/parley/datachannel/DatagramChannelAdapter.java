@@ -41,14 +41,8 @@ final class DatagramChannelAdapter implements PushPacketTransport {
     /// reach it before any that arrive later; never held while a datagram is pushed into the socket.
     private final ReentrantLock startLock;
 
-    /// The datagrams received before the socket started, with their arrival times; guarded by [#startLock], `null`
-    /// once it started.
-    private ArrayDeque<Early> early;
-
-    /// The arrival time of the datagram last pushed into the socket, on the clock of the transport below; written
-    /// before each push, so the messages the push completes, which the socket hands out on the pushing thread before
-    /// it returns, take it as theirs.
-    private volatile long arrivalNanos;
+    /// The datagrams received before the socket started; guarded by [#startLock], `null` once it started.
+    private ArrayDeque<ByteBuffer> early;
 
     /// The socket's receiver, `null` until the socket starts; written with [#startLock] held.
     private volatile PacketReceiver socket;
@@ -87,7 +81,7 @@ final class DatagramChannelAdapter implements PushPacketTransport {
             }
             var bytes = new byte[packet.remaining()];
             packet.duplicate().get(bytes);
-            push(ByteBuffer.wrap(bytes), arrivalNanos);
+            push(ByteBuffer.wrap(bytes));
         }
 
         @Override
@@ -95,13 +89,12 @@ final class DatagramChannelAdapter implements PushPacketTransport {
             if (closed || !packet.hasRemaining()) {
                 return;
             }
-            push(packet, arrivalNanos);
+            push(packet);
         }
 
-        private void push(ByteBuffer datagram, long arrival) {
+        private void push(ByteBuffer datagram) {
             var started = socket;
             if (started != null) {
-                DatagramChannelAdapter.this.arrivalNanos = arrival;
                 started.receive(datagram);
                 return;
             }
@@ -110,7 +103,7 @@ final class DatagramChannelAdapter implements PushPacketTransport {
                 started = socket;
                 if (started == null) {
                     if (early.size() < EARLY_CAPACITY) {
-                        early.addLast(new Early(datagram, arrival));
+                        early.addLast(datagram);
                     } else {
                         droppedDatagrams.incrementAndGet();
                     }
@@ -119,22 +112,8 @@ final class DatagramChannelAdapter implements PushPacketTransport {
             } finally {
                 startLock.unlock();
             }
-            DatagramChannelAdapter.this.arrivalNanos = arrival;
             started.receive(datagram);
         }
-    }
-
-    /// A datagram received before the socket started.
-    ///
-    /// @param datagram the datagram, owned by the adapter
-    /// @param arrival  its arrival time, on the clock of the transport below
-    private record Early(ByteBuffer datagram, long arrival) {
-    }
-
-    /// {@return the arrival time of the datagram last pushed into the socket, on the clock of the transport below:
-    /// for a message the socket hands out, the arrival of the datagram that completed it}
-    long arrivalNanos() {
-        return arrivalNanos;
     }
 
     /// Pushes the datagrams kept so far into `receiver`, in order, then every later one as it arrives; tells it the
@@ -155,8 +134,7 @@ final class DatagramChannelAdapter implements PushPacketTransport {
                 startLock.unlock();
                 try {
                     for (var datagram : batch) {
-                        arrivalNanos = datagram.arrival();
-                        receiver.receive(datagram.datagram());
+                        receiver.receive(datagram);
                     }
                 } finally {
                     startLock.lock();

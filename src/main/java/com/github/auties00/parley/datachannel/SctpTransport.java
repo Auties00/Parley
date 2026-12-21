@@ -10,6 +10,7 @@ import com.github.auties00.parley.event.EventSource;
 import com.github.auties00.parley.event.EventStream;
 import com.github.auties00.parley.event.Subscription;
 import com.github.auties00.parley.net.DatagramTransport;
+import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.timeout.Timeouts;
@@ -512,6 +513,7 @@ public final class SctpTransport implements AutoCloseable {
             connected = SctpSocket.builder(channel)
                     .name("parley-sctp")
                     .threadFactory(ParleyRuntime.roleThreads(config.threadFactory(), ParleyThreadRole.TIMER))
+                    .clock(config.clock()::nanos)
                     .announcedMaximumIncomingStreams(announcedStreams)
                     .announcedMaximumOutgoingStreams(announcedStreams)
                     .onBufferedAmountLow(this::onBufferedAmountLow)
@@ -2037,13 +2039,13 @@ public final class SctpTransport implements AutoCloseable {
         /// The association whose messages this takes.
         private final SctpSocket current = socket;
 
-        /// The adapter that pushes the association's datagrams, whose last arrival time each message takes.
-        private final DatagramChannelAdapter source = adapter;
+        /// The clock of the association, which stamps each message as it completes.
+        private final MonotonicClock clock = config.clock();
 
         @Override
         public void onMessage(Message message) {
             try {
-                handleMessage(current, message, source.arrivalNanos());
+                handleMessage(current, message, clock.nanos());
             } catch (RuntimeException exception) {
                 LOGGER.log(System.Logger.Level.ERROR, "SCTP message delivery failed", exception);
                 closeReason = "the message delivery failed: " + exception;
@@ -2807,7 +2809,7 @@ public final class SctpTransport implements AutoCloseable {
     ///
     /// @param ppid         the payload protocol identifier, any but `50`
     /// @param payload      the payload, a read-only buffer the association hands over and never writes to again
-    /// @param arrivalNanos the arrival time of the datagram that completed the message
+    /// @param arrivalNanos when the association completed the message, on its clock
     /// @spec https://www.rfc-editor.org/rfc/rfc8831.html RFC 8831: WebRTC Data Channels
     ReceivedMessage decode(long ppid, ByteBuffer payload, long arrivalNanos) {
         var size = payload.remaining();

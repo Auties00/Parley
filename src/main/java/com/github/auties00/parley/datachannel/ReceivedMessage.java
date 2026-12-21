@@ -8,7 +8,7 @@ package com.github.auties00.parley.datachannel;
 /// @param cost         what it counts toward the receive bounds: at least the bytes its payload takes on the heap,
 ///                     plus [#OVERHEAD] for the objects that hold it, so even an empty message is never queued for free
 /// @param ppid         the payload protocol identifier it arrived with
-/// @param arrivalNanos the arrival time of the datagram that completed it, on the clock of the transport below
+/// @param arrivalNanos when the association completed it, on the association's [SctpConfig#clock()]
 record ReceivedMessage(DataChannelMessage message, int size, long cost, long ppid, long arrivalNanos) {
     /// The bytes charged for each received message on top of its payload: about what the message, its payload's
     /// holder and its slot in a queue take on the heap, rounded up.
@@ -19,7 +19,7 @@ record ReceivedMessage(DataChannelMessage message, int size, long cost, long ppi
     /// @param message      the message
     /// @param size         its payload size in bytes, on the wire
     /// @param ppid         the payload protocol identifier it arrived with
-    /// @param arrivalNanos the arrival time of the datagram that completed it
+    /// @param arrivalNanos when the association completed it
     ReceivedMessage(DataChannelMessage message, int size, long ppid, long arrivalNanos) {
         this(message, size, costOf(message, size), ppid, arrivalNanos);
     }

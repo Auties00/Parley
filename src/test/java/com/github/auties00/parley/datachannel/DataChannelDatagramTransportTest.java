@@ -1,9 +1,17 @@
 package com.github.auties00.parley.datachannel;
 
+import com.github.auties00.parley.cc.ComposedController;
+import com.github.auties00.parley.cc.CongestionConfig;
+import com.github.auties00.parley.cc.CongestionSignal;
 import com.github.auties00.parley.dtls.DtlsRole;
 import com.github.auties00.parley.net.DatagramTransport;
+import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.PacketReceiver;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.payload.PacketizedPayload;
+import com.github.auties00.parley.rtp.session.OutgoingPacketScheduler;
 import com.github.auties00.parley.rtp.session.RtpSession;
+import com.github.auties00.parley.rtp.session.SendStreamConfig;
 import com.github.auties00.parley.transport.PlainRtpTransport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -15,6 +23,7 @@ import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -61,9 +70,16 @@ class DataChannelDatagramTransportTest {
 
     /// Connects the two ends, the server's association running over what `serverPath` makes of its end of the pipe.
     private Ends connect(SctpConfig clientConfig, UnaryOperator<DatagramTransport> serverPath) throws Exception {
+        return connect(clientConfig, SctpConfig.defaults(), serverPath);
+    }
+
+    /// Connects the two ends, the server's association configured by `serverConfig` and running over what
+    /// `serverPath` makes of its end of the pipe.
+    private Ends connect(SctpConfig clientConfig, SctpConfig serverConfig, UnaryOperator<DatagramTransport> serverPath)
+            throws Exception {
         var pipe = LoopbackDatagramTransport.pair();
         var client = SctpTransport.overDatagrams(pipe[0], clientConfig);
-        var server = SctpTransport.overDatagrams(serverPath.apply(pipe[1]), SctpConfig.defaults());
+        var server = SctpTransport.overDatagrams(serverPath.apply(pipe[1]), serverConfig);
         opened.add(client);
         opened.add(server);
         var local = client.createDataChannel("carrier", carrier());
@@ -121,10 +137,13 @@ class DataChannelDatagramTransportTest {
         }
 
         @Test
-        @DisplayName("passes the arrival time of the datagram below up to an RTP session on the same clock")
+        @DisplayName("stamps each message with the association's runtime clock, which an RTP session on it shares")
         void arrivalTime() throws Exception {
             var clock = new AtomicLong(5_000_000_000L);
-            var ends = connect(SctpConfig.defaults(), path -> new StampedPath(path, clock::get));
+            var runtime = ParleyRuntime.builder().clock(clock::get).build();
+            // The path stamps a clock of its own, which the association's clock replaces
+            var ends = connect(SctpConfig.defaults(), SctpConfig.defaults().withRuntime(runtime),
+                    path -> new StampedPath(path, () -> 42));
             var sender = ends.local().asDatagramTransport(BINARY);
             var view = ends.remote().asDatagramTransport(BINARY);
             var arrivals = new LinkedBlockingQueue<Long>();
@@ -314,6 +333,75 @@ class DataChannelDatagramTransportTest {
             assertTrue(ends.local().readyState() == DataChannelState.CLOSING
                     || ends.local().readyState() == DataChannelState.CLOSED);
             assertThrows(ClosedChannelException.class, () -> view.send(ByteBuffer.allocate(1)));
+        }
+    }
+
+    @Nested
+    @DisplayName("congestion signal")
+    class Signal {
+        @Test
+        @DisplayName("tells the signal the buffered amount the listener hears, stamped by the signal's clock")
+        void levels() throws Exception {
+            var ends = connect(SctpConfig.defaults().withMaxBufferedAmount(4_000));
+            var view = ends.local().asDatagramTransport(BINARY);
+            var amounts = new CopyOnWriteArrayList<Long>();
+            var levels = new CopyOnWriteArrayList<long[]>();
+            view.setBufferedAmountListener(amounts::add);
+            view.setCongestionSignal(new CongestionSignal() {
+                @Override
+                public void onSendBufferLevel(long bytes, long nanos) {
+                    levels.add(new long[]{bytes, nanos});
+                }
+            }, () -> 42L);
+            ends.pipe()[0].setDrop(_ -> true);
+            var payload = ByteBuffer.wrap(new byte[1_000]);
+            for (var index = 0; index < 50; index++) {
+                view.send(payload);
+            }
+            assertEquals(amounts.size(), levels.size(), "the signal heard every report the listener heard");
+            for (var index = 0; index < levels.size(); index++) {
+                assertEquals(amounts.get(index), levels.get(index)[0]);
+                assertEquals(42L, levels.get(index)[1]);
+            }
+            assertTrue(levels.stream().anyMatch(level -> level[0] > ComposedController.BUFFER_LIMIT),
+                    "the buffer backed up");
+            view.setCongestionSignal(CongestionSignal.none(), () -> 0L);
+            var before = levels.size();
+            view.send(payload);
+            assertEquals(before, levels.size(), "none() turns the reports off");
+        }
+
+        @Test
+        @DisplayName("lets an RTP session's custom controller see the channel back up before any feedback")
+        void sessionController() throws Exception {
+            var ends = connect(SctpConfig.defaults().withMaxBufferedAmount(20_000));
+            var view = ends.local().asDatagramTransport(BINARY);
+            var start = 400_000L;
+            var session = RtpSession.builder(PlainRtpTransport.over(view)).localSsrc(0x10).cname("carrier")
+                    .congestionController(ComposedController::new, CongestionConfig.defaults()
+                            .withBitrates(50_000, start, 2_000_000))
+                    .build();
+            try {
+                var controller = (ComposedController) session.congestionController().orElseThrow();
+                view.setCongestionSignal(controller, MonotonicClock.system());
+                // The peer stops acknowledging, so every datagram stays in the channel's buffer
+                ends.pipe()[0].setDrop(_ -> true);
+                var stream = session.createSendStream(SendStreamConfig.bySsrc(0x2000, 111, 48_000).build());
+                for (var index = 0; index < 40; index++) {
+                    stream.send(List.of(new PacketizedPayload(ByteBuffer.wrap(new byte[500]), true, Map.of())),
+                            index * 960L, OutgoingPacketScheduler.Priority.AUDIO);
+                }
+                assertEquals(40, controller.packetsSent.get());
+                assertTrue(controller.bufferLevels.size() >= 40, "every datagram reported a level");
+                assertTrue(controller.bufferLevels.getLast() > ComposedController.BUFFER_LIMIT,
+                        "levels: " + controller.bufferLevels);
+                assertTrue(controller.currentTarget().bitsPerSecond() < start,
+                        "the controller backed off: " + controller.currentTarget());
+                assertTrue(controller.pacer().isCongested(), "the controller held its pacer");
+                assertEquals(0, controller.feedbacks.get(), "with no RTCP feedback at all");
+            } finally {
+                session.close();
+            }
         }
     }
 
