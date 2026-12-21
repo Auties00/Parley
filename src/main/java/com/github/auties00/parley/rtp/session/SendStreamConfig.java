@@ -1,6 +1,7 @@
 package com.github.auties00.parley.rtp.session;
 
 import com.github.auties00.parley.rtp.extension.HeaderExtensionMap;
+import com.github.auties00.parley.rtp.extension.HeaderExtensionUris;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.time.Duration;
@@ -16,7 +17,16 @@ import java.util.function.Consumer;
 /// The negotiated parameters of one outgoing RTP stream: one encoding of one m-section, so a simulcast sender has
 /// one per RID.
 ///
-/// @param mid            the MID of the m-section, written in the MID header extension when negotiated
+/// # Without SDP
+///
+/// Nothing here needs an offer and an answer: an application whose own signaling, or whose protocol, fixes the SSRCs,
+/// payload types and extension ids builds the configuration from them ([#bySsrc(long, int, int)]). The SSRC is the
+/// caller's, so a stream keeps it as long as the session's [CollisionPolicy] does; several payload types share the
+/// stream's sequence numbers through [alternatives][Builder#alternative(int, int)]; and without a MID the stream is
+/// told apart by its SSRC alone, as a receiver bound by SSRC ([ReceiveStreamConfig#bySsrc(long, int, int)]) expects.
+///
+/// @param mid            the MID of the m-section, written in the MID header extension when negotiated; empty for
+///                       a stream of no m-section, which then cannot negotiate the MID extension
 /// @param rid            the RID of the encoding, written in the RID header extension when negotiated; empty without
 ///                       simulcast
 /// @param ssrc           the media SSRC, an unsigned 32-bit value
@@ -35,13 +45,15 @@ import java.util.function.Consumer;
 /// @param alternatives   the other negotiated payload types the stream may send frames with, keyed by payload type,
 ///                       as an encoding that selects another codec needs: they share the source, its sequence numbers
 ///                       and its retransmission history
+/// @param stamper        writes the element of the extensions' [stamped URI][HeaderExtensionMap#stampedUri()] in
+///                       each packet as it leaves; [SendTimeStamper#NONE] by default, which writes none
 /// @spec https://www.rfc-editor.org/rfc/rfc4588.html RFC 4588: RTP Retransmission Payload Format
 /// @spec https://www.rfc-editor.org/rfc/rfc8853.html RFC 8853: Using Simulcast in Session Description Protocol (SDP) and RTP Sessions
 public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, OptionalLong rtxSsrc, int payloadType,
                                OptionalInt rtxPayloadType, int clockRate, HeaderExtensionMap extensions,
                                Set<FeedbackMechanism> feedback, Optional<RedConfig> red, Optional<FecConfig> fec,
                                Duration historyLength, Consumer<? super KeyFrameRequest> keyFrameRequestListener,
-                               Map<Integer, Alternative> alternatives) {
+                               Map<Integer, Alternative> alternatives, SendTimeStamper stamper) {
     /// Another payload type a stream may send its frames with.
     ///
     /// @param clockRate      the RTP clock rate of the payload type, in hertz
@@ -66,7 +78,11 @@ public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, Opti
     ///
     /// @throws IllegalArgumentException if a field is out of range, only one of `rtxSsrc` and `rtxPayloadType` is
     ///                                  present, RED and ULPFEC are both configured, `historyLength` is not
-    ///                                  positive, or an alternative is the media payload type
+    ///                                  positive, an alternative is the media payload type, `mid` is empty while
+    ///                                  the MID extension is negotiated, or a stamper is given while the extensions
+    ///                                  name no stamped URI, do not negotiate it, or carry a constant extension
+    ///                                  ([HeaderExtensionMap#withConstantExtension(java.nio.ByteBuffer)]), which
+    ///                                  replaces every element the stream would write
     public SendStreamConfig {
         Objects.requireNonNull(mid, "mid cannot be null");
         Objects.requireNonNull(rid, "rid cannot be null");
@@ -98,6 +114,21 @@ public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, Opti
         if (alternatives.containsKey(payloadType)) {
             throw new IllegalArgumentException("an alternative cannot be the media payload type " + payloadType);
         }
+        if (mid.isEmpty() && extensions.contains(HeaderExtensionUris.MID)) {
+            throw new IllegalArgumentException("a stream without a MID cannot negotiate the MID extension");
+        }
+        Objects.requireNonNull(stamper, "stamper cannot be null");
+        if (stamper != SendTimeStamper.NONE) {
+            var uri = extensions.stampedUri().orElseThrow(
+                    () -> new IllegalArgumentException("a stamper needs the extensions to name a stamped URI"));
+            if (!extensions.contains(uri)) {
+                throw new IllegalArgumentException("the stamped URI is not negotiated: " + uri);
+            }
+            if (extensions.constantExtension().isPresent()) {
+                throw new IllegalArgumentException("a stream that writes a constant extension writes no element to "
+                        + "stamp");
+            }
+        }
     }
 
     /// {@return the clock rate of `payloadType`, the media one or an alternative, or `-1` when the stream does not
@@ -118,7 +149,7 @@ public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, Opti
                 ? new FecConfig.Flexfec(flexfec.payloadType(), newSsrc, flexfec.draft03(),
                 flexfec.protectionPercent(), flexfec.scheme()) : value);
         return new SendStreamConfig(mid, rid, media, rtx, payloadType, rtxPayloadType, clockRate, extensions, feedback,
-                red, repair, historyLength, keyFrameRequestListener, alternatives);
+                red, repair, historyLength, keyFrameRequestListener, alternatives, stamper);
     }
 
     /// {@return a builder with the required fields set and the rest empty or default}
@@ -129,6 +160,16 @@ public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, Opti
     /// @param clockRate   the RTP clock rate in hertz
     public static Builder builder(String mid, long ssrc, int payloadType, int clockRate) {
         return new Builder(mid, ssrc, payloadType, clockRate);
+    }
+
+    /// {@return a builder for a stream of no m-section, identified by its SSRC alone: its MID is empty, and the rest
+    /// is empty or default}
+    ///
+    /// @param ssrc        the media SSRC, the caller's
+    /// @param payloadType the media payload type
+    /// @param clockRate   the RTP clock rate in hertz
+    public static Builder bySsrc(long ssrc, int payloadType, int clockRate) {
+        return new Builder("", ssrc, payloadType, clockRate);
     }
 
     /// Builds a [SendStreamConfig] field by field.
@@ -148,6 +189,7 @@ public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, Opti
         private Consumer<? super KeyFrameRequest> keyFrameRequestListener = _ -> {
         };
         private final Map<Integer, Alternative> alternatives = new java.util.LinkedHashMap<>();
+        private SendTimeStamper stamper = SendTimeStamper.NONE;
 
         private Builder(String mid, long ssrc, int payloadType, int clockRate) {
             this.mid = mid;
@@ -254,12 +296,22 @@ public record SendStreamConfig(String mid, Optional<String> rid, long ssrc, Opti
             return this;
         }
 
+        /// Has `stamper` write the element of the extensions' [stamped URI][HeaderExtensionMap#stampedUri()] in every
+        /// packet as it leaves.
+        ///
+        /// @param stamper the stamper
+        /// @return this builder
+        public Builder stamper(SendTimeStamper stamper) {
+            this.stamper = Objects.requireNonNull(stamper, "stamper cannot be null");
+            return this;
+        }
+
         /// {@return the configuration}
         ///
         /// @throws IllegalArgumentException if the fields are inconsistent, as [SendStreamConfig] checks
         public SendStreamConfig build() {
             return new SendStreamConfig(mid, rid, ssrc, rtxSsrc, payloadType, rtxPayloadType, clockRate, extensions,
-                    feedback, red, fec, historyLength, keyFrameRequestListener, alternatives);
+                    feedback, red, fec, historyLength, keyFrameRequestListener, alternatives, stamper);
         }
     }
 }

@@ -10,6 +10,20 @@
 /// - [OutgoingPacketScheduler] and [TransportFeedbackObserver] are the hooks a congestion controller plugs into: the
 ///   pacer, and the observer of sent packets and feedback.
 /// - [RtpStreamRewriter] keeps one output stream continuous across the simulcast switches of an SFU.
+/// - [SendTimeStamper] writes an element of each packet as it leaves, as the session does for the transport-wide
+///   sequence number and the absolute send time.
+/// - [RtpRawStream] ([RawStreamConfig]) sends clockless data, such as application metadata, on an SSRC of its own,
+///   and [RtpSession#routeRaw(int, com.github.auties00.parley.net.PacketReceiver)] receives it ahead of every
+///   receive stream.
+/// - [RtcpConfig] shapes the session's RTCP: an [RtcpIntervalPolicy] times the regular reports, an
+///   [RtcpCompoundPolicy] groups reports and feedback into datagrams, and [RtcpReportContributor]s add packets of the
+///   application's own to each report.
+/// - [FrameTransform] changes the media bytes in place within declared room, on whole frames or on each payload, as
+///   end-to-end encryption does.
+///
+/// Nothing here needs SDP: streams bind by SSRC alone ([ReceiveStreamConfig#bySsrc(long, int, int)],
+/// [SendStreamConfig#bySsrc(long, int, int)]), and a session runs over any `RtpTransport`, the application's own
+/// included.
 ///
 /// Statistics are immutable snapshots ([SendStreamStatistics], [ReceiveStreamStatistics]). A local SSRC that changes
 /// after a collision is reported as an [SsrcChange], and a [CollisionPolicy] decides whether a collision changes one;

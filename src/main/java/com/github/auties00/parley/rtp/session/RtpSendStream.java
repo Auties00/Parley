@@ -1,11 +1,14 @@
 package com.github.auties00.parley.rtp.session;
 
 import com.github.auties00.parley.collect.LongRing;
+import com.github.auties00.parley.media.EncodedFrame;
 import com.github.auties00.parley.payload.PacketizedPayload;
+import com.github.auties00.parley.payload.Packetizer;
 import com.github.auties00.parley.rtp.NtpTime;
 import com.github.auties00.parley.rtp.SequenceNumbers;
 import com.github.auties00.parley.rtp.RtpFormatException;
 import com.github.auties00.parley.rtp.RtpPacket;
+import com.github.auties00.parley.rtp.ExtensionLayout;
 import com.github.auties00.parley.rtp.RtpPacketWriter;
 import com.github.auties00.parley.rtp.extension.HeaderExtensionUris;
 import com.github.auties00.parley.rtp.extension.Mid;
@@ -47,6 +50,16 @@ import java.util.function.Consumer;
 /// them for retransmission, generates FEC at the end of each frame, and hands everything to the session's
 /// [OutgoingPacketScheduler]. [#forward(RtpPacket, int, Map, boolean, long)] does the same for packets an SFU
 /// forwards without decoding them, RED and FEC included.
+/// [#send(EncodedFrame, Packetizer, OutgoingPacketScheduler.Priority)] packetizes a frame first.
+///
+/// # Transforms
+///
+/// A [FrameTransform] changes the media bytes in place before they are sent: [#setFrameTransform(FrameTransform)] on
+/// each frame given to [#send(EncodedFrame, Packetizer, OutgoingPacketScheduler.Priority)], before packetization, and
+/// [#setPacketTransform(FrameTransform)] on each media payload, after packetization, for audio or any stream whose
+/// receiver transforms packet by packet. Retransmissions, RED and FEC carry the transformed bytes; forwarded packets,
+/// telephone events and padding are not transformed. A transform that drops a frame or payload drops the whole
+/// frame, which [#transformDrops()] counts.
 ///
 /// NACKs from the peer are served from the history without involving the application: as RTX when negotiated, as
 /// FlexFEC retransmissions when that scheme was chosen, otherwise by resending the original packet; a packet already
@@ -125,6 +138,31 @@ public final class RtpSendStream {
     /// numbered in the media sequence space reaches the scheduler before the next number is taken. Taken before the
     /// session lock, never while holding it.
     private final ReentrantLock frameLock = new ReentrantLock();
+
+    /// The transform of the frames given to [#send(EncodedFrame, Packetizer, OutgoingPacketScheduler.Priority)].
+    private volatile FrameTransform frameTransform = FrameTransform.NONE;
+
+    /// The transform of every media payload.
+    private volatile FrameTransform packetTransform = FrameTransform.NONE;
+
+    /// The frames a transform dropped, guarded by [#frameLock].
+    private long transformDrops;
+
+    /// The bytes the payloads of the frame being sent are transformed in, grown on demand and reused, guarded by
+    /// [#frameLock].
+    private byte[] transformArena = new byte[0];
+
+    /// A writable buffer over [#transformArena], handed to the packet transform.
+    private ByteBuffer transformBuffer = ByteBuffer.wrap(transformArena);
+
+    /// A view over [#transformArena], moved to each transformed payload in turn as it is written into its packet.
+    private ByteBuffer transformView = ByteBuffer.wrap(transformArena);
+
+    /// The absolute index in [#transformArena] of each transformed payload of the frame being sent.
+    private int[] transformedOffsets = new int[8];
+
+    /// The length of each transformed payload of the frame being sent.
+    private int[] transformedLengths = new int[8];
     /// Whether a frame is between its first packet and its FEC; guarded by the session lock. Padding then stays off
     /// the media sequence space, which the frame is still numbering.
     private boolean frameInProgress;
@@ -143,6 +181,24 @@ public final class RtpSendStream {
     private volatile SendStreamConfig config;
     /// The header extension form of the stream's packets, fixed by its negotiated extensions.
     private final ExtensionForm extensionForm;
+    /// The framing of the stream's header extensions: the profile word each form is written under, and whether a
+    /// packet without elements carries an empty block.
+    private final ExtensionLayout layout;
+    /// The header extension every packet of the stream carries in place of its elements, header included, or `null`
+    /// when the stream writes its own elements.
+    private final byte[] constantExtension;
+    /// The stamper of the element of [#stampedId], [SendTimeStamper#NONE] without one.
+    private final SendTimeStamper stamper;
+    /// The id of the element [#stamper] writes at send time, the first element of every packet that carries it, or
+    /// `0` without a stamper.
+    private final int stampedId;
+    /// Whether the stream carries a raw stream: it has no clock, so it sends no sender report and is never padded.
+    private final boolean clockless;
+    /// Whether the packet being written is the first of its frame, as the stamper is told; guarded by the session
+    /// lock.
+    private boolean writingFrameStart;
+    /// Whether the packet being written belongs to a key frame, as the stamper is told; guarded by the session lock.
+    private boolean writingKeyFrame;
     private final OptionalInt midId;
     private final OptionalInt ridId;
     private final OptionalInt repairedRidId;
@@ -327,7 +383,16 @@ public final class RtpSendStream {
     /// @param initialTimestamp       the RTP timestamp a forwarded stream starts at, an unsigned 32-bit value
     RtpSendStream(RtpSession session, SendStreamConfig config, int initialSequence, int initialRtxSequence,
                   int initialFlexfecSequence, long initialTimestamp) {
+        this(session, config, initialSequence, initialRtxSequence, initialFlexfecSequence, initialTimestamp, false);
+    }
+
+    /// Creates a stream, with or without a clock.
+    ///
+    /// @param clockless whether the stream carries a raw stream, which sends no sender report and is never padded
+    RtpSendStream(RtpSession session, SendStreamConfig config, int initialSequence, int initialRtxSequence,
+                  int initialFlexfecSequence, long initialTimestamp, boolean clockless) {
         this.session = session;
+        this.clockless = clockless;
         this.config = config;
         this.keyFrameListener = config.keyFrameRequestListener();
         var extensions = config.extensions();
@@ -336,8 +401,13 @@ public final class RtpSendStream {
                 : OptionalInt.empty();
         this.repairedRidId = config.rid().isPresent() ? extensions.idOf(HeaderExtensionUris.REPAIRED_RTP_STREAM_ID)
                 : OptionalInt.empty();
-        this.transportSequenceId = extensions.idOf(HeaderExtensionUris.TRANSPORT_WIDE_CC);
-        this.absSendTimeId = extensions.idOf(HeaderExtensionUris.ABS_SEND_TIME);
+        this.transportSequenceId = extensions.idOf(extensions.transportSequenceUri());
+        this.absSendTimeId = extensions.idOf(extensions.sendTimeUri());
+        this.layout = extensions.layout();
+        this.constantExtension = extensions.constantExtension().map(RtpSendStream::bytesOf).orElse(null);
+        this.stamper = config.stamper();
+        this.stampedId = stamper == SendTimeStamper.NONE ? 0
+                : extensions.idOf(extensions.stampedUri().orElseThrow()).orElseThrow();
         this.absCaptureTimeId = extensions.idOf(HeaderExtensionUris.ABS_CAPTURE_TIME);
         this.toffsetId = extensions.idOf(HeaderExtensionUris.TOFFSET);
         this.videoTimingId = extensions.idOf(HeaderExtensionUris.VIDEO_TIMING);
@@ -593,7 +663,14 @@ public final class RtpSendStream {
         frameLock.lock();
         try {
             try {
-                built = buildFrame(payloads, rtpTimestamp, priority, frame, payloadType, clockRate, outgoing);
+                var transform = packetTransform;
+                var transformed = transform != FrameTransform.NONE;
+                if (transformed && !transformPayloads(transform, payloads, rtpTimestamp)) {
+                    transformDrops++;
+                    return;
+                }
+                built = buildFrame(payloads, rtpTimestamp, priority, frame, payloadType, clockRate, transformed,
+                        outgoing);
                 next = built < payloads.size() ? successor : null;
                 if (built == payloads.size() || next != null) {
                     // Still under the frame lock, so media-SSRC padding cannot take a number between the frame's
@@ -608,6 +685,210 @@ public final class RtpSendStream {
         }
         if (next != null) {
             next.handOff(payloads.subList(built, payloads.size()), rtpTimestamp, priority, frame, payloadType);
+        }
+    }
+
+    /// Transforms the payloads of one frame with the packet transform, each its header followed by its body, into
+    /// [#transformArena], recording where each result lies. Called holding [#frameLock].
+    ///
+    /// @return whether every payload was transformed; `false` when the transform dropped one, or returned a range
+    ///         outside the room it declared
+    private boolean transformPayloads(FrameTransform transform, List<PacketizedPayload> payloads, long rtpTimestamp) {
+        var headroom = transform.headroom();
+        var tailroom = transform.tailroom();
+        if (headroom < 0 || tailroom < 0) {
+            return false;
+        }
+        var count = payloads.size();
+        var needed = 0L;
+        for (var index = 0; index < count; index++) {
+            needed += (long) headroom + payloads.get(index).length() + tailroom;
+        }
+        if (needed > Integer.MAX_VALUE - 8) {
+            return false;
+        }
+        if (transformArena.length < needed) {
+            var grown = Math.max(needed, Math.min(Integer.MAX_VALUE - 8, 2L * transformArena.length));
+            transformArena = new byte[(int) grown];
+            transformBuffer = ByteBuffer.wrap(transformArena);
+            transformView = ByteBuffer.wrap(transformArena);
+        }
+        if (transformedOffsets.length < count) {
+            transformedOffsets = new int[Math.max(count, 2 * transformedOffsets.length)];
+            transformedLengths = new int[transformedOffsets.length];
+        }
+        var ssrc = config.ssrc();
+        var cursor = 0;
+        for (var index = 0; index < count; index++) {
+            var payload = payloads.get(index);
+            var start = cursor + headroom;
+            var header = payload.header();
+            var headerLength = header.remaining();
+            header.get(header.position(), transformArena, start, headerLength);
+            var body = payload.body();
+            var bodyLength = body.remaining();
+            body.get(body.position(), transformArena, start + headerLength, bodyLength);
+            var length = headerLength + bodyLength;
+            var range = transform.transform(ssrc, rtpTimestamp, transformBuffer, start, length);
+            if (!FrameTransform.isWithin(range, start, length, headroom, tailroom)) {
+                return false;
+            }
+            transformedOffsets[index] = FrameTransform.offsetOf(range);
+            transformedLengths[index] = FrameTransform.lengthOf(range);
+            cursor = start + length + tailroom;
+        }
+        return true;
+    }
+
+    /// Packetizes and sends one frame of the media payload type, recording it in the frame counters of the
+    /// statistics as a key or delta frame with the frame's capture time.
+    ///
+    /// The frame first goes through the [frame transform][#setFrameTransform(FrameTransform)], if one is set, then
+    /// through `packetizer`, and its payloads are sent as [#send(List, long, OutgoingPacketScheduler.Priority,
+    /// FrameInfo, int)] sends them, at the frame's RTP timestamp.
+    ///
+    /// @param frame      the frame
+    /// @param packetizer the packetizer of the stream's payload format
+    /// @param priority   the scheduling priority
+    /// @throws IOException              if the scheduler sends at once and the transport fails
+    /// @throws IllegalArgumentException if the packetizer rejects the frame
+    /// @throws IllegalStateException    if the session is closed
+    public void send(EncodedFrame frame, Packetizer packetizer, OutgoingPacketScheduler.Priority priority)
+            throws IOException {
+        Objects.requireNonNull(frame, "frame cannot be null");
+        var info = FrameInfo.of(frame.keyFrame());
+        if (frame.captureTime().isPresent()) {
+            info = info.withCaptureTime(frame.captureTime().get());
+        }
+        send(frame, packetizer, priority, info, config.payloadType());
+    }
+
+    /// Packetizes and sends one frame with the media payload type or one of the configured
+    /// [alternatives][SendStreamConfig#alternatives()], recording it in the frame counters of the statistics.
+    ///
+    /// The frame first goes through the [frame transform][#setFrameTransform(FrameTransform)], if one is set, then
+    /// through `packetizer`, and its payloads are sent as [#send(List, long, OutgoingPacketScheduler.Priority,
+    /// FrameInfo, int)] sends them, at the frame's RTP timestamp. Frames are transformed, packetized and sent one at
+    /// a time, in the order of the calls.
+    ///
+    /// @implNote This implementation copies a transformed frame into one new array with the transform's room around
+    ///           it, which the payloads then slice, so they stay valid however long the scheduler holds them; an
+    ///           untransformed frame is packetized as it is.
+    /// @param frame       the frame
+    /// @param packetizer  the packetizer of the payload type's format
+    /// @param priority    the scheduling priority
+    /// @param info        what the statistics record of the frame
+    /// @param payloadType the media payload type or an alternative
+    /// @throws IOException              if the scheduler sends at once and the transport fails
+    /// @throws IllegalArgumentException if the packetizer rejects the frame or the stream does not send
+    ///                                  `payloadType`
+    /// @throws IllegalStateException    if the session is closed
+    public void send(EncodedFrame frame, Packetizer packetizer, OutgoingPacketScheduler.Priority priority,
+                     FrameInfo info, int payloadType) throws IOException {
+        Objects.requireNonNull(frame, "frame cannot be null");
+        Objects.requireNonNull(packetizer, "packetizer cannot be null");
+        Objects.requireNonNull(priority, "priority cannot be null");
+        Objects.requireNonNull(info, "info cannot be null");
+        frameLock.lock();
+        try {
+            var sent = transformed(frame);
+            if (sent != null) {
+                send(packetizer.packetize(sent), frame.rtpTimestamp(), priority, info, payloadType);
+            }
+        } finally {
+            frameLock.unlock();
+        }
+    }
+
+    /// {@return a frame through the stream's [frame transform][#setFrameTransform(FrameTransform)]: the frame itself
+    /// when there is none, the transformed frame over a new array, or an empty optional when the transform dropped
+    /// it, which [#transformDrops()] counts}
+    ///
+    /// For an application that packetizes the frame itself, or adds to its payloads before they are sent; the
+    /// frames it transforms here are transformed one at a time, as those of
+    /// [#send(EncodedFrame, Packetizer, OutgoingPacketScheduler.Priority)] are.
+    ///
+    /// @param frame the frame
+    public Optional<EncodedFrame> transformFrame(EncodedFrame frame) {
+        Objects.requireNonNull(frame, "frame cannot be null");
+        frameLock.lock();
+        try {
+            return Optional.ofNullable(transformed(frame));
+        } finally {
+            frameLock.unlock();
+        }
+    }
+
+    /// {@return a frame through the frame transform, or `null` when it dropped the frame}; called holding
+    /// [#frameLock]
+    private EncodedFrame transformed(EncodedFrame frame) {
+        var transform = frameTransform;
+        if (transform == FrameTransform.NONE) {
+            return frame;
+        }
+        var headroom = transform.headroom();
+        var tailroom = transform.tailroom();
+        var data = frame.data();
+        var length = data.remaining();
+        if (headroom < 0 || tailroom < 0 || (long) headroom + length + tailroom > Integer.MAX_VALUE - 8) {
+            transformDrops++;
+            return null;
+        }
+        var array = new byte[headroom + length + tailroom];
+        data.get(data.position(), array, headroom, length);
+        var range = transform.transform(config.ssrc(), frame.rtpTimestamp(), ByteBuffer.wrap(array), headroom, length);
+        if (!FrameTransform.isWithin(range, headroom, length, headroom, tailroom)) {
+            transformDrops++;
+            return null;
+        }
+        return frame.withData(ByteBuffer.wrap(array, FrameTransform.offsetOf(range), FrameTransform.lengthOf(range)));
+    }
+
+    /// Makes every frame given to [#send(EncodedFrame, Packetizer, OutgoingPacketScheduler.Priority)] go through a
+    /// transform before it is packetized, replacing the previous one; [FrameTransform#NONE] removes it.
+    ///
+    /// The transform applies from the next frame sent, and to the stream that replaces this one after an SSRC
+    /// change, unless that stream has a transform of its own. The packetizer reads the transformed frame, so a
+    /// transform leaves the bytes the payload format reads as they were
+    /// ([the frame transform contract][FrameTransform##frames-and-payload-formats-heading] names them).
+    ///
+    /// @param transform the transform
+    public void setFrameTransform(FrameTransform transform) {
+        frameTransform = Objects.requireNonNull(transform, "transform cannot be null");
+    }
+
+    /// {@return the transform of the frames the stream packetizes, [FrameTransform#NONE] when there is none}
+    public FrameTransform frameTransform() {
+        return frameTransform;
+    }
+
+    /// Makes every media payload the stream sends go through a transform after packetization, before it is written
+    /// into its packet, replacing the previous one; [FrameTransform#NONE] removes it.
+    ///
+    /// The transform gets each payload, its payload header included, in a buffer the stream reuses, with the room it
+    /// declares around it, and the packet carries the result, so a packet grows by up to the transform's headroom and
+    /// tailroom: a packetizer that fills the path's packet size leaves that much room
+    /// ([com.github.auties00.parley.payload.PacketizerConfig]). It applies from the next frame sent, and to the stream
+    /// that replaces this one after an SSRC change, unless that stream has a transform of its own.
+    ///
+    /// @param transform the transform
+    public void setPacketTransform(FrameTransform transform) {
+        packetTransform = Objects.requireNonNull(transform, "transform cannot be null");
+    }
+
+    /// {@return the transform of the payloads the stream sends, [FrameTransform#NONE] when there is none}
+    public FrameTransform packetTransform() {
+        return packetTransform;
+    }
+
+    /// {@return the frames not sent because a transform dropped them or returned a range outside the room it
+    /// declared}
+    public long transformDrops() {
+        frameLock.lock();
+        try {
+            return transformDrops;
+        } finally {
+            frameLock.unlock();
         }
     }
 
@@ -642,9 +923,12 @@ public final class RtpSendStream {
     ///
     /// @return the payloads built: all of them, or those before the stream was removed, the rest counted as
     ///         dropped unless a stream replaced this one and takes them
+    ///
+    /// @param transformed whether the payloads were transformed into [#transformArena], whose ranges replace their
+    ///                    headers and bodies
     private int buildFrame(List<PacketizedPayload> payloads, long rtpTimestamp,
                                OutgoingPacketScheduler.Priority priority, FrameInfo frame, int payloadType,
-                               int clockRate, List<RtpSession.Outgoing> outgoing) {
+                               int clockRate, boolean transformed, List<RtpSession.Outgoing> outgoing) {
         var lock = session.lock();
         var flushes = payloads.getLast().marker();
         var frameBytes = 0;
@@ -674,14 +958,27 @@ public final class RtpSendStream {
                                     frame.keyFrame(), now);
                         }
                     }
-                    var body = payload.body();
+                    ByteBuffer header;
+                    ByteBuffer body;
+                    if (transformed) {
+                        header = EMPTY;
+                        var offset = transformedOffsets[index];
+                        body = transformView.clear().position(offset).limit(offset + transformedLengths[index]);
+                    } else {
+                        header = payload.header();
+                        body = payload.body();
+                    }
                     frameBytes += body.remaining();
                     var seq = sequence;
                     sequence = (sequence + 1) & 0xFFFF;
-                    buildMedia(payload.header(), body, payload.marker(), payload.extensions(), List.of(),
+                    writingFrameStart = index == 0;
+                    writingKeyFrame = frame.keyFrame();
+                    buildMedia(header, body, payload.marker(), payload.extensions(), List.of(),
                             payloadType, seq, rtpTimestamp, priority, now, flushes, outgoing);
                 } finally {
                     pendingAbsCaptureTime = null;
+                    writingFrameStart = false;
+                    writingKeyFrame = false;
                     lock.unlock();
                 }
                 if (payload.marker()) {
@@ -888,6 +1185,47 @@ public final class RtpSendStream {
         }
         session.dispatch(outgoing);
         return null;
+    }
+
+    /// Sends one packet of a raw stream: `payload` under `payloadType`, with the fixed `rtpTimestamp`, built and handed
+    /// to the scheduler without the list and payload records a frame takes, since a raw stream sends packets one by
+    /// one. After the stream was removed the packet is dropped.
+    ///
+    /// @param extensions the element values by URI; empty for none
+    /// @throws IOException           if the scheduler sends at once and the transport fails
+    /// @throws IllegalStateException if the session is closed
+    void sendRaw(int payloadType, ByteBuffer payload, boolean marker, Map<URI, ByteBuffer> extensions,
+                 long rtpTimestamp, OutgoingPacketScheduler.Priority priority) throws IOException {
+        SessionChecks.payloadType(payloadType, "payloadType");
+        frameLock.lock();
+        try {
+            try {
+                RtpSession.Outgoing outgoing;
+                var lock = session.lock();
+                lock.lock();
+                try {
+                    session.checkOpen();
+                    if (removed) {
+                        droppedPackets++;
+                        return;
+                    }
+                    var now = session.now();
+                    var seq = sequence;
+                    sequence = (sequence + 1) & 0xFFFF;
+                    var packet = writePacket(config.ssrc(), payloadType, seq, rtpTimestamp, marker, extensions,
+                            List.of(), EMPTY, payload, ridId, session.tailroom());
+                    outgoing = outgoing(packet, priority, config.ssrc(), RtpSession.PacketKind.MEDIA, now, false);
+                    dispatching = true;
+                } finally {
+                    lock.unlock();
+                }
+                session.dispatch(outgoing);
+            } finally {
+                endDispatch();
+            }
+        } finally {
+            frameLock.unlock();
+        }
     }
 
     /// Sends a packet an SFU forwards from another stream, without decoding it.
@@ -1520,10 +1858,10 @@ public final class RtpSendStream {
     private ByteBuffer writePacket(long ssrc, int payloadType, int seq, long timestamp, boolean marker,
                                    Map<URI, ByteBuffer> values, List<Long> csrcs, int prefix, ByteBuffer header,
                                    ByteBuffer payload, OptionalInt ridSlot, int tailroom, boolean adopt) {
-        var count = 0;
         if (firstSequence < 0 && ssrc == config.ssrc()) {
             firstSequence = seq & 0xFFFF;
         }
+        var count = reserveStamped(writingFrameStart, writingKeyFrame);
         var identified = ssrc != config.ssrc() || !acknowledged;
         if (midValue != null && identified) {
             count = addExtension(count, midId.getAsInt(), midValue, null, midValue.length);
@@ -1573,6 +1911,10 @@ public final class RtpSendStream {
         if (length > 255) {
             throw new IllegalArgumentException("extension value longer than 255 bytes: " + length);
         }
+        if (constantExtension != null) {
+            // The constant block replaces every element of the stream's packets
+            return count;
+        }
         if (extensionForm == ExtensionForm.ONE_BYTE && (length == 0 || length > 16)) {
             // The one-byte form cannot carry it, and without a=extmap-allow-mixed the stream cannot switch form
             return count;
@@ -1589,6 +1931,62 @@ public final class RtpSendStream {
         extensionConstants[count] = constant;
         extensionBuffers[count] = buffer;
         return count + 1;
+    }
+
+    /// Reserves the stamped element, zeroed, as the first element of the packet being written, so the session finds it
+    /// at send time without walking the block.
+    ///
+    /// @return the extension count, `1` when the element was reserved, else `0`
+    private int reserveStamped(boolean frameStart, boolean keyFrame) {
+        if (stampedId == 0) {
+            return 0;
+        }
+        var length = stamper.reservedLength(frameStart, keyFrame);
+        return length <= 0 ? 0 : addExtension(0, stampedId, null, null, length);
+    }
+
+    /// {@return where the value of the stamped element of `packet` lies, its absolute index shifted left by 32 bits
+    /// ORed with its length, or `-1` when the packet does not carry it}
+    ///
+    /// The stream writes the element first in its block ([#reserveStamped(boolean, boolean)]), so it is found by
+    /// reading one element header. Called by the session at send time, without the session lock: it reads only final
+    /// fields and the packet.
+    ///
+    /// @param packet the plain packet, positioned at its first byte
+    long stampedRange(ByteBuffer packet) {
+        if (stampedId == 0) {
+            return -1;
+        }
+        var start = packet.position();
+        var first = packet.get(start) & 0xFF;
+        if ((first & 0x10) == 0) {
+            return -1;
+        }
+        var cursor = start + RtpPacket.FIXED_HEADER_LENGTH + 4 * (first & 0x0F);
+        var profile = (packet.get(cursor) & 0xFF) << 8 | packet.get(cursor + 1) & 0xFF;
+        var words = (packet.get(cursor + 2) & 0xFF) << 8 | packet.get(cursor + 3) & 0xFF;
+        if (words == 0) {
+            return -1;
+        }
+        var element = cursor + 4;
+        if (profile == layout.oneByteProfile()) {
+            var header = packet.get(element) & 0xFF;
+            return header >>> 4 == stampedId ? (long) (element + 1) << 32 | (header & 0x0F) + 1 : -1;
+        }
+        if (profile == layout.twoByteProfile() && (packet.get(element) & 0xFF) == stampedId) {
+            return (long) (element + 2) << 32 | packet.get(element + 1) & 0xFF;
+        }
+        return -1;
+    }
+
+    /// {@return the stamper of the stream's stamped element, [SendTimeStamper#NONE] without one}
+    SendTimeStamper stamper() {
+        return stamper;
+    }
+
+    /// {@return whether the stream carries a raw stream, which has no clock}
+    boolean isClockless() {
+        return clockless;
     }
 
     /// {@return whether the packet being written already has an extension of `id`}
@@ -1629,7 +2027,12 @@ public final class RtpSendStream {
         }
         data = (data + count * (twoByte ? 2 : 1) + 3) & ~3;
         var csrcCount = csrcs.size();
-        var headerLength = RtpPacket.FIXED_HEADER_LENGTH + 4 * csrcCount + (count > 0 ? 4 + data : 0);
+        var block = constantExtension;
+        // With the layout's always-write, a packet without elements carries an empty block, so the extension bit is
+        // set on every packet
+        var extensionBytes = block != null ? block.length
+                : count > 0 || layout.alwaysWriteExtension() ? 4 + data : 0;
+        var headerLength = RtpPacket.FIXED_HEADER_LENGTH + 4 * csrcCount + extensionBytes;
         var prefixBytes = prefix < 0 ? 0 : 1;
         var red = writingRed;
         var headerBytes = header.remaining();
@@ -1642,7 +2045,7 @@ public final class RtpSendStream {
                 && payload.position() == headerLength + prefixBytes + redBytes + headerBytes
                 && payload.capacity() - payload.limit() >= padding + tailroom;
         var array = inPlace ? payload.array() : new byte[total + tailroom];
-        array[0] = (byte) (0x80 | (padding > 0 ? 0x20 : 0) | (count > 0 ? 0x10 : 0) | csrcCount);
+        array[0] = (byte) (0x80 | (padding > 0 ? 0x20 : 0) | (extensionBytes > 0 ? 0x10 : 0) | csrcCount);
         array[1] = (byte) ((marker ? 0x80 : 0) | payloadType);
         array[2] = (byte) (seq >>> 8);
         array[3] = (byte) seq;
@@ -1657,8 +2060,12 @@ public final class RtpSendStream {
         writtenAbsSendTimeOffset = -1;
         writtenToffsetOffset = -1;
         writtenVideoTimingOffset = -1;
-        if (count > 0) {
-            var profile = twoByte ? RtpPacket.TWO_BYTE_PROFILE : RtpPacket.ONE_BYTE_PROFILE;
+        if (block != null) {
+            System.arraycopy(block, 0, array, cursor, block.length);
+            cursor += block.length;
+        } else if (extensionBytes > 0) {
+            // An empty block, written only for the layout's always-write, takes the one-byte profile
+            var profile = twoByte && count > 0 ? layout.twoByteProfile() : layout.oneByteProfile();
             array[cursor] = (byte) (profile >>> 8);
             array[cursor + 1] = (byte) profile;
             array[cursor + 2] = (byte) (data / 4 >>> 8);
@@ -1954,6 +2361,12 @@ public final class RtpSendStream {
     void markReplaced(RtpSendStream next) {
         successor = next;
         removed = true;
+        if (next.frameTransform == FrameTransform.NONE) {
+            next.frameTransform = frameTransform;
+        }
+        if (next.packetTransform == FrameTransform.NONE) {
+            next.packetTransform = packetTransform;
+        }
     }
 
     boolean isRemoved() {
@@ -2034,7 +2447,7 @@ public final class RtpSendStream {
     /// {@return whether the stream may carry padding and probes: only a video stream does, since probing an audio
     /// stream would add hundreds of kilobits per second to a call that needs tens}
     boolean canPad() {
-        return config.clockRate() == VIDEO_CLOCK_RATE;
+        return !clockless && config.clockRate() == VIDEO_CLOCK_RATE;
     }
 
     /// {@return the NACKed packets not resent because the retransmission budget was spent}
@@ -2055,7 +2468,8 @@ public final class RtpSendStream {
 
     /// Builds the sender report of the stream, or empty before its first packet. Called under the session lock.
     Optional<SenderReport> senderReport(long ntp, long nowNanos, List<ReceptionReport> blocks) {
-        if (lastCaptureNanos == Long.MIN_VALUE) {
+        // A clockless stream's timestamp maps to no instant, so a report of it would mislead a receiver's A/V sync
+        if (clockless || lastCaptureNanos == Long.MIN_VALUE) {
             return Optional.empty();
         }
         var current = config;
@@ -2094,7 +2508,7 @@ public final class RtpSendStream {
                 retransmissionsDeclined++;
                 continue;
             }
-            var packet = retransmission(entry.packet(), OutgoingPacketScheduler.Priority.RETRANSMISSION,
+            var packet = retransmission(entry.packet(layout), OutgoingPacketScheduler.Priority.RETRANSMISSION,
                     RtpSession.PacketKind.RETRANSMISSION, nowNanos);
             if (packet == null) {
                 continue;
@@ -2162,9 +2576,11 @@ public final class RtpSendStream {
         if (rtxPayloadType < 0) {
             return null;
         }
-        var count = 0;
         var transportSequenceIndex = -1;
         var absSendTimeIndex = -1;
+        // The stamped element keeps the length it has in the original and is stamped again as the copy leaves
+        var stampedRange = stampedId == 0 ? -1 : original.extensionRange(stampedId);
+        var count = stampedRange < 0 ? 0 : addExtension(0, stampedId, null, null, (int) stampedRange);
         // The RTX SSRC is never acknowledged to the stream, so its packets carry the MID and repaired RID even when
         // the original, sent after the media SSRC was acknowledged, has neither
         if (midValue != null) {
@@ -2179,7 +2595,8 @@ public final class RtpSendStream {
             var id = original.extensionId(index);
             if (ridId.isPresent() && id == ridId.getAsInt()
                     || midId.isPresent() && id == midId.getAsInt()
-                    || repairedRidId.isPresent() && id == repairedRidId.getAsInt()) {
+                    || repairedRidId.isPresent() && id == repairedRidId.getAsInt()
+                    || id == stampedId) {
                 continue;
             }
             if (transportSequenceId.isPresent() && id == transportSequenceId.getAsInt()) {
@@ -2272,7 +2689,7 @@ public final class RtpSendStream {
                 if (produced >= targetBytes) {
                     continue;
                 }
-                var packet = retransmission(entry.packet(), OutgoingPacketScheduler.Priority.PADDING,
+                var packet = retransmission(entry.packet(layout), OutgoingPacketScheduler.Priority.PADDING,
                         RtpSession.PacketKind.PADDING, now);
                 if (packet == null) {
                     continue;
@@ -2311,7 +2728,7 @@ public final class RtpSendStream {
                 seq = sequence;
                 sequence = (sequence + 1) & 0xFFFF;
             }
-            var count = 0;
+            var count = reserveStamped(false, false);
             if (midValue != null && (ssrc != current.ssrc() || !acknowledged)) {
                 count = addExtension(count, midId.getAsInt(), midValue, null, midValue.length);
             }

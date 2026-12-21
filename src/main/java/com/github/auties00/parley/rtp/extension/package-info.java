@@ -16,7 +16,12 @@
 /// | [DependencyDescriptor] | [HeaderExtensionUris#DEPENDENCY_DESCRIPTOR] | AV1 RTP payload format, appendix A |
 ///
 /// The raw element bytes of a packet come from `RtpPacket.extension(int)`; [HeaderExtensionMap#find] looks them up by
-/// URI, and each value type's `parse` decodes them.
+/// URI, and each value type's `parse` decodes them, or [HeaderExtensionMap#decode] does, by URI or id.
+///
+/// An extension Parley does not define is an application's [CustomHeaderExtension], parsed on access by the
+/// [HeaderExtensionCodec] a [HeaderExtensionRegistry] holds for its URI; the map resolves the registry by element id
+/// when it is built. The map also carries the framing of the block (`rtp.ExtensionLayout`), a constant extension a
+/// send stream writes on every packet, and the URIs of the elements written as each packet leaves.
 ///
 /// Unless otherwise noted, passing `null` to a method or constructor of a type in this package throws
 /// [NullPointerException].

@@ -1,5 +1,6 @@
 /// Provides RTP packet framing: the zero-copy read-only [RtpPacket] view with its RFC 8285 header extension
-/// elements, [RtpPacketWriter], which writes a packet into a buffer the caller owns, the detached [RtpHeader], and
+/// elements, [RtpPacketWriter], which writes a packet into a buffer the caller owns, [ExtensionLayout], which frames
+/// the header extension block for peers that do not use the RFC 8285 profile words, the detached [RtpHeader], and
 /// the wrapping-counter helpers [SequenceNumbers], [SequenceUnwrapper] and [NtpTime].
 ///
 /// RTCP lives in the `rtp.rtcp` subpackage, the typed header extensions in `rtp.extension`, and the per-stream

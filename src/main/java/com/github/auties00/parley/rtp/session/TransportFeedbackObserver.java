@@ -1,15 +1,19 @@
 package com.github.auties00.parley.rtp.session;
 
 import com.github.auties00.parley.rtp.rtcp.CongestionControlFeedback;
+import com.github.auties00.parley.rtp.rtcp.CustomRtcp;
 import com.github.auties00.parley.rtp.rtcp.ReceptionReport;
 import com.github.auties00.parley.rtp.rtcp.Remb;
+import com.github.auties00.parley.rtp.rtcp.RtcpCodecRegistry;
+import com.github.auties00.parley.rtp.rtcp.RtcpPacket;
 import com.github.auties00.parley.rtp.rtcp.TransportFeedback;
+import com.github.auties00.parley.rtp.rtcp.UnknownRtcp;
 
 import java.util.List;
 
 /// Observes what a sender-side congestion controller needs: every packet that actually left, and every piece of
-/// congestion feedback the peer returned: transport-wide feedback, RFC 8888 congestion control feedback, REMB and
-/// reception reports.
+/// congestion feedback the peer returned: transport-wide feedback, RFC 8888 congestion control feedback, REMB,
+/// reception reports, and the packets of formats the session does not interpret.
 ///
 /// # Threading
 ///
@@ -66,5 +70,16 @@ public interface TransportFeedbackObserver {
     /// @param arrivalNanos when the packet that carried it arrived, in nanoseconds of the session's clock
     /// @spec https://www.rfc-editor.org/rfc/rfc3611.html RFC 3611: RTP Control Protocol Extended Reports (RTCP XR)
     default void onRoundTripTime(long rttNanos, long arrivalNanos) {
+    }
+
+    /// Called for every received RTCP packet the session does not interpret itself: each [CustomRtcp] an
+    /// [RtcpCodecRegistry] decoded, those that carry a NACK or a PLI included, and each [UnknownRtcp]. A congestion
+    /// controller of the application's own reads its feedback here, in the format its peer sends.
+    ///
+    /// @implSpec The default implementation ignores the packet.
+    ///
+    /// @param packet       the packet
+    /// @param arrivalNanos when it arrived, in nanoseconds of the session's clock
+    default void onRtcp(RtcpPacket packet, long arrivalNanos) {
     }
 }

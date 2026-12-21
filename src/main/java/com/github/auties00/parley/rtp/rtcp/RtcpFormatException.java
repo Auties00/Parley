@@ -13,4 +13,12 @@ public final class RtcpFormatException extends IOException {
     public RtcpFormatException(String message) {
         super(message);
     }
+
+    /// Creates an exception with the failure that revealed the malformed packet.
+    ///
+    /// @param message the detail message
+    /// @param cause   the failure, such as the exception an [RtcpPacketDecoder] threw on bytes it could not read
+    public RtcpFormatException(String message, Throwable cause) {
+        super(message, cause);
+    }
 }

@@ -20,7 +20,8 @@ public record Remb(long senderSsrc, long bitrateBps, List<Long> ssrcs) implement
     /// The feedback message type of application-layer feedback.
     public static final int FORMAT = 15;
 
-    private static final int IDENTIFIER = 'R' << 24 | 'E' << 16 | 'M' << 8 | 'B';
+    /// The unique identifier `"REMB"`, the first word of the feedback control information.
+    static final int IDENTIFIER = 'R' << 24 | 'E' << 16 | 'M' << 8 | 'B';
 
     /// Validates the fields and copies `ssrcs`.
     ///

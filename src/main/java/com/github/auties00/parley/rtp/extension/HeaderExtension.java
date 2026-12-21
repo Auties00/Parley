@@ -11,13 +11,14 @@ import java.util.Optional;
 ///
 /// Each implementation is an immutable record that parses itself from an element value (its static `parse` method)
 /// and writes itself back ([#writeTo(ByteBuffer)]); the element id is not part of the value, it is negotiated per
-/// session ([HeaderExtensionMap]).
+/// session ([HeaderExtensionMap]). An extension Parley does not define implements [CustomHeaderExtension], and the
+/// [HeaderExtensionCodec] a [HeaderExtensionRegistry] holds for its URI parses it.
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc8285.html RFC 8285: A General Mechanism for RTP Header Extensions
 public sealed interface HeaderExtension permits Mid, RtpStreamId, RepairedRtpStreamId, AbsSendTime,
         TransportSequenceNumber, AudioLevel, CsrcAudioLevels, TransmissionTimeOffset, VideoOrientation,
         AbsCaptureTime, PlayoutDelay, VideoContentType, VideoTiming, ColorSpace, DependencyDescriptor,
-        VideoLayersAllocation {
+        VideoLayersAllocation, CustomHeaderExtension {
     /// {@return the URI that identifies the extension}
     URI uri();
 
@@ -45,7 +46,8 @@ public sealed interface HeaderExtension permits Mid, RtpStreamId, RepairedRtpStr
     ///
     /// @param uri   the negotiated URI of the element
     /// @param value the element value between position and limit; it is not modified
-    /// @return the value, or empty for an unknown URI or the dependency descriptor
+    /// @return the value, or empty for an extension Parley does not define or the dependency descriptor; a
+    ///         [HeaderExtensionMap] given a [HeaderExtensionRegistry] parses the others
     /// @throws RtpFormatException if the value is malformed for its extension
     static Optional<HeaderExtension> parse(URI uri, ByteBuffer value) throws RtpFormatException {
         Objects.requireNonNull(uri, "uri cannot be null");

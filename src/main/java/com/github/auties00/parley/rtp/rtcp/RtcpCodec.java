@@ -16,7 +16,7 @@ final class RtcpCodec {
         throw new AssertionError("RtcpCodec cannot be instantiated");
     }
 
-    static List<RtcpPacket> parseCompound(ByteBuffer buffer) throws RtcpFormatException {
+    static List<RtcpPacket> parseCompound(ByteBuffer buffer, RtcpCodecRegistry registry) throws RtcpFormatException {
         var out = new ArrayList<RtcpPacket>(2);
         var cursor = buffer.position();
         var end = buffer.limit();
@@ -46,34 +46,48 @@ final class RtcpCodec {
                 bodyEnd -= padding;
             }
             var body = buffer.slice(cursor + HEADER_LENGTH, bodyEnd - cursor - HEADER_LENGTH);
-            out.add(parse(type, count, body));
+            out.add(parse(type, count, body, registry, buffer, cursor, bodyEnd - cursor));
             cursor += length;
         }
         return List.copyOf(out);
     }
 
-    private static RtcpPacket parse(int type, int count, ByteBuffer body) throws RtcpFormatException {
+    /// Parses one packet: a built-in one through its record, any other first through `registry`, which sees the
+    /// packet in place at `packet[offset..offset + length)`, and as an [UnknownRtcp] when no decoder takes it.
+    private static RtcpPacket parse(int type, int count, ByteBuffer body, RtcpCodecRegistry registry,
+                                    ByteBuffer packet, int offset, int length) throws RtcpFormatException {
         return switch (type) {
             case RtcpPacket.SENDER_REPORT -> SenderReport.parse(count, body);
             case RtcpPacket.RECEIVER_REPORT -> ReceiverReport.parse(count, body);
             case RtcpPacket.SOURCE_DESCRIPTION -> SourceDescription.parse(count, body);
             case RtcpPacket.BYE -> Bye.parse(count, body);
-            case RtcpPacket.APP -> App.parse(count, body);
+            case RtcpPacket.APP -> {
+                var custom = registry.decode(type, count, packet, offset, length);
+                yield custom != null ? custom : App.parse(count, body);
+            }
             case RtcpPacket.EXTENDED_REPORT -> ExtendedReport.parse(body);
             case RtcpPacket.TRANSPORT_FEEDBACK -> switch (count) {
                 case Nack.FORMAT -> Nack.parse(body);
                 case CongestionControlFeedback.FORMAT -> CongestionControlFeedback.parse(body);
                 case TransportFeedback.FORMAT -> TransportFeedback.parse(body);
-                default -> UnknownRtcp.of(type, count, body);
+                default -> unknown(type, count, body, registry, packet, offset, length);
             };
             case RtcpPacket.PAYLOAD_FEEDBACK -> switch (count) {
                 case PictureLossIndication.FORMAT -> PictureLossIndication.parse(body);
                 case FullIntraRequest.FORMAT -> FullIntraRequest.parse(body);
-                case Remb.FORMAT -> Remb.isRemb(body) ? Remb.parse(body) : UnknownRtcp.of(type, count, body);
-                default -> UnknownRtcp.of(type, count, body);
+                case Remb.FORMAT -> Remb.isRemb(body) ? Remb.parse(body)
+                        : unknown(type, count, body, registry, packet, offset, length);
+                default -> unknown(type, count, body, registry, packet, offset, length);
             };
-            default -> UnknownRtcp.of(type, count, body);
+            default -> unknown(type, count, body, registry, packet, offset, length);
         };
+    }
+
+    /// {@return the packet `registry` decodes, or the packet kept byte for byte when no decoder takes it}
+    private static RtcpPacket unknown(int type, int count, ByteBuffer body, RtcpCodecRegistry registry,
+                                      ByteBuffer packet, int offset, int length) throws RtcpFormatException {
+        var custom = registry.decode(type, count, packet, offset, length);
+        return custom != null ? custom : UnknownRtcp.of(type, count, body);
     }
 
     /// Writes the common header of a packet of `totalLength` bytes (header included, a multiple of four).

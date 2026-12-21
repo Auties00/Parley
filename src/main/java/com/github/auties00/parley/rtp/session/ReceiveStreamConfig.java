@@ -20,6 +20,14 @@ import java.util.Set;
 /// A stream is found by the session's demultiplexer through its MID and RID, its SSRCs, or its payload types (see
 /// [RtpDemuxer]); a stream signaled without SSRC learns it from the first packet routed to it.
 ///
+/// # Without SDP
+///
+/// A stream bound by its SSRC alone ([#bySsrc(long, int, int)]) needs no MID or RID: every packet of the SSRC whose
+/// payload type is one of the stream's reaches it, whatever header extensions it carries, so an application whose
+/// own signaling or protocol fixes the SSRCs and payload types (an SFU client told them by its server, a gateway, an
+/// embedded peer) receives without an offer and an answer. Further payload types, each with its clock rate, are added
+/// with [Builder#payloadType(int, int)].
+///
 /// @param mid             the MID of the m-section, if any
 /// @param rid             the RID of the encoding, if any
 /// @param ssrc            the media SSRC, if signaled
@@ -30,7 +38,9 @@ import java.util.Set;
 /// @param rtxPayloadTypes each RTX payload type and the payload type it repairs (`apt`)
 /// @param redPayloadType  the RED payload type, for RED audio or ULPFEC video
 /// @param fec             forward error correction, if negotiated; its protection rate is ignored
-/// @param extensions      the negotiated header extension ids
+/// @param extensions      the negotiated header extension ids and roles; the framing of the stream's packets is the
+///                        session's ([RtpSession.Builder#extensions(HeaderExtensionMap)]), so this map's
+///                        [layout][HeaderExtensionMap#layout()] is not read
 /// @param feedback        the negotiated feedback mechanisms: [FeedbackMechanism#NACK] enables NACK generation,
 ///                        [FeedbackMechanism#PLI] the key frame fallback (never a FIR, which is not sent in
 ///                        reaction to a loss)
@@ -94,6 +104,15 @@ public record ReceiveStreamConfig(Optional<String> mid, Optional<String> rid, Op
     /// @param clockRate   its clock rate in hertz
     public static Builder builder(int payloadType, int clockRate) {
         return new Builder(payloadType, clockRate);
+    }
+
+    /// {@return a builder for a stream bound by its SSRC alone, without MID or RID, with one media payload type}
+    ///
+    /// @param ssrc        the media SSRC the sender uses
+    /// @param payloadType the media payload type
+    /// @param clockRate   its clock rate in hertz
+    public static Builder bySsrc(long ssrc, int payloadType, int clockRate) {
+        return new Builder(payloadType, clockRate).ssrc(ssrc);
     }
 
     /// {@return the clock rate of the first media payload type, the stream's clock before its first media packet}
@@ -194,7 +213,9 @@ public record ReceiveStreamConfig(Optional<String> mid, Optional<String> rid, Op
             return this;
         }
 
-        /// Sets the negotiated header extensions.
+        /// Sets the negotiated header extensions: the ids and roles the stream reads. The packets of the stream,
+        /// those it rebuilds from RTX, FEC or its packet transform included, are framed as the session frames every
+        /// packet it receives, by [RtpSession.Builder#extensions(HeaderExtensionMap)], whatever the layout of this map.
         ///
         /// @param extensions the extension ids
         /// @return this builder

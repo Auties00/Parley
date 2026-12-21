@@ -33,6 +33,9 @@ import java.util.Objects;
 /// forms across packets of one stream is allowed only when the session negotiated `a=extmap-allow-mixed`; the writer
 /// does not know the negotiation, the caller does.
 ///
+/// The profile words of the two forms, and whether a packet without elements still carries an empty block, come from
+/// the [ExtensionLayout] given to [#layout(ExtensionLayout)]; [ExtensionLayout#RFC8285] by default.
+///
 /// @spec https://www.rfc-editor.org/rfc/rfc3550.html RFC 3550: RTP: A Transport Protocol for Real-Time Applications
 /// @spec https://www.rfc-editor.org/rfc/rfc8285.html RFC 8285: A General Mechanism for RTP Header Extensions
 public final class RtpPacketWriter {
@@ -49,6 +52,7 @@ public final class RtpPacketWriter {
     private ByteBuffer[] extensionValues = new ByteBuffer[4];
     private int extensionCount;
     private boolean twoByte;
+    private ExtensionLayout layout = ExtensionLayout.RFC8285;
     private ByteBuffer payload = EMPTY;
     private int padding;
     private boolean finished;
@@ -184,6 +188,16 @@ public final class RtpPacketWriter {
         return this;
     }
 
+    /// Sets the framing of the header extension: the profile word of each element form, and whether a packet
+    /// without elements carries an empty block.
+    ///
+    /// @param layout the layout
+    /// @return this writer
+    public RtpPacketWriter layout(ExtensionLayout layout) {
+        this.layout = Objects.requireNonNull(layout, "layout cannot be null");
+        return this;
+    }
+
     /// Sets the payload.
     ///
     /// The bytes between the position and the limit of `payload` are written; the buffer itself is not modified.
@@ -238,6 +252,8 @@ public final class RtpPacketWriter {
         var length = RtpPacket.FIXED_HEADER_LENGTH + 4 * csrcs.size();
         if (extensionCount > 0) {
             length += 4 + extensionDataLength(useTwoByte());
+        } else if (layout.alwaysWriteExtension()) {
+            length += 4;
         }
         return length;
     }
@@ -270,7 +286,7 @@ public final class RtpPacketWriter {
     /// Writes the packet in network byte order, which the caller sets on the destination.
     private ByteBuffer write() {
         var start = destination.position();
-        var hasExtension = extensionCount > 0;
+        var hasExtension = extensionCount > 0 || layout.alwaysWriteExtension();
         var first = 0x80 | (padding > 0 ? 0x20 : 0) | (hasExtension ? 0x10 : 0) | csrcs.size();
         destination.put((byte) first);
         destination.put((byte) ((marker ? 0x80 : 0) | payloadType));
@@ -281,9 +297,9 @@ public final class RtpPacketWriter {
             destination.putInt(csrc.intValue());
         }
         if (hasExtension) {
-            var twoByteForm = useTwoByte();
-            var dataLength = extensionDataLength(twoByteForm);
-            destination.putShort((short) (twoByteForm ? RtpPacket.TWO_BYTE_PROFILE : RtpPacket.ONE_BYTE_PROFILE));
+            var twoByteForm = extensionCount > 0 && useTwoByte();
+            var dataLength = extensionCount > 0 ? extensionDataLength(twoByteForm) : 0;
+            destination.putShort((short) (twoByteForm ? layout.twoByteProfile() : layout.oneByteProfile()));
             destination.putShort((short) (dataLength / 4));
             var dataStart = destination.position();
             for (var i = 0; i < extensionCount; i++) {

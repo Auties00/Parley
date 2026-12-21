@@ -188,6 +188,27 @@ class SessionComponentsTest {
         }
 
         @Test
+        @DisplayName("takes bytes a regular report did not send out of the average as if it had been recorded without "
+                + "them, through the sizes recorded since, and leaves an older report's alone")
+        void unsentRegularBytes() {
+            var corrected = newScheduler(RtcpConfig.rfc3550(64_000));
+            var reference = newScheduler(RtcpConfig.rfc3550(64_000));
+            corrected.onRegular(0, 300, true, 2, 0, false);
+            reference.onRegular(0, 260, true, 2, 0, false);
+            var mark = corrected.regularMark();
+            corrected.onReceived(500);
+            reference.onReceived(500);
+            corrected.onFeedbackSent(80);
+            reference.onFeedbackSent(80);
+            corrected.onRegularUnsent(mark, 40);
+            assertEquals(reference.averageSize(), corrected.averageSize(), 1e-9);
+            corrected.onRegular(5_000_000_000L, 200, true, 2, 0, false);
+            reference.onRegular(5_000_000_000L, 200, true, 2, 0, false);
+            corrected.onRegularUnsent(mark, 40);
+            assertEquals(reference.averageSize(), corrected.averageSize(), 1e-9);
+        }
+
+        @Test
         @DisplayName("holds back an expired report until the interval recomputed for the members passed (6.3.6)")
         void reconsideration() {
             var config = RtcpConfig.rfc3550(64_000);

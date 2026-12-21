@@ -36,7 +36,8 @@ import java.util.OptionalInt;
 /// Header extensions are read in both RFC 8285 forms: one-byte elements (profile `0xBEDE`, ids `1..14`) and
 /// two-byte elements (profile `0x100X`, ids `1..255`), so a session that negotiated `a=extmap-allow-mixed` can
 /// receive either form packet by packet. A header extension of any other profile is kept as opaque data
-/// ([#extensionData()]) without elements.
+/// ([#extensionData()]) without elements, unless the [ExtensionLayout] the packet is parsed with names that profile
+/// as an alias of one of the forms ([#parse(ByteBuffer, ExtensionLayout)]).
 ///
 /// # Ownership
 ///
@@ -73,10 +74,20 @@ public final class RtpPacket {
     private final int[] elements;
     /// Whether the view is the only holder of bytes nothing changes, so [#copy()] returns it.
     private final boolean owned;
+    /// The element form of the header extension: [#FORM_NONE] for no extension or an opaque one, [#FORM_ONE_BYTE] or
+    /// [#FORM_TWO_BYTE].
+    private final byte form;
+
+    /// The [#form] of a packet without a header extension, or with one of a profile the layout does not read.
+    private static final byte FORM_NONE = 0;
+    /// The [#form] of a header extension of one-byte elements.
+    private static final byte FORM_ONE_BYTE = 1;
+    /// The [#form] of a header extension of two-byte elements.
+    private static final byte FORM_TWO_BYTE = 2;
 
     private RtpPacket(ByteBuffer source, int start, int end, int csrcCount, int extensionProfile,
                       int extensionDataStart, int extensionDataEnd, int payloadStart, int payloadEnd, int[] elements,
-                      boolean owned) {
+                      boolean owned, byte form) {
         this.source = source;
         this.start = start;
         this.end = end;
@@ -88,6 +99,7 @@ public final class RtpPacket {
         this.payloadEnd = payloadEnd;
         this.elements = elements;
         this.owned = owned;
+        this.form = form;
     }
 
     /// Parses the packet between the position and the limit of `packet`.
@@ -102,7 +114,23 @@ public final class RtpPacket {
     ///                            extension
     public static RtpPacket parse(ByteBuffer packet) throws RtpFormatException {
         Objects.requireNonNull(packet, "packet cannot be null");
-        return parse(packet, false);
+        return parse(packet, ExtensionLayout.RFC8285, false);
+    }
+
+    /// Parses the packet between the position and the limit of `packet`, reading its header extension as `layout`
+    /// frames it: a block whose profile is one of the layout's aliases is indexed as elements of that form, as one
+    /// of the RFC 8285 profiles always is.
+    ///
+    /// The buffer's position and limit are left unchanged, as for [#parse(ByteBuffer)].
+    ///
+    /// @param packet the buffer holding the packet
+    /// @param layout the framing of the header extension
+    /// @return a view of the packet
+    /// @throws RtpFormatException as [#parse(ByteBuffer)] does
+    public static RtpPacket parse(ByteBuffer packet, ExtensionLayout layout) throws RtpFormatException {
+        Objects.requireNonNull(packet, "packet cannot be null");
+        Objects.requireNonNull(layout, "layout cannot be null");
+        return parse(packet, layout, false);
     }
 
     /// Parses a packet that takes over `packet`, the whole array: the caller must not change the array afterwards,
@@ -113,10 +141,24 @@ public final class RtpPacket {
     /// @throws RtpFormatException as [#parse(ByteBuffer)] does
     public static RtpPacket parseOwned(byte[] packet) throws RtpFormatException {
         Objects.requireNonNull(packet, "packet cannot be null");
-        return parse(ByteBuffer.wrap(packet), true);
+        return parse(ByteBuffer.wrap(packet), ExtensionLayout.RFC8285, true);
     }
 
-    private static RtpPacket parse(ByteBuffer packet, boolean owned) throws RtpFormatException {
+    /// Parses a packet that takes over `packet`, as [#parseOwned(byte\[\])] does, reading its header extension as
+    /// `layout` frames it, as [#parse(ByteBuffer, ExtensionLayout)] does.
+    ///
+    /// @param packet the packet's bytes, which the view owns from now on
+    /// @param layout the framing of the header extension
+    /// @return a view of the packet
+    /// @throws RtpFormatException as [#parse(ByteBuffer)] does
+    public static RtpPacket parseOwned(byte[] packet, ExtensionLayout layout) throws RtpFormatException {
+        Objects.requireNonNull(packet, "packet cannot be null");
+        Objects.requireNonNull(layout, "layout cannot be null");
+        return parse(ByteBuffer.wrap(packet), layout, true);
+    }
+
+    private static RtpPacket parse(ByteBuffer packet, ExtensionLayout layout, boolean owned)
+            throws RtpFormatException {
         // Read-only, so the slices the accessors hand out are read-only without a second view each
         var source = packet.asReadOnlyBuffer();
         var start = source.position();
@@ -138,6 +180,7 @@ public final class RtpPacket {
         var extensionDataStart = -1;
         var extensionDataEnd = -1;
         var elements = NO_ELEMENTS;
+        var form = FORM_NONE;
         if ((first & 0x10) != 0) {
             if (cursor + 4 > end) {
                 throw new RtpFormatException("RTP header extension header overruns the packet");
@@ -149,10 +192,12 @@ public final class RtpPacket {
             if (extensionDataEnd > end) {
                 throw new RtpFormatException("RTP header extension overruns the packet");
             }
-            if (extensionProfile == ONE_BYTE_PROFILE) {
+            if (layout.isOneByte(extensionProfile)) {
                 elements = parseOneByteElements(source, extensionDataStart, extensionDataEnd);
-            } else if ((extensionProfile & 0xFFF0) == TWO_BYTE_PROFILE) {
+                form = FORM_ONE_BYTE;
+            } else if (layout.isTwoByte(extensionProfile)) {
                 elements = parseTwoByteElements(source, extensionDataStart, extensionDataEnd);
+                form = FORM_TWO_BYTE;
             }
             cursor = extensionDataEnd;
         }
@@ -168,7 +213,7 @@ public final class RtpPacket {
             payloadEnd = end - padding;
         }
         return new RtpPacket(source, start, end, csrcCount, extensionProfile, extensionDataStart, extensionDataEnd,
-                cursor, payloadEnd, elements, owned);
+                cursor, payloadEnd, elements, owned, form);
     }
 
     private static int[] parseOneByteElements(ByteBuffer source, int from, int to) throws RtpFormatException {
@@ -338,6 +383,17 @@ public final class RtpPacket {
         return payloadEnd - payloadStart;
     }
 
+    /// {@return one byte of the payload, unsigned, read in place without a view of the payload}
+    ///
+    /// A depacketizer reads a payload header through it, as a jitter buffer parses every packet.
+    ///
+    /// @param index the index of the byte within the payload
+    /// @throws IndexOutOfBoundsException if `index` is not within `0` and [#payloadLength()]
+    public int payloadByte(int index) {
+        Objects.checkIndex(index, payloadEnd - payloadStart);
+        return source.get(payloadStart + index) & 0xFF;
+    }
+
     /// {@return a read-only slice of the whole packet, header and padding included}
     public ByteBuffer buffer() {
         return slice(start, end);
@@ -368,9 +424,16 @@ public final class RtpPacket {
         return extensionProfile;
     }
 
-    /// {@return whether the header extension uses the RFC 8285 two-byte element form}
+    /// {@return whether the header extension uses the RFC 8285 two-byte element form, under `0x100X` or the
+    /// two-byte alias of the layout the packet was parsed with}
     public boolean hasTwoByteExtensions() {
-        return extensionDataStart >= 0 && (extensionProfile & 0xFFF0) == TWO_BYTE_PROFILE;
+        return form == FORM_TWO_BYTE;
+    }
+
+    /// {@return whether the header extension was read as elements of either RFC 8285 form; `false` without an
+    /// extension, or for an opaque one, whose bytes only [#extensionData()] reaches}
+    public boolean hasExtensionElements() {
+        return form != FORM_NONE;
     }
 
     /// {@return a read-only slice of the whole header extension data after its 4-byte header; empty when the packet
@@ -430,6 +493,24 @@ public final class RtpPacket {
         return index < 0 ? -1 : (long) elements[index + 1] << 32 | elements[index + 2];
     }
 
+    /// {@return the read-only buffer the packet was parsed from, which the absolute indices of
+    /// [#extensionOffset(int)] and [#extensionRange(int)] count into}
+    ///
+    /// It is the view's own buffer, shared with every caller and not a copy, so that a reader of an element in place,
+    /// such as a header extension codec, allocates nothing: read it only with absolute gets, since its position and
+    /// limit are unspecified and another reader may move them.
+    public ByteBuffer backingBuffer() {
+        return source;
+    }
+
+    /// {@return the absolute index of the packet's first byte in [#backingBuffer()]}
+    ///
+    /// With [#headerLength()] and [#payloadLength()] it locates the header and the payload in that buffer, so a
+    /// reader copies or reads them by absolute index without a slice of the packet.
+    public int offset() {
+        return start;
+    }
+
     /// {@return the number of RFC 8285 header extension elements, in packet order; `0` without any}
     ///
     /// With [#extensionId(int)] and [#extensionValue(int)] it walks the elements without the list
@@ -483,7 +564,7 @@ public final class RtpPacket {
         return new RtpPacket(ByteBuffer.wrap(bytes).asReadOnlyBuffer(), 0, bytes.length, csrcCount, extensionProfile,
                 extensionDataStart < 0 ? -1 : extensionDataStart + delta,
                 extensionDataEnd < 0 ? -1 : extensionDataEnd + delta,
-                payloadStart + delta, payloadEnd + delta, shifted, true);
+                payloadStart + delta, payloadEnd + delta, shifted, true, form);
     }
 
     private int elementIndex(int id) {

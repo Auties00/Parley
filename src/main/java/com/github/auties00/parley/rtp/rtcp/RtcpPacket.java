@@ -13,9 +13,10 @@ import java.util.Objects;
 /// without the leading report. Parsing accepts both: the compound rules of RFC 3550 section 6.1 (a report first, a
 /// `CNAME` in every compound packet) are the sender's duty and are not enforced on receipt.
 ///
-/// Every implementation is an immutable record that knows its own wire size ([#encodedLength()]) and writes itself
-/// ([#writeTo(ByteBuffer)]). Packet types or feedback formats Parley does not model are kept as [UnknownRtcp], so a
-/// compound packet round-trips without loss.
+/// Every implementation is immutable and knows its own wire size ([#encodedLength()]) and writes itself
+/// ([#writeTo(ByteBuffer)]); the built-in ones are records. Packet types or feedback formats Parley does not model are
+/// kept as [UnknownRtcp], so a compound packet round-trips without loss, unless an [RtcpCodecRegistry] given to the
+/// parser decodes them into the application's own [CustomRtcp].
 ///
 /// | Packet | Type | Format | Specification |
 /// |---|---|---|---|
@@ -31,6 +32,8 @@ import java.util.Objects;
 /// | [FullIntraRequest] | 206 | 4 | RFC 5104 section 4.3.1 |
 /// | [Remb] | 206 | 15 | draft-alvestrand-rmcat-remb-03 |
 /// | [ExtendedReport] | 207 | | RFC 3611 |
+/// | [CustomRtcp] | any other | | decoded by an [RtcpCodecRegistry] |
+/// | [UnknownRtcp] | any other | | |
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc3550.html RFC 3550: RTP: A Transport Protocol for Real-Time Applications
 /// @spec https://www.rfc-editor.org/rfc/rfc5506.html RFC 5506: Support for Reduced-Size Real-Time Transport Control Protocol (RTCP): Opportunities and Consequences
@@ -42,7 +45,7 @@ import java.util.Objects;
 /// @spec https://www.rfc-editor.org/rfc/rfc8888.html RFC 8888: RTP Control Protocol (RTCP) Feedback for Congestion Control
 public sealed interface RtcpPacket permits SenderReport, ReceiverReport, SourceDescription, Bye, App,
         ExtendedReport, Nack, PictureLossIndication, FullIntraRequest, Remb, TransportFeedback,
-        CongestionControlFeedback, UnknownRtcp {
+        CongestionControlFeedback, UnknownRtcp, CustomRtcp {
     /// The packet type of a sender report.
     int SENDER_REPORT = 200;
     /// The packet type of a receiver report.
@@ -75,7 +78,26 @@ public sealed interface RtcpPacket permits SenderReport, ReceiverReport, SourceD
     ///                             trailing bytes shorter than a header, or a known packet type is malformed
     static List<RtcpPacket> parseCompound(ByteBuffer compound) throws RtcpFormatException {
         Objects.requireNonNull(compound, "compound cannot be null");
-        return RtcpCodec.parseCompound(compound.duplicate());
+        return RtcpCodec.parseCompound(compound.duplicate(), RtcpCodecRegistry.empty());
+    }
+
+    /// Parses every packet of a compound (or reduced-size) RTCP packet, decoding the packets Parley does not model
+    /// through `registry`.
+    ///
+    /// The buffer's position and limit are not changed and nothing is retained: every parsed packet owns copies of
+    /// the bytes it keeps, as every [RtcpPacketDecoder] must.
+    ///
+    /// @param compound the packet bytes between position and limit
+    /// @param registry the decoders of the application's packets
+    /// @return the packets, in order
+    /// @throws RtcpFormatException if a packet is not version 2, its length overruns the buffer, the buffer has
+    ///                             trailing bytes shorter than a header, a known packet type is malformed, or a
+    ///                             decoder of `registry` rejects or fails on its packet
+    static List<RtcpPacket> parseCompound(ByteBuffer compound, RtcpCodecRegistry registry)
+            throws RtcpFormatException {
+        Objects.requireNonNull(compound, "compound cannot be null");
+        Objects.requireNonNull(registry, "registry cannot be null");
+        return RtcpCodec.parseCompound(compound.duplicate(), registry);
     }
 
     /// Encodes packets as one compound packet into a new heap buffer.

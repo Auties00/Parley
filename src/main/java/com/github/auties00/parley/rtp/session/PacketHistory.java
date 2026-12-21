@@ -1,5 +1,6 @@
 package com.github.auties00.parley.rtp.session;
 
+import com.github.auties00.parley.rtp.ExtensionLayout;
 import com.github.auties00.parley.rtp.RtpFormatException;
 import com.github.auties00.parley.rtp.RtpPacket;
 
@@ -67,14 +68,22 @@ final class PacketHistory {
             this.priority = priority;
         }
 
-        /// {@return a view of the packet, parsed on the first call}
+        /// {@return a view of the packet, parsed on the first call with the [ExtensionLayout#RFC8285] framing}
         ///
         /// @throws IllegalStateException if the stored bytes are not an RTP packet, which the writer never produces
         RtpPacket packet() {
+            return packet(ExtensionLayout.RFC8285);
+        }
+
+        /// {@return a view of the packet, parsed on the first call with `layout`, the framing the stream wrote it
+        /// with, so its header extension elements are indexed}
+        ///
+        /// @throws IllegalStateException if the stored bytes are not an RTP packet, which the writer never produces
+        RtpPacket packet(ExtensionLayout layout) {
             var view = parsed;
             if (view == null) {
                 try {
-                    view = RtpPacket.parse(ByteBuffer.wrap(array, offset, length));
+                    view = RtpPacket.parse(ByteBuffer.wrap(array, offset, length), layout);
                 } catch (RtpFormatException exception) {
                     throw new IllegalStateException("the writer produced an unparsable packet", exception);
                 }

@@ -1,6 +1,7 @@
 package com.github.auties00.parley.rtp.session;
 
 import com.github.auties00.parley.rtp.NtpTime;
+import com.github.auties00.parley.rtp.ExtensionLayout;
 import com.github.auties00.parley.rtp.RtpFormatException;
 import com.github.auties00.parley.rtp.RtpPacket;
 import com.github.auties00.parley.rtp.SequenceUnwrapper;
@@ -71,10 +72,17 @@ import java.util.function.IntConsumer;
 /// and sender-report state then start afresh, and so do the counters [#statistics()] reports, which webrtc-stats
 /// ties to one SSRC. Until then packets on the other SSRC are discarded.
 ///
+/// # Transforms
+///
+/// A [packet transform][#setPacketTransform(FrameTransform)] changes each media packet's payload in place before the
+/// receiver sees it, such as a per-packet decryption: the receiver gets a packet with the same header and the
+/// transformed payload, without padding, and a packet the transform drops is never delivered (it still counts as
+/// received, and [#transformDrops()] counts it).
+///
 /// # Ownership
 ///
-/// A packet handed to the receiver may be a view of the transport's receive buffer: it is valid only during the call,
-/// and [RtpPacket#copy()] keeps it.
+/// A packet handed to the receiver may be a view of the transport's receive buffer, or of a buffer the stream reuses
+/// for the next packet: it is valid only during the call, and [RtpPacket#copy()] keeps it.
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc3550.html RFC 3550: RTP: A Transport Protocol for Real-Time Applications
 /// @spec https://www.rfc-editor.org/rfc/rfc4585.html RFC 4585: Extended RTP Profile for Real-time Transport Control Protocol (RTCP)-Based Feedback (RTP/AVPF)
@@ -113,6 +121,8 @@ public final class RtpReceiveStream {
     private final OptionalInt absSendTimeId;
     private final OptionalInt toffsetId;
     private final OptionalInt videoTimingId;
+    /// The id of the element a sender's stamper writes at send time, which FEC protects as zero.
+    private final OptionalInt stampedId;
     /*
      * The FEC and RED settings of the configuration, resolved once: every received packet asks for them, so they
      * are plain ints rather than optional chains.
@@ -126,6 +136,19 @@ public final class RtpReceiveStream {
     /// The ULPFEC payload type inside RED, or `-1` without ULPFEC.
     private final int ulpfecPayloadType;
     private final ReentrantLock deliveryLock = new ReentrantLock();
+
+    /// The transform of each media packet's payload before delivery.
+    private volatile FrameTransform packetTransform = FrameTransform.NONE;
+
+    /// The packets the transform dropped, guarded by [#deliveryLock].
+    private long transformDrops;
+
+    /// The bytes each packet is transformed in, its header first, grown on demand and reused, guarded by
+    /// [#deliveryLock].
+    private byte[] transformScratch = new byte[0];
+
+    /// A writable buffer over [#transformScratch], handed to the transform.
+    private ByteBuffer transformBuffer = ByteBuffer.wrap(transformScratch);
     /// Signalled when a delivery turn ends, for the thread whose turn is next.
     private final Condition deliveryTurn = deliveryLock.newCondition();
     /// The turn the next work with deliveries takes, assigned under the session lock in the order the session
@@ -256,10 +279,11 @@ public final class RtpReceiveStream {
         this.session = session;
         this.config = config;
         this.mediaClockRate = config.defaultClockRate();
-        this.transportSequenceId = config.extensions().idOf(HeaderExtensionUris.TRANSPORT_WIDE_CC);
-        this.absSendTimeId = config.extensions().idOf(HeaderExtensionUris.ABS_SEND_TIME);
+        this.transportSequenceId = config.extensions().idOf(config.extensions().transportSequenceUri());
+        this.absSendTimeId = config.extensions().idOf(config.extensions().sendTimeUri());
         this.toffsetId = config.extensions().idOf(HeaderExtensionUris.TOFFSET);
         this.videoTimingId = config.extensions().idOf(HeaderExtensionUris.VIDEO_TIMING);
+        this.stampedId = config.extensions().stampedUri().map(config.extensions()::idOf).orElse(OptionalInt.empty());
         var fec = config.fec().orElse(null);
         this.flexfecSsrc = fec instanceof FecConfig.Flexfec flexfec ? flexfec.ssrc() : -1;
         this.flexfecPayloadType = fec instanceof FecConfig.Flexfec flexfec ? flexfec.payloadType() : -1;
@@ -568,11 +592,28 @@ public final class RtpReceiveStream {
         return new RtpDemuxer.Route<>(this, config.mid(), config.rid(), ssrcs, payloadTypes);
     }
 
+    /// {@return the framing the packets the stream rebuilds are read with: the session's, which every packet the
+    /// stream receives was parsed with, so a rebuilt packet exposes the elements its original did}
+    private ExtensionLayout layout() {
+        return session.receiveLayout();
+    }
+
+    /// Replaces the FEC decoder after the session's framing changed, so the packets it recovers are read as the
+    /// received ones are; the FEC packets the old decoder held are counted as discarded. Called under the session
+    /// lock.
+    void onLayoutChanged() {
+        if (fecDecoder != null) {
+            fecDiscarded += fecDecoder.discardedCount() + fecDecoder.pendingCount();
+            fecDecoder = null;
+            createFecDecoder();
+        }
+    }
+
     private void createFecDecoder() {
         config.fec().ifPresent(fec -> fecDecoder = switch (fec) {
-            case FecConfig.Ulpfec ignored -> new FecDecoder(FecFormat.ULPFEC, mediaSsrc);
+            case FecConfig.Ulpfec ignored -> new FecDecoder(FecFormat.ULPFEC, mediaSsrc, layout());
             case FecConfig.Flexfec flexfec -> new FecDecoder(flexfec.draft03() ? FecFormat.FLEXFEC_03
-                    : FecFormat.FLEXFEC, mediaSsrc);
+                    : FecFormat.FLEXFEC, mediaSsrc, layout());
         });
     }
 
@@ -716,7 +757,7 @@ public final class RtpReceiveStream {
                 return;
             }
             try {
-                var restored = Rtx.restore(packet, apt, mediaSsrc);
+                var restored = Rtx.restore(packet, apt, mediaSsrc, layout());
                 if (ssrcChanges > 0 && !retransmitsCurrentSource(restored.sequence())) {
                     discarded++;
                     return;
@@ -1140,9 +1181,9 @@ public final class RtpReceiveStream {
     }
 
     /// {@return a view that owns `bytes`, which nothing changes afterwards, or `null` when they are no RTP packet}
-    private static RtpPacket owned(byte[] bytes) {
+    private RtpPacket owned(byte[] bytes) {
         try {
-            return RtpPacket.parseOwned(bytes);
+            return RtpPacket.parseOwned(bytes, layout());
         } catch (RtpFormatException exception) {
             return null;
         }
@@ -1367,8 +1408,8 @@ public final class RtpReceiveStream {
 
     /// {@return the byte ranges of a packet the FEC decoder reads as zero, pairs of offset and length: its
     /// transport-wide sequence number, absolute send time and transmission time offset, and the `video-timing` bytes
-    /// from the pacer exit delta on, which a libwebrtc sender stamps after computing its FEC; `null` when it carries
-    /// none of them}
+    /// from the pacer exit delta on, which a libwebrtc sender stamps after computing its FEC, and the element a
+    /// sender's stamper writes as the packet leaves; `null` when it carries none of them}
     ///
     /// @param packet a view whose buffer starts with the packet, so its extension offsets index the packet's bytes
     private int[] stampedRanges(RtpPacket packet) {
@@ -1376,13 +1417,14 @@ public final class RtpReceiveStream {
         var sendTime = stampedRange(packet, absSendTimeId);
         var toffset = stampedRange(packet, toffsetId);
         var timing = stampedRange(packet, videoTimingId);
+        var stamped = stampedRange(packet, stampedId);
         if ((int) timing > VIDEO_TIMING_PACER_EXIT_OFFSET) {
             timing = timing + ((long) VIDEO_TIMING_PACER_EXIT_OFFSET << 32) - VIDEO_TIMING_PACER_EXIT_OFFSET;
         } else {
             timing = 0;
         }
         var count = (transport != 0 ? 1 : 0) + (sendTime != 0 ? 1 : 0) + (toffset != 0 ? 1 : 0)
-                + (timing != 0 ? 1 : 0);
+                + (timing != 0 ? 1 : 0) + (stamped != 0 ? 1 : 0);
         if (count == 0) {
             return null;
         }
@@ -1390,7 +1432,8 @@ public final class RtpReceiveStream {
         var index = putRange(ranges, 0, transport);
         index = putRange(ranges, index, sendTime);
         index = putRange(ranges, index, toffset);
-        putRange(ranges, index, timing);
+        index = putRange(ranges, index, timing);
+        putRange(ranges, index, stamped);
         return ranges;
     }
 
@@ -1580,8 +1623,18 @@ public final class RtpReceiveStream {
                     }
                 }
                 var current = receiver;
-                for (var index = 0; index < count; index++) {
-                    current.accept(work.delivery(index));
+                var transform = packetTransform;
+                if (transform == FrameTransform.NONE) {
+                    for (var index = 0; index < count; index++) {
+                        current.accept(work.delivery(index));
+                    }
+                } else {
+                    for (var index = 0; index < count; index++) {
+                        var transformed = transform(transform, work.delivery(index));
+                        if (transformed != null) {
+                            current.accept(transformed);
+                        }
+                    }
                 }
             } finally {
                 if (turn >= 0) {
@@ -1589,6 +1642,83 @@ public final class RtpReceiveStream {
                     passTurn();
                 }
             }
+        } finally {
+            deliveryLock.unlock();
+        }
+    }
+
+    /// {@return a packet whose payload went through the transform, over [#transformScratch], or `null` when the
+    /// transform dropped it, threw, or returned a range outside the room it declared}
+    ///
+    /// The header is copied as it is, the payload after it with the transform's headroom in between, and the header
+    /// moved to sit right before the result, its padding bit cleared, since the padding is not copied; it is read
+    /// again with the session's extension layout, as the packet was, so elements under a private profile stay
+    /// readable. Called holding [#deliveryLock].
+    private RtpPacket transform(FrameTransform transform, RtpPacket packet) {
+        try {
+            var headroom = transform.headroom();
+            var tailroom = transform.tailroom();
+            var source = packet.backingBuffer();
+            var at = packet.offset();
+            var headerLength = packet.headerLength();
+            var payloadLength = packet.payloadLength();
+            var needed = (long) headerLength + headroom + payloadLength + tailroom;
+            if (headroom < 0 || tailroom < 0 || needed > Integer.MAX_VALUE - 8) {
+                transformDrops++;
+                return null;
+            }
+            if (transformScratch.length < needed) {
+                transformScratch = new byte[(int) Math.max(needed,
+                        Math.min(Integer.MAX_VALUE - 8, 2L * transformScratch.length))];
+                transformBuffer = ByteBuffer.wrap(transformScratch);
+            }
+            var start = headerLength + headroom;
+            source.get(at, transformScratch, 0, headerLength);
+            source.get(at + headerLength, transformScratch, start, payloadLength);
+            var range = transform.transform(packet.ssrc(), packet.timestamp(), transformBuffer, start, payloadLength);
+            if (!FrameTransform.isWithin(range, start, payloadLength, headroom, tailroom)) {
+                transformDrops++;
+                return null;
+            }
+            var offset = FrameTransform.offsetOf(range);
+            var headerStart = offset - headerLength;
+            System.arraycopy(transformScratch, 0, transformScratch, headerStart, headerLength);
+            transformScratch[headerStart] &= (byte) ~0x20;
+            // The parse keeps a view of its own, so the window set on the reused buffer does not outlive the call
+            transformBuffer.limit(offset + FrameTransform.lengthOf(range)).position(headerStart);
+            try {
+                return RtpPacket.parse(transformBuffer, layout());
+            } finally {
+                transformBuffer.clear();
+            }
+        } catch (RtpFormatException | RuntimeException exception) {
+            transformDrops++;
+            return null;
+        }
+    }
+
+    /// Makes every media packet the stream delivers go through a transform of its payload first, replacing the
+    /// previous one; [FrameTransform#NONE] removes it.
+    ///
+    /// The transform gets each payload, without the header and padding, in a buffer the stream reuses, with the room
+    /// it declares around it. It applies from the next packet delivered, and to the stream that replaces this one.
+    ///
+    /// @param transform the transform; see the class documentation for its thread
+    public void setPacketTransform(FrameTransform transform) {
+        packetTransform = Objects.requireNonNull(transform, "transform cannot be null");
+    }
+
+    /// {@return the transform of the packets the stream delivers, [FrameTransform#NONE] when there is none}
+    public FrameTransform packetTransform() {
+        return packetTransform;
+    }
+
+    /// {@return the packets not delivered because the transform dropped them, threw, or returned a range outside the
+    /// room it declared}
+    public long transformDrops() {
+        deliveryLock.lock();
+        try {
+            return transformDrops;
         } finally {
             deliveryLock.unlock();
         }
@@ -1763,6 +1893,9 @@ public final class RtpReceiveStream {
     ///
     /// @spec https://www.rfc-editor.org/rfc/rfc3550.html RFC 3550: RTP: A Transport Protocol for Real-Time Applications
     void continueFrom(RtpReceiveStream previous) {
+        if (packetTransform == FrameTransform.NONE) {
+            packetTransform = previous.packetTransform;
+        }
         predecessorTurns = previous.nextTurn;
         predecessor = previous;
         if (previous.mediaSsrc >= 0) {

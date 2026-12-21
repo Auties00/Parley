@@ -7,6 +7,9 @@
 /// requests, and the three congestion control feedback formats browsers send: REMB, transport-wide feedback and
 /// RFC 8888 feedback.
 ///
+/// Packet types and feedback formats Parley does not model parse as [UnknownRtcp], byte for byte, or as the
+/// application's own [CustomRtcp] through the [RtcpPacketDecoder]s of an [RtcpCodecRegistry].
+///
 /// Parsing copies every byte a packet keeps, so a parsed packet outlives the receive buffer it came from.
 ///
 /// Unless otherwise noted, passing `null` to a method or constructor of a type in this package throws

@@ -10,6 +10,10 @@ import java.util.random.RandomGenerator;
 /// since the previous one has passed (section 6.3.6); when members leave, the pending timer is pulled in by the
 /// same proportion (reverse reconsideration, section 6.3.4).
 ///
+/// The interval itself comes from the configuration's [RtcpIntervalPolicy]; a policy that does not
+/// [reconsider][RtcpIntervalPolicy#reconsiders()] turns off the reconsideration, the reverse reconsideration and the
+/// postponement after early feedback, so its reports keep their period.
+///
 /// Not thread-safe: the session serializes access.
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc3550.html RFC 3550: RTP: A Transport Protocol for Real-Time Applications
@@ -23,10 +27,24 @@ final class RtcpScheduler {
     static final double COMPENSATION = Math.E - 1.5;
     /// The UDP and IPv4 header bytes counted in the average RTCP size.
     static final int LOWER_LAYER_OVERHEAD = 28;
+    /// The longest interval a policy may set, one day, the longest setting Parley takes; a deadline that far ahead
+    /// cannot overflow the clock.
+    static final long MAX_INTERVAL_NANOS = 86_400_000_000_000L;
 
     private final RtcpConfig config;
     private final RandomGenerator random;
+    /// The configuration's interval policy.
+    private final RtcpIntervalPolicy policy;
+    /// Whether [#policy] reconsiders its reports.
+    private final boolean reconsiders;
+    /// The view of this scheduler [#policy] is called with, filled before each call.
+    private final Context context = new Context();
     private double averageSize;
+    /// The number of sizes [#averageSize] has taken in, which tells [#onRegularUnsent(long, int)] how far the sizes
+    /// recorded after a regular report decayed its share of the average.
+    private long averageUpdates;
+    /// The value of [#averageUpdates] once the last regular report sent entered the average, or `-1` before one.
+    private long regularMark = -1;
     private boolean initial = true;
     /// `t_rr_last` of RFC 4585 section 3.5.3: when the previous regular report actually went out, which `trr-int`
     /// counts from.
@@ -42,6 +60,8 @@ final class RtcpScheduler {
     RtcpScheduler(RtcpConfig config, RandomGenerator random, long nowNanos, int initialAverageSize) {
         this.config = config;
         this.random = random;
+        this.policy = config.intervalPolicy();
+        this.reconsiders = policy.reconsiders();
         this.averageSize = initialAverageSize + LOWER_LAYER_OVERHEAD;
         this.previousTransmissionNanos = nowNanos;
         this.nextRegularNanos = nowNanos + interval(2, 0, false);
@@ -64,16 +84,13 @@ final class RtcpScheduler {
         return Math.max(minimumSeconds, n * c);
     }
 
-    /// {@return the randomized interval in nanoseconds for the current membership}
+    /// {@return the interval in nanoseconds the policy gives for the current membership, between one nanosecond and
+    /// [#MAX_INTERVAL_NANOS]}
     long interval(int members, int senders, boolean weSent) {
-        var minimum = config.minimumInterval().toNanos() / 1e9;
-        if (initial) {
-            minimum /= 2;
-        }
-        var rtcpBandwidth = config.sessionBandwidthBps() * RTCP_FRACTION / 8;
-        var td = deterministicInterval(Math.max(members, 1), senders, rtcpBandwidth, weSent, averageSize, minimum);
-        var t = td * (random.nextDouble() + 0.5) / COMPENSATION;
-        return (long) (t * 1e9);
+        context.members = Math.max(members, 1);
+        context.senders = senders;
+        context.weSent = weSent;
+        return Math.clamp(policy.intervalNanos(context), 1, MAX_INTERVAL_NANOS);
     }
 
     /// {@return the randomized interval in nanoseconds before a BYE may leave, under the BYE reconsideration of RFC
@@ -106,6 +123,9 @@ final class RtcpScheduler {
     ///
     /// @return whether the report may go out now
     boolean reconsider(long nowNanos, int members, int senders, boolean weSent) {
+        if (!reconsiders) {
+            return true;
+        }
         var due = previousTransmissionNanos + interval(members, senders, weSent);
         if (due <= nowNanos) {
             return true;
@@ -120,7 +140,7 @@ final class RtcpScheduler {
     ///
     /// @return whether the next regular report moved earlier
     boolean onMembership(long nowNanos, int members) {
-        if (members >= previousMembers || nextRegularNanos <= nowNanos) {
+        if (!reconsiders || members >= previousMembers || nextRegularNanos <= nowNanos) {
             return false;
         }
         var ratio = (double) members / previousMembers;
@@ -150,6 +170,7 @@ final class RtcpScheduler {
     void onRegular(long nowNanos, int sizeBytes, boolean sent, int members, int senders, boolean weSent) {
         if (sent) {
             updateAverage(sizeBytes);
+            regularMark = averageUpdates;
             lastRegularNanos = nowNanos;
         }
         previousTransmissionNanos = nowNanos;
@@ -168,7 +189,7 @@ final class RtcpScheduler {
             return false;
         }
         allowEarly = false;
-        if (lastRegularNanos != Long.MIN_VALUE) {
+        if (reconsiders && lastRegularNanos != Long.MIN_VALUE) {
             var t = interval(members, senders, weSent);
             nextRegularNanos = Math.max(nextRegularNanos, previousTransmissionNanos + 2 * t);
         }
@@ -178,6 +199,27 @@ final class RtcpScheduler {
     /// {@return whether [#tryEarly(long, int, int, boolean)] would allow an early packet now}
     boolean earlyAllowed() {
         return config.avpf() && allowEarly;
+    }
+
+    /// {@return the mark of the last regular report sent, which [#onRegularUnsent(long, int)] names it by, or `-1`
+    /// before one}
+    long regularMark() {
+        return regularMark;
+    }
+
+    /// Takes `sizeBytes` out of the size the regular report at `mark` entered the average with, bytes the report
+    /// counted but did not send (a contribution that failed to write), so the average follows the bytes that left as
+    /// if the report had been recorded at its sent size; does nothing once a later regular report entered the average.
+    /// The interval already drawn for the next report stays.
+    ///
+    /// @param mark      the [#regularMark()] read when the report was recorded
+    /// @param sizeBytes the bytes counted but not sent, at most the size the report was recorded with
+    void onRegularUnsent(long mark, int sizeBytes) {
+        if (mark < 0 || mark != regularMark || sizeBytes <= 0) {
+            return;
+        }
+        // Each size recorded since scaled the report's share of the average by 15/16
+        averageSize -= sizeBytes / 16.0 * Math.pow(15.0 / 16.0, averageUpdates - mark);
     }
 
     /// Records an early or reduced-size packet's size in the average.
@@ -194,9 +236,57 @@ final class RtcpScheduler {
 
     private void updateAverage(int sizeBytes) {
         averageSize = (sizeBytes + LOWER_LAYER_OVERHEAD) / 16.0 + averageSize * 15.0 / 16.0;
+        averageUpdates++;
     }
 
     double averageSize() {
         return averageSize;
+    }
+
+    /// The view of the scheduler an [RtcpIntervalPolicy] reads; the membership is set before each call.
+    private final class Context implements RtcpIntervalContext {
+        private int members;
+        private int senders;
+        private boolean weSent;
+
+        @Override
+        public int members() {
+            return members;
+        }
+
+        @Override
+        public int senders() {
+            return senders;
+        }
+
+        @Override
+        public boolean weSent() {
+            return weSent;
+        }
+
+        @Override
+        public double averagePacketSize() {
+            return averageSize;
+        }
+
+        @Override
+        public boolean initial() {
+            return initial;
+        }
+
+        @Override
+        public long minimumIntervalNanos() {
+            return config.minimumInterval().toNanos();
+        }
+
+        @Override
+        public long sessionBandwidthBps() {
+            return config.sessionBandwidthBps();
+        }
+
+        @Override
+        public RandomGenerator random() {
+            return random;
+        }
     }
 }

@@ -5,17 +5,19 @@ import com.github.auties00.parley.diagnostics.ContextLogger;
 import com.github.auties00.parley.diagnostics.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.MonotonicClock;
+import com.github.auties00.parley.net.PacketReceiver;
 import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.net.ParleyThreadRole;
+import com.github.auties00.parley.rtp.ExtensionLayout;
 import com.github.auties00.parley.rtp.NtpTime;
 import com.github.auties00.parley.rtp.RtpFormatException;
 import com.github.auties00.parley.rtp.RtpPacket;
 import com.github.auties00.parley.rtp.extension.AbsSendTime;
 import com.github.auties00.parley.rtp.extension.HeaderExtensionMap;
-import com.github.auties00.parley.rtp.extension.HeaderExtensionUris;
 import com.github.auties00.parley.rtp.extension.TransportSequenceNumber;
 import com.github.auties00.parley.rtp.rtcp.Bye;
 import com.github.auties00.parley.rtp.rtcp.CongestionControlFeedback;
+import com.github.auties00.parley.rtp.rtcp.CustomRtcp;
 import com.github.auties00.parley.rtp.rtcp.ExtendedReport;
 import com.github.auties00.parley.rtp.rtcp.FullIntraRequest;
 import com.github.auties00.parley.rtp.rtcp.Nack;
@@ -23,11 +25,13 @@ import com.github.auties00.parley.rtp.rtcp.PictureLossIndication;
 import com.github.auties00.parley.rtp.rtcp.ReceiverReport;
 import com.github.auties00.parley.rtp.rtcp.ReceptionReport;
 import com.github.auties00.parley.rtp.rtcp.Remb;
+import com.github.auties00.parley.rtp.rtcp.RtcpCodecRegistry;
 import com.github.auties00.parley.rtp.rtcp.RtcpFormatException;
 import com.github.auties00.parley.rtp.rtcp.RtcpPacket;
 import com.github.auties00.parley.rtp.rtcp.SenderReport;
 import com.github.auties00.parley.rtp.rtcp.SourceDescription;
 import com.github.auties00.parley.rtp.rtcp.TransportFeedback;
+import com.github.auties00.parley.rtp.rtcp.UnknownRtcp;
 import com.github.auties00.parley.transport.RtpTransport;
 
 import java.io.IOException;
@@ -110,6 +114,22 @@ import java.util.random.RandomGenerator;
 /// collision: participants that all send feedback from one agreed SSRC, as some relays and group setups require, see
 /// each other's feedback as ordinary RTCP.
 ///
+/// # Without signaling
+///
+/// The session needs no SDP. An application whose own signaling or protocol fixes the SSRCs, payload types and
+/// extension ids binds receive streams by SSRC alone ([ReceiveStreamConfig#bySsrc(long, int, int)]), sends on SSRCs
+/// it chose ([SendStreamConfig#bySsrc(long, int, int)]) under [CollisionPolicy#fixedSsrcs()] when they must never
+/// change, frames the header extensions as its peers do ([com.github.auties00.parley.rtp.ExtensionLayout] on the
+/// [com.github.auties00.parley.rtp.extension.HeaderExtensionMap]), and runs over any [RtpTransport], its own
+/// included ([com.github.auties00.parley.transport.CustomRtpTransport]). Data without a media clock goes in a raw
+/// stream ([#createRawStream(RawStreamConfig)]), and arrives, bypassing every receive stream, through
+/// [#routeRaw(int, PacketReceiver)]. The RTCP follows the peers' rules as well: [Builder#rtcpCodecs(RtcpCodecRegistry)]
+/// decodes the packets they define, [Builder#reportContributor(RtcpReportContributor)] adds the application's own to
+/// each report, and the [RtcpIntervalPolicy] and [RtcpCompoundPolicy] of the [RtcpConfig] time and group the reports.
+/// A codec Parley does not know is packetized and read back through a
+/// [com.github.auties00.parley.payload.CustomPayloadFormat], and a [FrameTransform] changes the media bytes in place
+/// on either side.
+///
 /// # Leaving
 ///
 /// [#removeSendStream(RtpSendStream)] and [#close()] announce the leaving SSRCs (media, RTX and FlexFEC) in a compound
@@ -168,6 +188,8 @@ public final class RtpSession implements AutoCloseable {
 
     /// The largest compound RTCP packet the session builds; more feedback goes in further packets.
     static final int MAX_COMPOUND_BYTES = 1200;
+    /// The length of a NACK of one `PID`/`BLP` pair: the header, the two SSRCs and the pair.
+    private static final int SINGLE_PAIR_NACK_BYTES = 16;
     /// The sender reports remembered to compute round-trip times from the `LSR` echoed back.
     static final int REMEMBERED_REPORTS = 64;
     /// How long a remote SSRC counts as a session member after its last packet.
@@ -257,6 +279,19 @@ public final class RtpSession implements AutoCloseable {
     /// Whether a collision moves the local stream to a new SSRC, as [CollisionPolicy#rfc3550()] does.
     private final boolean renumberOnCollision;
     private final RtcpConfig rtcpConfig;
+    /// The decoders of the RTCP packets the session receives that Parley does not model.
+    private final RtcpCodecRegistry rtcpCodecs;
+    /// Whether each regular report leaves as one compound packet per local source
+    /// ([RtcpCompoundPolicy.Grouping#SOURCE]).
+    private final boolean compoundPerSource;
+    /// Whether the feedback the session generates leaves standalone, one entry per packet.
+    private final boolean standaloneFeedback;
+    /// The contributors of every regular report, in the order the builder added them.
+    private final RtcpReportContributor[] contributors;
+    /// Whether the contributor at the same index of [#contributors] sends its packets standalone.
+    private final boolean[] standaloneContributors;
+    /// The regular reports built so far, which the contributors are told; guarded by [#lock].
+    private long regularReportCount;
     private final String cname;
     /// The most bytes one feedback packet the session builds may take: whatever follows the empty receiver report
     /// and SDES CNAME that start a continuation piece of a split compound, so every piece fits in
@@ -290,6 +325,12 @@ public final class RtpSession implements AutoCloseable {
     private final Map<Long, Integer> retiredSequences = new HashMap<>();
     private final List<RtpReceiveStream> receiveStreams = new ArrayList<>();
     private HeaderExtensionMap extensions;
+    /// The framing received packets are parsed with, written with [#extensions] and read without the lock on every
+    /// received packet.
+    private volatile ExtensionLayout receiveLayout;
+    /// The receiver of each payload type [#routeRaw(int, PacketReceiver)] routes, indexed by payload type, or `null`
+    /// while none is routed; replaced whole under the lock and read without it on every received packet.
+    private volatile PacketReceiver[] rawRoutes;
     /// The ids the arrival observer reads, written with [#extensions] and read without the lock on every received
     /// packet: the transport-wide sequence number's in bits 8 to 15 and the absolute send time's in bits 0 to 7,
     /// `0` for an extension not negotiated.
@@ -358,6 +399,15 @@ public final class RtpSession implements AutoCloseable {
         this.feedbackSenderSsrc = builder.feedbackSenderSsrc;
         this.renumberOnCollision = builder.collisionPolicy instanceof CollisionPolicy.Rfc3550;
         this.rtcpConfig = builder.rtcp;
+        this.rtcpCodecs = builder.rtcpCodecs;
+        this.compoundPerSource = rtcpConfig.compoundPolicy().grouping() == RtcpCompoundPolicy.Grouping.SOURCE;
+        this.standaloneFeedback = rtcpConfig.compoundPolicy().standaloneFeedback();
+        this.contributors = builder.contributors.toArray(new RtcpReportContributor[0]);
+        this.standaloneContributors = new boolean[contributors.length];
+        for (var index = 0; index < contributors.length; index++) {
+            standaloneContributors[index] =
+                    contributors[index].placement() == RtcpReportContributor.Placement.STANDALONE;
+        }
         this.random = builder.random;
         this.cname = builder.cname != null ? builder.cname : randomCname(random);
         this.maxFeedbackBytes = MAX_COMPOUND_BYTES - new ReceiverReport(0, List.of()).encodedLength()
@@ -371,6 +421,7 @@ public final class RtpSession implements AutoCloseable {
         }
         this.localSsrc = initialSsrc;
         this.extensions = builder.extensions;
+        this.receiveLayout = extensions.layout();
         this.arrivalIds = arrivalIdsOf(extensions);
         this.demuxer = RtpDemuxer.create(extensions, List.of());
         this.rtcpScheduler = new RtcpScheduler(rtcpConfig, random, clock.nanos(), 100);
@@ -924,6 +975,13 @@ public final class RtpSession implements AutoCloseable {
                 }
             }
             extensions = table.extensions();
+            var layout = extensions.layout();
+            if (!layout.equals(receiveLayout)) {
+                receiveLayout = layout;
+                for (var stream : receiveStreams) {
+                    stream.onLayoutChanged();
+                }
+            }
             arrivalIds = arrivalIdsOf(extensions);
             demuxer = demuxer.withRoutes(extensions, table.routes());
         } finally {
@@ -933,9 +991,10 @@ public final class RtpSession implements AutoCloseable {
 
     /// Sends RTCP packets now, such as feedback generated outside the session.
     ///
-    /// Packets that start with a sender or receiver report, or any packets when reduced-size RTCP was negotiated and
-    /// a compound packet has already gone out, are sent as given; otherwise the session prepends a receiver report
-    /// and its source description so the compound packet is valid.
+    /// Packets that start with a sender or receiver report, any packets when reduced-size RTCP was negotiated and a
+    /// compound packet has already gone out, and any packets under an [RtcpCompoundPolicy] with standalone feedback,
+    /// are sent as given; otherwise the session prepends a receiver report and its source description so the compound
+    /// packet is valid.
     ///
     /// @param packets the packets, at least one
     /// @throws IOException              if the transport fails
@@ -953,7 +1012,7 @@ public final class RtpSession implements AutoCloseable {
         try {
             checkOpen();
             var first = list.getFirst();
-            if ((rtcpConfig.reducedSize() && compoundSent) || first instanceof SenderReport
+            if ((rtcpConfig.reducedSize() && compoundSent) || standaloneFeedback || first instanceof SenderReport
                     || first instanceof ReceiverReport) {
                 compound = list;
             } else {
@@ -968,11 +1027,105 @@ public final class RtpSession implements AutoCloseable {
         sendCompound(compound);
     }
 
-    /// {@return the send streams}
+    /// {@return the send streams, without the streams that carry raw streams}
     public List<RtpSendStream> sendStreams() {
         lock.lock();
         try {
-            return List.copyOf(sendStreams);
+            var result = new ArrayList<RtpSendStream>(sendStreams.size());
+            for (var stream : sendStreams) {
+                if (!stream.isClockless()) {
+                    result.add(stream);
+                }
+            }
+            return List.copyOf(result);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /// Creates a raw send stream: packets of any payload type on the configuration's SSRC, all with its timestamp,
+    /// sent through the session's scheduler and transport like media, but with no clock (see [RawStreamConfig]).
+    ///
+    /// @param config the stream's parameters
+    /// @return the stream, ready to send
+    /// @throws IllegalArgumentException if its SSRC is already used by a local stream, retired, or the feedback
+    ///                                  sender SSRC
+    /// @throws IllegalStateException    if the session is closed
+    public RtpRawStream createRawStream(RawStreamConfig config) {
+        Objects.requireNonNull(config, "config cannot be null");
+        lock.lock();
+        try {
+            checkOpen();
+            var stream = new RtpSendStream(this, config.sendConfig(), random.nextInt(1 << 15), 0, 0,
+                    config.timestamp(), true);
+            checkSsrcs(stream, null);
+            resumeSequences(stream);
+            sendStreams.add(stream);
+            indexLocalSsrcs();
+            return new RtpRawStream(stream, config);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /// Removes a raw send stream; it sends nothing more, and its SSRC is announced in a BYE as a removed send stream's
+    /// is ([#removeSendStream(RtpSendStream)]). A stream already removed, or of another session, is left as it is.
+    ///
+    /// @param stream a raw stream of this session
+    /// @throws IOException if sending the BYE fails
+    public void removeRawStream(RtpRawStream stream) throws IOException {
+        Objects.requireNonNull(stream, "stream cannot be null");
+        removeSendStream(stream.stream());
+    }
+
+    /// Routes the received RTP packets of a payload type to `receiver`, ahead of every receive stream: such a packet
+    /// is parsed and checked against the local SSRCs as any other, reported to the arrival observer, then handed to
+    /// `receiver` at once, without reordering, loss tracking, NACKs, reception statistics or the reorder delay, and
+    /// never reaches a receive stream. A raw stream's packets ([RtpRawStream]) are received this way.
+    ///
+    /// The receiver is called on the transport's reader thread, with the buffer positioned at the whole RTP packet and
+    /// valid only during the call, as [PacketReceiver] states; it must not block. Routing a payload type again replaces
+    /// its receiver.
+    ///
+    /// @param payloadType the payload type, `0..127`
+    /// @param receiver    the receiver
+    /// @throws IllegalArgumentException if `payloadType` is out of range
+    /// @see #unrouteRaw(int)
+    public void routeRaw(int payloadType, PacketReceiver receiver) {
+        SessionChecks.payloadType(payloadType, "payloadType");
+        Objects.requireNonNull(receiver, "receiver cannot be null");
+        lock.lock();
+        try {
+            var routes = rawRoutes == null ? new PacketReceiver[128] : rawRoutes.clone();
+            routes[payloadType] = receiver;
+            rawRoutes = routes;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /// Stops routing a payload type to a raw receiver: its packets reach the receive streams again.
+    ///
+    /// @param payloadType the payload type, `0..127`
+    /// @throws IllegalArgumentException if `payloadType` is out of range
+    public void unrouteRaw(int payloadType) {
+        SessionChecks.payloadType(payloadType, "payloadType");
+        lock.lock();
+        try {
+            var current = rawRoutes;
+            if (current == null || current[payloadType] == null) {
+                return;
+            }
+            var routes = current.clone();
+            routes[payloadType] = null;
+            var any = false;
+            for (var route : routes) {
+                if (route != null) {
+                    any = true;
+                    break;
+                }
+            }
+            rawRoutes = any ? routes : null;
         } finally {
             lock.unlock();
         }
@@ -1131,6 +1284,11 @@ public final class RtpSession implements AutoCloseable {
     /// else [#feedbackSsrc()]}
     long feedbackMessageSsrc() {
         return feedbackSenderSsrc >= 0 ? feedbackSenderSsrc : feedbackSsrc();
+    }
+
+    /// {@return the framing every received packet is parsed with, and every packet a receive stream rebuilds}
+    ExtensionLayout receiveLayout() {
+        return receiveLayout;
     }
 
     long malformedRtpCount() {
@@ -1405,6 +1563,15 @@ public final class RtpSession implements AutoCloseable {
         return ssrc == localSsrc || sendStreamOf(ssrc) != null;
     }
 
+    /// Hands one packet to the scheduler; with the immediate scheduler, sends it.
+    void dispatch(Outgoing packet) throws IOException {
+        if (scheduler == ImmediateScheduler.INSTANCE) {
+            sendNow(packet, packet.buffer());
+        } else {
+            scheduler.schedule(packet.buffer(), packet.priority(), packet.ssrc(), packet);
+        }
+    }
+
     /// Hands packets to the scheduler; with the immediate scheduler, sends them and reports the first failure.
     void dispatch(List<Outgoing> outgoing) throws IOException {
         IOException failure = null;
@@ -1476,6 +1643,18 @@ public final class RtpSession implements AutoCloseable {
             }
             if (absSendTimeIndex >= 0) {
                 AbsSendTime.stamp(buffer, absSendTimeIndex, sentAt);
+            }
+            // The stream that built the packet knows where its stamped element is; a media-SSRC resend is skipped
+            // above for the same reason the session's own stamps are
+            var builder = packet.stream();
+            if (builder.stamper() != SendTimeStamper.NONE && (packet.kind() != PacketKind.RETRANSMISSION
+                    || packet.ssrc() != builder.ssrc())) {
+                var range = builder.stampedRange(buffer);
+                if (range >= 0) {
+                    builder.stamper().stamp(buffer, (int) (range >>> 32), (int) range, packet.ssrc(), rtpSequence,
+                            sentAt, packet.kind() == PacketKind.RETRANSMISSION
+                                    || packet.kind() == PacketKind.PADDING && packet.ssrc() != builder.ssrc());
+                }
             }
             headerBytes = size - payloadBytes;
             sendsInFlight.incrementAndGet();
@@ -1594,7 +1773,7 @@ public final class RtpSession implements AutoCloseable {
         }
         RtpPacket packet;
         try {
-            packet = RtpPacket.parse(buffer);
+            packet = RtpPacket.parse(buffer, receiveLayout);
         } catch (RtpFormatException exception) {
             lock.lock();
             try {
@@ -1626,6 +1805,14 @@ public final class RtpSession implements AutoCloseable {
         if (sink != null) {
             reportArrival(sink, packet, arrivalNanos);
         }
+        var raw = rawRoutes;
+        if (raw != null) {
+            var receiver = raw[packet.payloadType()];
+            if (receiver != null) {
+                deliverRaw(receiver, buffer, arrivalNanos);
+                return;
+            }
+        }
         var work = spareWork.getAndSet(null);
         if (work == null) {
             work = new RtpReceiveStream.Work();
@@ -1652,6 +1839,15 @@ public final class RtpSession implements AutoCloseable {
         } finally {
             work.reset();
             spareWork.set(work);
+        }
+    }
+
+    /// Hands a packet of a raw-routed payload type to its receiver, as the transport handed it to the session.
+    private void deliverRaw(PacketReceiver receiver, ByteBuffer buffer, long arrivalNanos) {
+        try {
+            receiver.receive(buffer, arrivalNanos);
+        } catch (RuntimeException exception) {
+            LOGGER.log(Level.WARNING, "a raw packet receiver failed", exception);
         }
     }
 
@@ -1716,8 +1912,7 @@ public final class RtpSession implements AutoCloseable {
 
     /// {@return the [#arrivalIds] of an extension map}
     private static int arrivalIdsOf(HeaderExtensionMap map) {
-        return map.idOf(HeaderExtensionUris.TRANSPORT_WIDE_CC).orElse(0) << 8
-                | map.idOf(HeaderExtensionUris.ABS_SEND_TIME).orElse(0);
+        return map.idOf(map.transportSequenceUri()).orElse(0) << 8 | map.idOf(map.sendTimeUri()).orElse(0);
     }
 
     /// {@return the stream a received packet was handed to, or `null` when no stream took it}
@@ -1841,7 +2036,7 @@ public final class RtpSession implements AutoCloseable {
         var size = buffer.remaining();
         List<RtcpPacket> packets;
         try {
-            packets = RtcpPacket.parseCompound(buffer);
+            packets = RtcpPacket.parseCompound(buffer, rtcpCodecs);
         } catch (RtcpFormatException exception) {
             lock.lock();
             try {
@@ -1919,19 +2114,8 @@ public final class RtpSession implements AutoCloseable {
                             extendedRtt |= onExtendedReport(report, arrivalNanos);
                         }
                     }
-                    case Nack nack -> {
-                        var stream = sendStreamOf(nack.mediaSsrc());
-                        if (stream != null) {
-                            stream.onNack(nack, arrivalNanos, rttNanos, outgoing);
-                        }
-                    }
-                    case PictureLossIndication pli -> {
-                        var stream = sendStreamOf(pli.mediaSsrc());
-                        if (stream != null) {
-                            stream.onKeyFrameRequest(KeyFrameMethod.PLI, pli.senderSsrc(), 0, arrivalNanos)
-                                    .ifPresent(request -> keyFrames.add(Map.entry(stream, request)));
-                        }
-                    }
+                    case Nack nack -> onNack(nack, arrivalNanos, outgoing);
+                    case PictureLossIndication pli -> onPictureLoss(pli, arrivalNanos, keyFrames);
                     case FullIntraRequest fir -> {
                         for (var entry : fir.entries()) {
                             var stream = sendStreamOf(entry.ssrc());
@@ -1953,6 +2137,28 @@ public final class RtpSession implements AutoCloseable {
                     }
                     case CongestionControlFeedback feedback ->
                             (observer == null ? forwarded : observed).add(feedback);
+                    case CustomRtcp custom -> {
+                        var nack = custom.asNack();
+                        if (nack != null) {
+                            onNack(nack, arrivalNanos, outgoing);
+                        }
+                        var pli = custom.asPictureLossIndication();
+                        if (pli != null) {
+                            onPictureLoss(pli, arrivalNanos, keyFrames);
+                        }
+                        if (nack == null && pli == null) {
+                            forwarded.add(custom);
+                        }
+                        if (observer != null) {
+                            observed.add(custom);
+                        }
+                    }
+                    case UnknownRtcp unknown -> {
+                        forwarded.add(unknown);
+                        if (observer != null) {
+                            observed.add(unknown);
+                        }
+                    }
                     default -> forwarded.add(packet);
                 }
             }
@@ -1974,6 +2180,8 @@ public final class RtpSession implements AutoCloseable {
                     case CongestionControlFeedback feedback ->
                             observer.onCongestionControlFeedback(feedback, arrivalNanos);
                     case Remb remb -> observer.onRemb(remb, arrivalNanos);
+                    case CustomRtcp custom -> observer.onRtcp(custom, arrivalNanos);
+                    case UnknownRtcp unknown -> observer.onRtcp(unknown, arrivalNanos);
                     default -> {
                     }
                 }
@@ -2003,6 +2211,26 @@ public final class RtpSession implements AutoCloseable {
             dispatch(outgoing);
         } catch (IOException exception) {
             LOGGER.log(Level.DEBUG, "could not send a retransmission", exception);
+        }
+    }
+
+    /// Asks the send stream of a received NACK's media SSRC to retransmit, collecting the packets in `outgoing`.
+    /// Called under the lock.
+    private void onNack(Nack nack, long arrivalNanos, List<Outgoing> outgoing) {
+        var stream = sendStreamOf(nack.mediaSsrc());
+        if (stream != null) {
+            stream.onNack(nack, arrivalNanos, rttNanos, outgoing);
+        }
+    }
+
+    /// Hands a received PLI to the send stream of its media SSRC, collecting the key frame request it accepts in
+    /// `keyFrames`. Called under the lock.
+    private void onPictureLoss(PictureLossIndication pli, long arrivalNanos,
+                               List<Map.Entry<RtpSendStream, KeyFrameRequest>> keyFrames) {
+        var stream = sendStreamOf(pli.mediaSsrc());
+        if (stream != null) {
+            stream.onKeyFrameRequest(KeyFrameMethod.PLI, pli.senderSsrc(), 0, arrivalNanos)
+                    .ifPresent(request -> keyFrames.add(Map.entry(stream, request)));
         }
     }
 
@@ -2137,8 +2365,13 @@ public final class RtpSession implements AutoCloseable {
     /// AVPF timing does not allow an early one. Reduced-size feedback waits until a compound packet has gone out
     /// (RFC 5506 section 4): before that, it is sent as an early compound packet or queued. A NACK a receive stream's
     /// tracker produced is not queued but given back to the tracker, so its retry is spent only when it leaves and
-    /// the next regular report asks for the packets still missing then, once each.
+    /// the next regular report asks for the packets still missing then, once each. Under an [RtcpCompoundPolicy] with
+    /// standalone feedback, the feedback leaves at once, one entry per datagram.
     void sendFeedbackNow(List<RtcpPacket> feedback) throws IOException {
+        if (standaloneFeedback) {
+            sendStandaloneFeedback(feedback);
+            return;
+        }
         List<RtcpPacket> compound;
         lock.lock();
         try {
@@ -2173,10 +2406,72 @@ public final class RtpSession implements AutoCloseable {
         }
     }
 
-    /// {@return whether feedback sent now leaves at once, as a reduced-size or an early compound packet, rather than
-    /// waiting for the next regular report}. Called under the lock.
+    /// Sends feedback at once, each feedback control information entry in a datagram of its own, for an
+    /// [RtcpCompoundPolicy] with standalone feedback.
+    private void sendStandaloneFeedback(List<RtcpPacket> feedback) throws IOException {
+        var pieces = new ArrayList<RtcpPacket>(feedback.size());
+        for (var packet : feedback) {
+            addStandalone(packet, pieces);
+        }
+        lock.lock();
+        try {
+            if (closed) {
+                return;
+            }
+        } finally {
+            lock.unlock();
+        }
+        for (var piece : pieces) {
+            var size = sendCompound(List.of(piece));
+            lock.lock();
+            try {
+                rtcpScheduler.onFeedbackSent(size);
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    /// Adds `packet` to `out` cut into packets of one feedback control information entry each: a NACK into one
+    /// `PID`/`BLP` pair per packet, a FIR into one entry per packet; any other packet whole.
+    ///
+    /// @spec https://www.rfc-editor.org/rfc/rfc4585.html#section-6.2.1 RFC 4585 section 6.2.1: Generic NACK
+    /// @spec https://www.rfc-editor.org/rfc/rfc5104.html#section-4.3.1 RFC 5104 section 4.3.1: Full Intra Request (FIR)
+    private static void addStandalone(RtcpPacket packet, List<RtcpPacket> out) {
+        switch (packet) {
+            case Nack nack -> {
+                var count = nack.sequences().size();
+                var values = new int[count];
+                for (var index = 0; index < count; index++) {
+                    values[index] = nack.sequence(index);
+                }
+                out.addAll(Nack.split(nack.senderSsrc(), nack.mediaSsrc(), values, 0, count, SINGLE_PAIR_NACK_BYTES));
+            }
+            case FullIntraRequest fir when fir.entries().size() > 1 -> {
+                for (var entry : fir.entries()) {
+                    out.add(new FullIntraRequest(fir.senderSsrc(), List.of(entry)));
+                }
+            }
+            default -> out.add(packet);
+        }
+    }
+
+    /// Adds each of `feedback`, cut as [#addStandalone(RtcpPacket, List)] cuts it, to `datagrams` as a datagram of
+    /// its own.
+    private static void addStandalone(List<RtcpPacket> feedback, List<List<RtcpPacket>> datagrams) {
+        var pieces = new ArrayList<RtcpPacket>(feedback.size());
+        for (var packet : feedback) {
+            addStandalone(packet, pieces);
+        }
+        for (var piece : pieces) {
+            datagrams.add(List.of(piece));
+        }
+    }
+
+    /// {@return whether feedback sent now leaves at once, as a reduced-size, early compound or standalone packet,
+    /// rather than waiting for the next regular report}. Called under the lock.
     boolean feedbackCanLeave() {
-        return rtcpConfig.reducedSize() && compoundSent || rtcpScheduler.earlyAllowed();
+        return standaloneFeedback || rtcpConfig.reducedSize() && compoundSent || rtcpScheduler.earlyAllowed();
     }
 
     /// Gives a NACK that has to wait back to the tracker of the receive stream it asks, if one produced it. Called
@@ -2190,7 +2485,8 @@ public final class RtpSession implements AutoCloseable {
         return false;
     }
 
-    /// Sends a compound packet, splitting it when larger than [#MAX_COMPOUND_BYTES]; returns the bytes sent.
+    /// Sends a compound packet, splitting it when larger than [#MAX_COMPOUND_BYTES]; returns the bytes that left,
+    /// without the packets of a contributor that failed to write them.
     ///
     /// Every piece of a compound that starts with a report (a regular report, a BYE compound) still starts with a
     /// report followed by an SDES carrying the CNAME (RFC 3550 section 6.1), even under reduced-size RTCP, whose
@@ -2204,19 +2500,22 @@ public final class RtpSession implements AutoCloseable {
     /// @spec https://www.rfc-editor.org/rfc/rfc3550.html#section-6.1 RFC 3550 section 6.1: RTCP Packet Format
     /// @spec https://www.rfc-editor.org/rfc/rfc5506.html RFC 5506: Support for Reduced-Size Real-Time Transport Control Protocol (RTCP): Opportunities and Consequences
     private int sendCompound(List<RtcpPacket> compound) throws IOException {
-        var whole = 0;
-        for (var packet : compound) {
-            whole += packet.encodedLength();
+        if (compound.size() == 1 && compound.getFirst() instanceof ContributedRtcp contribution
+                && contribution.standalone()) {
+            return sendStandalone(contribution);
         }
+        var whole = lengthOf(compound);
         int sent;
         if (whole <= MAX_COMPOUND_BYTES) {
-            transport.sendRtcp(RtcpPacket.encodeCompound(compound, transport.protectionOverhead()));
-            sent = whole;
+            sent = sendDatagram(compound, whole);
         } else {
             var first = compound.getFirst();
             sent = !rtcpConfig.reducedSize() || first instanceof SenderReport || first instanceof ReceiverReport
                     ? sendSplitCompound(compound)
                     : sendSplit(compound);
+        }
+        if (sent == 0) {
+            return 0;
         }
         if (!compoundSent && (compound.getFirst() instanceof SenderReport
                 || compound.getFirst() instanceof ReceiverReport)) {
@@ -2226,6 +2525,77 @@ public final class RtpSession implements AutoCloseable {
             sentAny = true;
         }
         return sent;
+    }
+
+    /// Sends the packets of one datagram as a compound packet, each written once; returns the bytes that left.
+    ///
+    /// A contribution that fails to write is dropped from the datagram, which leaves without it, or not at all when it
+    /// held nothing else; the failure is logged. The packets after it are written where it would have been, so no
+    /// other packet is written again.
+    ///
+    /// @param length the encoded length of `packets`
+    private int sendDatagram(List<RtcpPacket> packets, int length) throws IOException {
+        var buffer = ByteBuffer.allocate(length + transport.protectionOverhead());
+        for (var index = 0; index < packets.size(); index++) {
+            var packet = packets.get(index);
+            var start = buffer.position();
+            try {
+                packet.writeTo(buffer);
+            } catch (ContributedRtcp.Failure failure) {
+                if (failure.contribution() != packet) {
+                    throw failure;
+                }
+                LOGGER.log(Level.WARNING, "dropped the packets of an RTCP report contributor", failure);
+                // Nothing the contributor wrote may leave, past the end of the datagram included
+                Arrays.fill(buffer.array(), start, start + packet.encodedLength(), (byte) 0);
+                buffer.position(start);
+            }
+        }
+        var sent = buffer.position();
+        if (sent != 0) {
+            transport.sendRtcp(buffer.flip());
+        }
+        return sent;
+    }
+
+    /// {@return the bytes the contributions of `compound` reserved but did not send, since their contributor failed
+    /// to write them}
+    private static int failedContributions(List<RtcpPacket> compound) {
+        var bytes = 0;
+        for (var index = 0; index < compound.size(); index++) {
+            if (compound.get(index) instanceof ContributedRtcp contribution && contribution.failed()) {
+                bytes += contribution.encodedLength();
+            }
+        }
+        return bytes;
+    }
+
+    /// {@return the encoded length of `packets`}
+    private static int lengthOf(List<RtcpPacket> packets) {
+        var length = 0;
+        for (var index = 0; index < packets.size(); index++) {
+            length += packets.get(index).encodedLength();
+        }
+        return length;
+    }
+
+    /// Sends the packets of a standalone contribution, each in a datagram of its own; returns the bytes sent, `0` when
+    /// the contributor failed to write them, which is logged.
+    private int sendStandalone(ContributedRtcp contribution) throws IOException {
+        List<ByteBuffer> datagrams;
+        try {
+            datagrams = contribution.datagrams(transport.protectionOverhead());
+        } catch (ContributedRtcp.Failure failure) {
+            LOGGER.log(Level.WARNING, "dropped the packets of an RTCP report contributor", failure);
+            return 0;
+        }
+        for (var datagram : datagrams) {
+            transport.sendRtcp(datagram);
+        }
+        if (!sentAny) {
+            sentAny = true;
+        }
+        return contribution.encodedLength();
     }
 
     /// Sends a compound packet announcing leaving SSRCs, unless the session never sent an RTP or RTCP packet: such a
@@ -2281,8 +2651,7 @@ public final class RtpSession implements AutoCloseable {
         for (var packet : packets) {
             var length = packet.encodedLength();
             if (!batch.isEmpty() && batchBytes + length > MAX_COMPOUND_BYTES) {
-                transport.sendRtcp(RtcpPacket.encodeCompound(batch, transport.protectionOverhead()));
-                total += batchBytes;
+                total += sendDatagram(batch, batchBytes);
                 batch.clear();
                 batchBytes = 0;
             }
@@ -2290,8 +2659,7 @@ public final class RtpSession implements AutoCloseable {
             batchBytes += length;
         }
         if (!batch.isEmpty()) {
-            transport.sendRtcp(RtcpPacket.encodeCompound(batch, transport.protectionOverhead()));
-            total += batchBytes;
+            total += sendDatagram(batch, batchBytes);
         }
         return total;
     }
@@ -2326,8 +2694,7 @@ public final class RtpSession implements AutoCloseable {
             var length = packet.encodedLength();
             if (!batch.isEmpty() && batchBytes + length + descriptionBytes > MAX_COMPOUND_BYTES) {
                 batch.add(description);
-                total += batchBytes + descriptionBytes;
-                transport.sendRtcp(RtcpPacket.encodeCompound(batch, transport.protectionOverhead()));
+                total += sendDatagram(batch, batchBytes + descriptionBytes);
                 batch.clear();
                 batchBytes = 0;
             }
@@ -2348,8 +2715,7 @@ public final class RtpSession implements AutoCloseable {
         for (var packet : rest) {
             var length = packet.encodedLength();
             if ((batch.size() > headed || shrinkable) && batchBytes + length > MAX_COMPOUND_BYTES) {
-                transport.sendRtcp(RtcpPacket.encodeCompound(batch, transport.protectionOverhead()));
-                total += batchBytes;
+                total += sendDatagram(batch, batchBytes);
                 batch.clear();
                 var head = new ReceiverReport(feedbackSsrc, List.of());
                 batch.add(head);
@@ -2361,8 +2727,7 @@ public final class RtpSession implements AutoCloseable {
             batch.add(packet);
             batchBytes += length;
         }
-        transport.sendRtcp(RtcpPacket.encodeCompound(batch, transport.protectionOverhead()));
-        return total + batchBytes;
+        return total + sendDatagram(batch, batchBytes);
     }
 
     private long feedbackSsrcLocked() {
@@ -2426,6 +2791,7 @@ public final class RtpSession implements AutoCloseable {
     private long tick(List<Map.Entry<RtpReceiveStream, RtpReceiveStream.Work>> works) {
         List<List<RtcpPacket>> regular = List.of();
         var byes = new ArrayList<List<RtcpPacket>>();
+        var regularMark = -1L;
         long next;
         lock.lock();
         try {
@@ -2451,6 +2817,7 @@ public final class RtpSession implements AutoCloseable {
                     var senders = senders(now);
                     var weSent = weSent(now);
                     regular = regularReports(now, members, senders, weSent);
+                    regularMark = rtcpScheduler.regularMark();
                 }
                 next = Math.min(next, rtcpScheduler.nextRegularNanos());
                 for (var stream : receiveStreams) {
@@ -2460,7 +2827,7 @@ public final class RtpSession implements AutoCloseable {
         } finally {
             lock.unlock();
         }
-        return finishTick(next, regular, byes, works);
+        return finishTick(next, regular, regularMark, byes, works);
     }
 
     /// Builds the regular reports whose timer expired, unless timer reconsideration (RFC 3550 section 6.3.6) or the
@@ -2488,21 +2855,23 @@ public final class RtpSession implements AutoCloseable {
         if (!allowed) {
             var stored = storedFeedback(now);
             if (stored != null) {
-                var storedSize = 0;
-                for (var packet : stored) {
-                    storedSize += packet.encodedLength();
+                for (var datagram : stored) {
+                    var storedSize = 0;
+                    for (var packet : datagram) {
+                        storedSize += packet.encodedLength();
+                    }
+                    rtcpScheduler.onFeedbackSent(storedSize);
                 }
-                rtcpScheduler.onFeedbackSent(storedSize);
-                regular = List.of(stored);
+                regular = stored;
             }
         }
         return regular;
     }
 
-    /// {@return a minimal compound packet carrying the feedback stored for the next report, or `null` when none is
-    /// stored}: the queued feedback and the NACKs and key frame requests each receive stream has due. Called under the
-    /// lock.
-    private List<RtcpPacket> storedFeedback(long now) {
+    /// {@return a minimal compound packet carrying the feedback stored for the next report, or the standalone packets
+    /// carrying it under an [RtcpCompoundPolicy] with standalone feedback, or `null` when none is stored}: the queued
+    /// feedback and the NACKs and key frame requests each receive stream has due. Called under the lock.
+    private List<List<RtcpPacket>> storedFeedback(long now) {
         var nacks = new RtpReceiveStream.Work();
         for (var stream : receiveStreams) {
             stream.collectReportNacks(now, nacks);
@@ -2511,22 +2880,35 @@ public final class RtpSession implements AutoCloseable {
         if (feedback.isEmpty() && pendingFeedback.isEmpty()) {
             return null;
         }
+        if (standaloneFeedback) {
+            var datagrams = new ArrayList<List<RtcpPacket>>();
+            addStandalone(feedback, datagrams);
+            addStandalone(pendingFeedback, datagrams);
+            pendingFeedback.clear();
+            return datagrams;
+        }
         var compound = new ArrayList<RtcpPacket>(feedback.size() + pendingFeedback.size() + 2);
         compound.add(new ReceiverReport(feedbackSsrc(), List.of()));
         compound.add(SourceDescription.ofCname(feedbackSsrc(), cname));
         compound.addAll(feedback);
         compound.addAll(pendingFeedback);
         pendingFeedback.clear();
-        return compound;
+        return List.of(compound);
     }
 
     /// Sends what a tick collected outside the lock: the due BYEs, the regular reports, then each stream's feedback
-    /// and delivery; rethrows the first failure of a report or a delivery once every work was handed over.
+    /// and delivery; rethrows the first failure of a report or a delivery once every report was sent and every work
+    /// handed over.
     ///
     /// The regular reports leave before the deliveries because their DLSR and DLRR, and the send times the session
     /// keeps for its own SR and RRTR, are taken when the tick starts (RFC 3550 section 6.4.1, RFC 3611 section 4.5):
-    /// the time a packet receiver takes would otherwise be counted as network round trip.
-    private long finishTick(long next, List<List<RtcpPacket>> regular, List<List<RtcpPacket>> byes,
+    /// the time a packet receiver takes would otherwise be counted as network round trip. The packets of a contributor
+    /// that failed to write them are taken back out of the size the regular report was averaged with, so the RTCP
+    /// bandwidth follows the bytes that left.
+    ///
+    /// @param regularMark the [RtcpScheduler#regularMark()] of the regular report, read when it was recorded
+    private long finishTick(long next, List<List<RtcpPacket>> regular, long regularMark,
+                            List<List<RtcpPacket>> byes,
                             List<Map.Entry<RtpReceiveStream, RtpReceiveStream.Work>> works) {
         if (!byes.isEmpty()) {
             awaitSendsInFlight();
@@ -2541,21 +2923,39 @@ public final class RtpSession implements AutoCloseable {
         // Every work is handed over before a failure, a receiver's Error included, is rethrown: the streams'
         // packets are not held back by it
         Throwable failure = null;
+        var unsent = 0;
         for (var compound : regular) {
             byeLock.lock();
             try {
                 if (fromLeftSource(compound)) {
                     LOGGER.log(Level.DEBUG, "dropped an RTCP report built before one of its sources left");
                 } else {
-                    sendCompound(compound);
+                    try {
+                        sendCompound(compound);
+                    } finally {
+                        // a contribution that failed was never sent, even when a later piece of the report throws
+                        unsent += failedContributions(compound);
+                    }
                 }
             } catch (IOException exception) {
                 LOGGER.log(Level.DEBUG, "could not send an RTCP report", exception);
             } catch (RuntimeException exception) {
-                failure = exception;
-                break;
+                // The other datagrams of the report, other sources' reports among them, still leave
+                if (failure == null) {
+                    failure = exception;
+                } else {
+                    failure.addSuppressed(exception);
+                }
             } finally {
                 byeLock.unlock();
+            }
+        }
+        if (unsent > 0) {
+            lock.lock();
+            try {
+                rtcpScheduler.onRegularUnsent(regularMark, unsent);
+            } finally {
+                lock.unlock();
             }
         }
         for (var entry : works) {
@@ -2608,8 +3008,8 @@ public final class RtpSession implements AutoCloseable {
         return next;
     }
 
-    /// Builds the regular compound packets: reports, source description, extended report and queued feedback.
-    /// Called under the lock.
+    /// Builds the regular compound packets: reports, source description, extended report, the contributors' packets
+    /// and queued feedback, grouped as the [RtcpCompoundPolicy] says. Called under the lock.
     private List<List<RtcpPacket>> buildRegular(long now) {
         var blocks = new ArrayList<ReceptionReport>();
         for (var stream : receiveStreams) {
@@ -2643,12 +3043,16 @@ public final class RtpSession implements AutoCloseable {
         } else {
             senderReportsSent.put(NtpTime.compact(ntp), now);
         }
+        // Under per-source grouping every sender report but the first leads a compound packet of its own
+        var datagrams = compoundPerSource && reporters.size() > 1
+                ? perSourceCompounds(compound, reporters) : List.<List<RtcpPacket>>of();
         while (!blocks.isEmpty()) {
             var own = List.copyOf(blocks.subList(0, Math.min(31, blocks.size())));
             blocks.subList(0, own.size()).clear();
             compound.add(new ReceiverReport(feedbackSsrc(), own));
         }
-        compound.add(describe(reporters.subList(0, Math.min(31, reporters.size())), compound));
+        compound.add(describe(reporters.subList(0, Math.min(datagrams.isEmpty() ? 31 : 1, reporters.size())),
+                compound));
         var xrBlocks = new ArrayList<ExtendedReport.Block>();
         if (rtcpConfig.extendedReports() && reporters.size() == 1 && compound.getFirst() instanceof ReceiverReport) {
             xrBlocks.add(new ExtendedReport.ReceiverReferenceTime(ntp));
@@ -2666,14 +3070,73 @@ public final class RtpSession implements AutoCloseable {
         if (!xrBlocks.isEmpty()) {
             compound.add(new ExtendedReport(feedbackSsrc(), xrBlocks));
         }
+        List<List<RtcpPacket>> standalone = List.of();
+        for (var index = 0; index < contributors.length; index++) {
+            var contribution = contribution(index, now);
+            if (contribution == null) {
+                continue;
+            }
+            if (contribution.standalone()) {
+                if (standalone.isEmpty()) {
+                    standalone = new ArrayList<>();
+                }
+                standalone.add(List.of(contribution));
+            } else {
+                compound.add(contribution);
+            }
+        }
+        regularReportCount++;
         var nacks = new RtpReceiveStream.Work();
         for (var stream : receiveStreams) {
             stream.collectReportNacks(now, nacks);
         }
-        compound.addAll(nacks.feedback());
-        compound.addAll(pendingFeedback);
+        if (standaloneFeedback) {
+            if (datagrams.isEmpty()) {
+                datagrams = new ArrayList<>();
+            }
+            addStandalone(nacks.feedback(), datagrams);
+            addStandalone(pendingFeedback, datagrams);
+        } else {
+            compound.addAll(nacks.feedback());
+            compound.addAll(pendingFeedback);
+        }
         pendingFeedback.clear();
-        return List.of(compound);
+        if (datagrams.isEmpty() && standalone.isEmpty()) {
+            return List.of(compound);
+        }
+        var regular = new ArrayList<List<RtcpPacket>>(1 + datagrams.size() + standalone.size());
+        regular.add(compound);
+        regular.addAll(datagrams);
+        regular.addAll(standalone);
+        return regular;
+    }
+
+    /// Moves every sender report of `compound` but the first into a compound packet of its own, followed by the
+    /// source description of its SSRC, for [RtcpCompoundPolicy.Grouping#SOURCE]. Called under the lock.
+    ///
+    /// @param compound  the compound packet, led by one sender report per reporter
+    /// @param reporters the SSRC of each sender report, in order
+    /// @return the compound packets of the second reporter onwards
+    private List<List<RtcpPacket>> perSourceCompounds(List<RtcpPacket> compound, List<Long> reporters) {
+        var compounds = new ArrayList<List<RtcpPacket>>(reporters.size());
+        for (var index = 1; index < reporters.size(); index++) {
+            var report = compound.get(index);
+            compounds.add(List.of(report, describe(List.of(reporters.get(index)), List.of(report))));
+        }
+        compound.subList(1, reporters.size()).clear();
+        return compounds;
+    }
+
+    /// {@return what the contributor at `index` adds to the report built at `now`, or `null` when it adds nothing or
+    /// failed, which is logged}. Called under the lock.
+    private ContributedRtcp contribution(int index, long now) {
+        try {
+            return ContributedRtcp.of(contributors[index], standaloneContributors[index], now, regularReportCount,
+                    feedbackSsrc());
+        } catch (RuntimeException exception) {
+            LOGGER.log(Level.WARNING, "an RTCP report contributor failed", exception);
+            return null;
+        }
     }
 
     /// {@return the source description of a regular compound packet: the CNAME of each reporter and, for the media
@@ -2800,6 +3263,8 @@ public final class RtpSession implements AutoCloseable {
         private Consumer<? super SsrcChange> ssrcChangedListener = _ -> {
         };
         private RtcpConfig rtcp = RtcpConfig.webrtc();
+        private RtcpCodecRegistry rtcpCodecs = RtcpCodecRegistry.empty();
+        private final List<RtcpReportContributor> contributors = new ArrayList<>();
         private String cname;
         private long localSsrc = -1;
         private long feedbackSenderSsrc = -1;
@@ -2874,7 +3339,8 @@ public final class RtpSession implements AutoCloseable {
         }
 
         /// Sets the listener told of every received RTCP packet the session does not consume: application data,
-        /// BYEs, unknown packets, and REMB, transport-wide or RFC 8888 feedback when no feedback observer was given.
+        /// BYEs, unknown packets, the [CustomRtcp] packets that carry neither a NACK nor a PLI, and REMB,
+        /// transport-wide or RFC 8888 feedback when no feedback observer was given.
         /// It is also told of each sender report of a remote source, after the session applied it, so the receive
         /// stream's [RtpReceiveStream#senderClock()] already holds the report's mapping. None by default.
         ///
@@ -2902,6 +3368,30 @@ public final class RtpSession implements AutoCloseable {
         /// @return this builder
         public Builder rtcp(RtcpConfig rtcp) {
             this.rtcp = Objects.requireNonNull(rtcp, "rtcp cannot be null");
+            return this;
+        }
+
+        /// Sets the decoders of the received RTCP packets Parley does not model; [RtcpCodecRegistry#empty()] by
+        /// default, which keeps them as [UnknownRtcp].
+        ///
+        /// A packet a decoder turns into a [CustomRtcp] reaches the [#rtcpListener(Consumer)] unless it carries a NACK
+        /// or a PLI ([CustomRtcp#asNack()], [CustomRtcp#asPictureLossIndication()]), which the session acts on as on
+        /// the built-in packet; the [#feedbackObserver(TransportFeedbackObserver)] sees it either way.
+        ///
+        /// @param registry the decoders
+        /// @return this builder
+        public Builder rtcpCodecs(RtcpCodecRegistry registry) {
+            this.rtcpCodecs = Objects.requireNonNull(registry, "registry cannot be null");
+            return this;
+        }
+
+        /// Adds a contributor of RTCP packets to every regular report; none by default. Each call adds one, and the
+        /// contributors are asked in the order they were added.
+        ///
+        /// @param contributor the contributor
+        /// @return this builder
+        public Builder reportContributor(RtcpReportContributor contributor) {
+            contributors.add(Objects.requireNonNull(contributor, "contributor cannot be null"));
             return this;
         }
 
@@ -2951,9 +3441,12 @@ public final class RtpSession implements AutoCloseable {
         }
 
         /// Sets the header extension ids of the BUNDLE group, which the demultiplexer reads MID, RID and the
-        /// transport-wide sequence number with; none by default.
+        /// transport-wide sequence number with; none by default. Its [layout][HeaderExtensionMap#layout()] frames the
+        /// header extension of every packet the session receives, and of every packet a receive stream rebuilds from
+        /// RTX, FEC or its packet transform, whatever layout the stream's own map names; its roles name the elements
+        /// the arrival observer reads.
         ///
-        /// @param extensions the extension ids
+        /// @param extensions the extension ids, framing and roles
         /// @return this builder
         public Builder extensions(HeaderExtensionMap extensions) {
             this.extensions = Objects.requireNonNull(extensions, "extensions cannot be null");

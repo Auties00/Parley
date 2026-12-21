@@ -1,5 +1,6 @@
 package com.github.auties00.parley.rtp.fec;
 
+import com.github.auties00.parley.rtp.ExtensionLayout;
 import com.github.auties00.parley.rtp.RtpFormatException;
 import com.github.auties00.parley.rtp.RtpPacket;
 import com.github.auties00.parley.rtp.SequenceNumbers;
@@ -36,6 +37,8 @@ public final class FecDecoder {
 
     private final FecFormat format;
     private final long protectedSsrc;
+    /// The framing the header extensions of the recovered packets are read with.
+    private final ExtensionLayout layout;
     /// The bytes of the media packet of each kept sequence number, by `sequence & (MEDIA_WINDOW - 1)`.
     private final byte[][] media = new byte[MEDIA_WINDOW][];
     /// The byte ranges of each slot of [#media] read as zero, pairs of offset and length, or `null` for none; `null`
@@ -83,12 +86,23 @@ public final class FecDecoder {
         }
     }
 
-    /// Creates a decoder.
+    /// Creates a decoder whose recovered packets are read with the RFC 8285 extension framing.
     ///
     /// @param format        the FEC format
     /// @param protectedSsrc the SSRC of the protected media stream
     public FecDecoder(FecFormat format, long protectedSsrc) {
+        this(format, protectedSsrc, ExtensionLayout.RFC8285);
+    }
+
+    /// Creates a decoder whose recovered packets are read with `layout`, the framing the protected stream's header
+    /// extensions use, so their elements are indexed as the received packets' are.
+    ///
+    /// @param format        the FEC format
+    /// @param protectedSsrc the SSRC of the protected media stream
+    /// @param layout        the framing of the protected stream's header extensions
+    public FecDecoder(FecFormat format, long protectedSsrc, ExtensionLayout layout) {
         this.format = Objects.requireNonNull(format, "format cannot be null");
+        this.layout = Objects.requireNonNull(layout, "layout cannot be null");
         this.protectedSsrc = protectedSsrc;
         Arrays.fill(mediaSequence, -1);
     }
@@ -191,7 +205,7 @@ public final class FecDecoder {
         }
         if (format == FecFormat.FLEXFEC && FecCodec.isRetransmission(payload)) {
             var bytes = FecCodec.decodeRetransmission(payload);
-            var packet = RtpPacket.parseOwned(bytes);
+            var packet = RtpPacket.parseOwned(bytes, layout);
             if (packet.ssrc() != protectedSsrc || holds(packet.sequence()) || isStale(packet.sequence())) {
                 discarded++;
                 return List.of();
@@ -383,7 +397,7 @@ public final class FecDecoder {
         }
         try {
             var bytes = FecCodec.recover(fec.parity, present, presentZeroed, count, missing, protectedSsrc);
-            var packet = RtpPacket.parseOwned(bytes);
+            var packet = RtpPacket.parseOwned(bytes, layout);
             store(missing, bytes, null);
             out.add(packet);
             recovered++;

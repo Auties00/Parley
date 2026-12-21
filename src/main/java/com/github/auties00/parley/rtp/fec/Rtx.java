@@ -1,9 +1,11 @@
 package com.github.auties00.parley.rtp.fec;
 
+import com.github.auties00.parley.rtp.ExtensionLayout;
 import com.github.auties00.parley.rtp.RtpFormatException;
 import com.github.auties00.parley.rtp.RtpPacket;
 
 import java.nio.ByteBuffer;
+import java.util.Objects;
 
 /// The RTP retransmission payload format: a retransmitted packet travels on its own SSRC, sequence space and payload
 /// type, with the original sequence number (`OSN`) prepended to the original payload.
@@ -55,10 +57,26 @@ public final class Rtx {
     /// @param rtx                 the retransmission packet
     /// @param originalPayloadType the payload type the RTX payload type is associated with (`apt`)
     /// @param originalSsrc        the SSRC of the repaired stream
-    /// @return a view of the rebuilt packet over a new heap buffer it owns
+    /// @return a view of the rebuilt packet over a new heap buffer it owns, its header extension read with the RFC 8285
+    ///         framing
     /// @throws RtpFormatException if the payload is shorter than the two-byte OSN
     public static RtpPacket restore(RtpPacket rtx, int originalPayloadType, long originalSsrc)
             throws RtpFormatException {
+        return restore(rtx, originalPayloadType, originalSsrc, ExtensionLayout.RFC8285);
+    }
+
+    /// Rebuilds the original packet from a retransmission, as [#restore(RtpPacket, int, long)] does, reading the
+    /// header extension of the rebuilt packet with `layout`, the framing of the repaired stream.
+    ///
+    /// @param rtx                 the retransmission packet
+    /// @param originalPayloadType the payload type the RTX payload type is associated with (`apt`)
+    /// @param originalSsrc        the SSRC of the repaired stream
+    /// @param layout              the framing of the repaired stream's header extensions
+    /// @return a view of the rebuilt packet over a new heap buffer it owns
+    /// @throws RtpFormatException if the payload is shorter than the two-byte OSN
+    public static RtpPacket restore(RtpPacket rtx, int originalPayloadType, long originalSsrc, ExtensionLayout layout)
+            throws RtpFormatException {
+        Objects.requireNonNull(layout, "layout cannot be null");
         var sequence = originalSequence(rtx);
         var header = rtx.headerLength();
         var payload = rtx.payloadLength() - 2;
@@ -70,6 +88,6 @@ public final class Rtx {
         out.putShort(2, (short) sequence);
         out.putInt(8, (int) originalSsrc);
         out.put(source.slice(header + 2, payload));
-        return RtpPacket.parseOwned(out.array());
+        return RtpPacket.parseOwned(out.array(), layout);
     }
 }
