@@ -12,7 +12,7 @@ import java.nio.ByteOrder;
 ///
 /// Only [KernelSelection] creates them, after checking that the `jdk.incubator.vector` module is present, so this
 /// class is never linked without it. Each kernel processes whole vectors and finishes the tail with the scalar code.
-final class VectorByteKernels implements ByteKernels {
+final class VectorByteKernels implements Kernels {
     /// The preferred species: 256 bits on AVX2, 512 on AVX-512, 128 on NEON.
     private static final VectorSpecies<Byte> SPECIES = ByteVector.SPECIES_PREFERRED;
 
@@ -24,7 +24,7 @@ final class VectorByteKernels implements ByteKernels {
 
     /// {@return the vectorized kernels, or `null` when the preferred species is 64 bits or narrower, where they
     /// would not beat the scalar ones}
-    static ByteKernels create() {
+    static Kernels create() {
         return SPECIES.vectorBitSize() > 64 ? new VectorByteKernels() : null;
     }
 

@@ -20,7 +20,7 @@ public class ByteKernelsBenchmark {
     @Param({"bytewise", "scalar", "vector"})
     public String kernels;
 
-    private ByteKernels implementation;
+    private Kernels implementation;
     private byte[] target;
     private byte[] source;
     private ByteBuffer stream;
@@ -30,7 +30,7 @@ public class ByteKernelsBenchmark {
     public void setup() {
         implementation = switch (kernels) {
             case "vector" -> VectorByteKernels.create();
-            case "scalar", "bytewise" -> ByteKernels.scalar();
+            case "scalar", "bytewise" -> Kernels.scalar();
             default -> throw new IllegalArgumentException(kernels);
         };
         if (implementation == null) {

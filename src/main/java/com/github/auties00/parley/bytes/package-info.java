@@ -5,7 +5,7 @@
 /// receive-side congestion control as primitive values; [UsvString], the UTF-8 form of the WebIDL `USVString` a
 /// data channel sends; and [CharScans], the allocation-free character checks of the SDP and media models.
 ///
-/// [ByteKernels#get()] chooses once per process. The vectorized kernels run when the `jdk.incubator.vector` module
+/// [Kernels#get()] chooses once per process. The vectorized kernels run when the `jdk.incubator.vector` module
 /// is in the boot layer (`--add-modules jdk.incubator.vector`), its preferred species is wider than 64 bits, and the
 /// {@systemProperty parley.vector} system property is not `false`; otherwise, and always when the module is absent,
 /// the scalar kernels run. Both produce identical results.

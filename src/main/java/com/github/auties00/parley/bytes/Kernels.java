@@ -11,7 +11,7 @@ import java.nio.ByteBuffer;
 /// # Threading
 ///
 /// The kernels are stateless and may be called from any thread.
-public sealed interface ByteKernels permits ScalarByteKernels, VectorByteKernels {
+public sealed interface Kernels permits ScalarByteKernels, VectorByteKernels {
     /// The system property that, set to `false`, forces the scalar kernels.
     String VECTOR_PROPERTY = "parley.vector";
 
@@ -19,12 +19,12 @@ public sealed interface ByteKernels permits ScalarByteKernels, VectorByteKernels
     ///
     /// The vectorized kernels when the `jdk.incubator.vector` module is present, its preferred species is wider than
     /// 64 bits and {@systemProperty parley.vector} is not `false`; the scalar kernels otherwise.
-    static ByteKernels get() {
+    static Kernels get() {
         return KernelSelection.INSTANCE;
     }
 
     /// {@return the scalar kernels, which every process can run}
-    static ByteKernels scalar() {
+    static Kernels scalar() {
         return ScalarByteKernels.INSTANCE;
     }
 

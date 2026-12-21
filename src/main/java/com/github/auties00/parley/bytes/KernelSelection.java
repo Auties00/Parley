@@ -4,18 +4,18 @@ import com.github.auties00.parley.diagnostics.ContextLogger;
 
 import java.lang.System.Logger.Level;
 
-/// Chooses the [ByteKernels] of the process on first use.
+/// Chooses the [Kernels] of the process on first use.
 final class KernelSelection {
     /// The chosen kernels.
-    static final ByteKernels INSTANCE = select();
+    static final Kernels INSTANCE = select();
 
     private KernelSelection() {
         throw new AssertionError("KernelSelection cannot be instantiated");
     }
 
     /// {@return the vectorized kernels when they can run and are not disabled, the scalar ones otherwise}
-    private static ByteKernels select() {
-        if ("false".equalsIgnoreCase(System.getProperty(ByteKernels.VECTOR_PROPERTY))) {
+    private static Kernels select() {
+        if ("false".equalsIgnoreCase(System.getProperty(Kernels.VECTOR_PROPERTY))) {
             return ScalarByteKernels.INSTANCE;
         }
         try {
@@ -26,7 +26,7 @@ final class KernelSelection {
             var kernels = VectorByteKernels.create();
             return kernels == null ? ScalarByteKernels.INSTANCE : kernels;
         } catch (LinkageError | RuntimeException exception) {
-            var logger = ContextLogger.of(ByteKernels.class);
+            var logger = ContextLogger.of(Kernels.class);
             if (logger.isLoggable(Level.DEBUG)) {
                 logger.log(Level.DEBUG, "the vectorized byte kernels are unavailable", exception);
             }

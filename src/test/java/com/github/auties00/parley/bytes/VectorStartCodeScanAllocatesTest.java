@@ -11,7 +11,7 @@ import java.nio.ByteBuffer;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-/// A warmed-up [ByteKernels#indexOfStartCode(ByteBuffer, int, int)] allocates nothing on a buffer without an accessible
+/// A warmed-up [Kernels#indexOfStartCode(ByteBuffer, int, int)] allocates nothing on a buffer without an accessible
 /// array (read-only or direct), even once the call site has seen every kind of buffer the packet paths scan, as it
 /// does in a process that packetizes from read-only frame views and scans other buffers too.
 @DisplayName("Vectorized start-code scan allocation")
@@ -27,7 +27,7 @@ class VectorStartCodeScanAllocatesTest {
     @ValueSource(strings = {"direct", "read-only"})
     @DisplayName("a warmed-up scan of a buffer without an accessible array allocates nothing")
     void allocatesNothing(String kind) {
-        var kernels = ByteKernels.get();
+        var kernels = Kernels.get();
         assumeTrue(kernels.isVectorized(), "the vectorized kernels are not in use");
         var bytes = new byte[1500];
         for (var i = 0; i < bytes.length; i++) {

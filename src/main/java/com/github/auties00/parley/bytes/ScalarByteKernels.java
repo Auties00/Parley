@@ -8,7 +8,7 @@ import java.nio.ByteBuffer;
 ///
 /// The loops are plain indexed loops over arrays, which C2's superword pass already turns into vector instructions
 /// where the hardware has them, except the start code search, whose skip-ahead it cannot vectorize.
-final class ScalarByteKernels implements ByteKernels {
+final class ScalarByteKernels implements Kernels {
     /// The only instance.
     static final ScalarByteKernels INSTANCE = new ScalarByteKernels();
 

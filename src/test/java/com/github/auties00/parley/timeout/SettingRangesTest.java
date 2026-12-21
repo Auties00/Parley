@@ -5,9 +5,11 @@ import com.github.auties00.parley.dtls.DtlsCertificate;
 import com.github.auties00.parley.dtls.DtlsConfig;
 import com.github.auties00.parley.jitter.AudioPlayoutConfig;
 import com.github.auties00.parley.jitter.VideoAssemblerConfig;
+import com.github.auties00.parley.rtp.session.KeyFrameEscalationPolicy;
+import com.github.auties00.parley.rtp.session.NackPolicy;
 import com.github.auties00.parley.rtp.session.ReceiveStreamConfig;
+import com.github.auties00.parley.rtp.session.RetransmissionPolicy;
 import com.github.auties00.parley.rtp.session.RtcpConfig;
-import com.github.auties00.parley.rtp.session.SendStreamConfig;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.TestFactory;
@@ -41,7 +43,8 @@ class SettingRangesTest {
                 Map.entry("AudioPlayoutConfig.defaultFrameDuration", value -> () -> {
                     var defaults = AudioPlayoutConfig.defaults();
                     new AudioPlayoutConfig(defaults.clock(), defaults.minimumDelay(), defaults.maximumDelay(),
-                            defaults.jitterBufferTarget(), value, defaults.maxPackets(), defaults.depacketizer());
+                            defaults.jitterBufferTarget(), value, defaults.maxPackets(), defaults.depacketizer(),
+                            defaults.delayPolicy(), defaults.fecLookahead());
                 }),
                 Map.entry("VideoAssemblerConfig.maximumWait",
                         value -> () -> VideoAssemblerConfig.defaults().withWaitRange(Duration.ZERO, value)),
@@ -59,8 +62,12 @@ class SettingRangesTest {
                         value -> () -> new RtcpConfig(true, true, true, Duration.ofSeconds(1), value, 2_000_000)),
                 Map.entry("ReceiveStreamConfig.reorderDelay",
                         value -> () -> ReceiveStreamConfig.builder(111, 48_000).reorderDelay(value).build()),
-                Map.entry("SendStreamConfig.historyLength",
-                        value -> () -> SendStreamConfig.builder("0", 1, 111, 48_000).historyLength(value).build()));
+                Map.entry("RetransmissionPolicy.historyLength",
+                        value -> () -> RetransmissionPolicy.DEFAULT.withHistoryLength(value)),
+                Map.entry("NackPolicy.reorderTolerance",
+                        value -> () -> NackPolicy.DEFAULT.withReorderTolerance(value)),
+                Map.entry("KeyFrameEscalationPolicy.minInterval",
+                        value -> () -> KeyFrameEscalationPolicy.DEFAULT.withMinInterval(value)));
     }
 
     /// {@return the default video settings with another initial round trip or key frame request interval}

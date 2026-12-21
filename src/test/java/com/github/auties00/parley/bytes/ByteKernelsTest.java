@@ -20,12 +20,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /// Checks every kernel implementation this JVM can run (the scalar one always, the vectorized one when the
 /// `jdk.incubator.vector` module is resolved) against a byte-at-a-time reference, over arrays, heap, read-only and
 /// direct buffers and memory segments, every length around the vector widths, and unaligned offsets.
-@DisplayName("ByteKernels")
+@DisplayName("Kernels")
 class ByteKernelsTest {
     /// {@return the implementations to check}
-    static List<ByteKernels> kernels() {
-        var result = new ArrayList<ByteKernels>();
-        result.add(ByteKernels.scalar());
+    static List<Kernels> kernels() {
+        var result = new ArrayList<Kernels>();
+        result.add(Kernels.scalar());
         if (KernelSelection.readVectorModule()) {
             var vector = VectorByteKernels.create();
             if (vector != null) {
@@ -49,7 +49,7 @@ class ByteKernelsTest {
     @ParameterizedTest(name = "{0}")
     @MethodSource("kernels")
     @DisplayName("XORs arrays like the byte-at-a-time loop")
-    void xor(ByteKernels kernels) {
+    void xor(Kernels kernels) {
         var random = FuzzInputs.random(1);
         for (var round = 0; round < FuzzInputs.iterations(400); round++) {
             // Every length to 200, then random ones, each at random offsets so the lanes start unaligned
@@ -83,7 +83,7 @@ class ByteKernelsTest {
     @ParameterizedTest(name = "{0}")
     @MethodSource("kernels")
     @DisplayName("finds the first start code like the definition, in streams dense with zeros and ones")
-    void startCodes(ByteKernels kernels) {
+    void startCodes(Kernels kernels) {
         var random = FuzzInputs.random(2);
         for (var round = 0; round < FuzzInputs.iterations(3000); round++) {
             var bytes = new byte[random.nextInt(300)];
@@ -110,7 +110,7 @@ class ByteKernelsTest {
     @ParameterizedTest(name = "{0}")
     @MethodSource("kernels")
     @DisplayName("finds a start code past every vector boundary in a long run without one")
-    void sparseStartCode(ByteKernels kernels) {
+    void sparseStartCode(Kernels kernels) {
         for (var at = 0; at < 300; at++) {
             var bytes = new byte[320];
             java.util.Arrays.fill(bytes, (byte) 7);
@@ -128,11 +128,11 @@ class ByteKernelsTest {
     @Test
     @DisplayName("chooses the scalar kernels without the Vector API module or when the property disables it")
     void selection() {
-        var chosen = ByteKernels.get();
+        var chosen = Kernels.get();
         assertNotNull(chosen);
         var vectorPresent = ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent();
-        if (!vectorPresent || "false".equalsIgnoreCase(System.getProperty(ByteKernels.VECTOR_PROPERTY))) {
-            assertSame(ByteKernels.scalar(), chosen);
+        if (!vectorPresent || "false".equalsIgnoreCase(System.getProperty(Kernels.VECTOR_PROPERTY))) {
+            assertSame(Kernels.scalar(), chosen);
         } else if (KernelSelection.readVectorModule() && VectorByteKernels.create() != null) {
             // The module does not require jdk.incubator.vector: the selection must read it at run time, or the
             // vectorized kernels fail to link and the scalar ones run silently
