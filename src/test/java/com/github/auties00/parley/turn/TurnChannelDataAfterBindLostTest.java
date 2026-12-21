@@ -33,13 +33,13 @@ class TurnChannelDataAfterBindLostTest {
             if (!ScriptedTurnServer.signed(request)) {
                 return List.of(ScriptedTurnServer.challenge(request, "nonce-1"));
             }
-            if (request.method() == StunMethod.ALLOCATE) {
+            if (StunMethod.ALLOCATE.equals(request.method())) {
                 return List.<ByteBuffer>of(ScriptedTurnServer.success(request, List.of(
                         new StunAttribute.XorRelayedAddress(relayed),
                         new StunAttribute.XorMappedAddress(relayed),
                         new StunAttribute.Lifetime(Duration.ofMinutes(10)))));
             }
-            if (request.method() == StunMethod.CHANNEL_BIND) {
+            if (StunMethod.CHANNEL_BIND.equals(request.method())) {
                 var channel = request.attribute(StunAttribute.ChannelNumber.class).orElseThrow().channel();
                 // the peer's datagram, relayed on the channel the server just bound
                 var channelData = ByteBuffer.allocate(8).putShort((short) channel).putShort((short) 4)

@@ -94,7 +94,7 @@ public class TurnStreamSendBenchmark implements FrameWriter.Accounting {
         if (message.messageClass() != StunClass.REQUEST) {
             return;
         }
-        var attributes = message.method() == StunMethod.ALLOCATE
+        var attributes = StunMethod.ALLOCATE.equals(message.method())
                 ? List.<StunAttribute>of(new StunAttribute.XorRelayedAddress(
                         new InetSocketAddress(InetAddress.ofLiteral("127.0.0.1"), 50000)),
                 new StunAttribute.Lifetime(Duration.ofMinutes(10)),

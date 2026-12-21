@@ -35,7 +35,7 @@ class ServerReflexiveBindingNotKeptAliveTest {
                 .filter(sent -> {
                     try {
                         var message = StunMessage.decode(ByteBuffer.wrap(sent.bytes()));
-                        return message.method() == StunMethod.BINDING && message.messageClass() == StunClass.REQUEST;
+                        return StunMethod.BINDING.equals(message.method()) && message.messageClass() == StunClass.REQUEST;
                     } catch (StunFormatException exception) {
                         return false;
                     }

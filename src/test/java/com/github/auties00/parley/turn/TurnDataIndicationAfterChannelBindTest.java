@@ -42,13 +42,13 @@ class TurnDataIndicationAfterChannelBindTest {
             if (!ScriptedTurnServer.signed(request)) {
                 return List.of(ScriptedTurnServer.challenge(request, "nonce-1"));
             }
-            if (request.method() == StunMethod.ALLOCATE) {
+            if (StunMethod.ALLOCATE.equals(request.method())) {
                 return List.<ByteBuffer>of(ScriptedTurnServer.success(request, List.of(
                         new StunAttribute.XorRelayedAddress(relayed),
                         new StunAttribute.XorMappedAddress(relayed),
                         new StunAttribute.Lifetime(Duration.ofMinutes(10)))));
             }
-            if (request.method() == StunMethod.CHANNEL_BIND) {
+            if (StunMethod.CHANNEL_BIND.equals(request.method())) {
                 var peer = request.attribute(StunAttribute.XorPeerAddress.class).orElseThrow().address();
                 // the peer's host also sends from another port (RTCP without rtcp-mux, a second candidate): the
                 // permission the ChannelBind installed covers it, so the server relays it in Data indications

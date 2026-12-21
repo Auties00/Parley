@@ -1,5 +1,6 @@
 package com.github.auties00.parley.stun;
 
+import com.github.auties00.parley.stun.StunAttribute.Custom;
 import com.github.auties00.parley.stun.StunAttribute.ErrorCode;
 import com.github.auties00.parley.stun.StunAttribute.Fingerprint;
 import com.github.auties00.parley.stun.StunAttribute.MessageIntegrity;
@@ -35,7 +36,10 @@ import java.util.zip.CRC32;
 /// A message is immutable. [#request(StunMethod,List)], [#indication(StunMethod,List)] and the response factories
 /// build one; the `encode` methods write it, appending `MESSAGE-INTEGRITY` or `MESSAGE-INTEGRITY-SHA256` under a
 /// [StunKey] and `FINGERPRINT` as the last attributes, in that order. Integrity and fingerprint attributes in the
-/// attribute list are not written: they are always computed.
+/// attribute list are not written: they are always computed. A [StunAttribute.Custom] attribute is written by the
+/// codec of the message's [#dialect()]: [StunDialect#RFC8489] for a message built from scratch, the request's for a
+/// response built from it, and the one [#withDialect(StunDialect)] sets, together with that dialect's cookie, so a
+/// message encoded in a dialect decodes in the same dialect.
 ///
 /// {@snippet lang = java :
 /// var request = StunMessage.request(StunMethod.BINDING, List.of(
@@ -43,6 +47,11 @@ import java.util.zip.CRC32;
 ///         new StunAttribute.Priority(priority),
 ///         new StunAttribute.IceControlling(tieBreaker)));
 /// ByteBuffer datagram = request.encode(StunKey.shortTerm(remotePassword), StunIntegrity.HMAC_SHA1, true);
+///
+/// // a message of a dialect with its own attributes and cookie
+/// ByteBuffer tunnelled = StunMessage.request(StunMethod.of(0x0C1), List.of(new StunAttribute.Unknown(0xC011, token)))
+///         .withDialect(tunnel)
+///         .encode(true);
 /// }
 ///
 /// # Decoding
@@ -53,6 +62,11 @@ import java.util.zip.CRC32;
 /// one that owns its bytes. Decoding checks `FINGERPRINT` when present, keeps the attributes after
 /// `MESSAGE-INTEGRITY` only when they are `MESSAGE-INTEGRITY-SHA256` or `FINGERPRINT` (RFC 8489 section 14.5), and
 /// ignores everything after `FINGERPRINT`.
+///
+/// Every method number decodes: which methods it handles is the consuming component's decision (an ICE agent
+/// answers only Binding, a TURN client matches only the responses of its own methods).
+/// [#decode(ByteBuffer,StunDialect)] reads a message in a [StunDialect], whose codecs decode its own attributes and
+/// whose cookie the message must carry; [#decode(ByteBuffer)] reads it in [StunDialect#RFC8489].
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc8489.html RFC 8489: Session Traversal Utilities for NAT (STUN)
 /// @spec https://www.rfc-editor.org/rfc/rfc7983.html RFC 7983: Multiplexing Scheme Updates for Secure Real-time Transport Protocol (SRTP) Extension for Datagram Transport Layer Security (DTLS)
@@ -66,6 +80,13 @@ public final class StunMessage {
     /// The class.
     private final StunClass messageClass;
 
+    /// The cookie at offset 4.
+    private final int cookie;
+
+    /// The dialect the message was decoded with, or the one a message built locally encodes its custom attributes
+    /// with by default.
+    private final StunDialect dialect;
+
     /// The method.
     private final StunMethod method;
 
@@ -75,29 +96,24 @@ public final class StunMessage {
     /// The unmodifiable attributes, in order.
     private final List<StunAttribute> attributes;
 
-    /// The bytes the message was decoded from, from the header to the end of the last attribute kept, or `null` for
-    /// a message built locally.
+    /// The bytes the message was decoded from, its header and the length the header declares, or `null` for a
+    /// message built locally; [#verifyIntegrity(StunKey)] finds the integrity attributes in them again rather than
+    /// keep their offsets, which keeps every decoded message as small as before dialects existed.
     private final ByteBuffer raw;
 
-    /// The offset in [#raw] of the `MESSAGE-INTEGRITY` attribute, or `-1` when there is none.
-    private final int integrityOffset;
-
-    /// The offset in [#raw] of the `MESSAGE-INTEGRITY-SHA256` attribute, or `-1` when there is none.
-    private final int integritySha256Offset;
-
     /// Creates a message from its parts.
-    private StunMessage(StunClass messageClass, StunMethod method, StunTransactionId transactionId,
-                        List<StunAttribute> attributes, ByteBuffer raw, int integrityOffset, int integritySha256Offset) {
+    private StunMessage(StunClass messageClass, int cookie, StunDialect dialect, StunMethod method,
+                        StunTransactionId transactionId, List<StunAttribute> attributes, ByteBuffer raw) {
         this.messageClass = messageClass;
+        this.cookie = cookie;
+        this.dialect = dialect;
         this.method = method;
         this.transactionId = transactionId;
         this.attributes = attributes;
         this.raw = raw;
-        this.integrityOffset = integrityOffset;
-        this.integritySha256Offset = integritySha256Offset;
     }
 
-    /// {@return a message with the given parts}
+    /// {@return a message with the given parts, the magic cookie and the [StunDialect#RFC8489] dialect}
     ///
     /// @param messageClass  the class
     /// @param method        the method
@@ -105,10 +121,16 @@ public final class StunMessage {
     /// @param attributes    the attributes, copied
     public static StunMessage of(StunClass messageClass, StunMethod method, StunTransactionId transactionId,
                                  List<StunAttribute> attributes) {
+        return of(messageClass, MAGIC_COOKIE, StunDialect.RFC8489, method, transactionId, attributes);
+    }
+
+    /// {@return a message built locally with the given parts}
+    private static StunMessage of(StunClass messageClass, int cookie, StunDialect dialect, StunMethod method,
+                                  StunTransactionId transactionId, List<StunAttribute> attributes) {
         Objects.requireNonNull(messageClass, "messageClass cannot be null");
         Objects.requireNonNull(method, "method cannot be null");
         Objects.requireNonNull(transactionId, "transactionId cannot be null");
-        return new StunMessage(messageClass, method, transactionId, List.copyOf(attributes), null, -1, -1);
+        return new StunMessage(messageClass, cookie, dialect, method, transactionId, List.copyOf(attributes), null);
     }
 
     /// {@return a request with a fresh random transaction id}
@@ -119,6 +141,20 @@ public final class StunMessage {
         return of(StunClass.REQUEST, method, StunTransactionId.random(), attributes);
     }
 
+    /// {@return a request with a transaction id the caller chose}
+    ///
+    /// A client that resends one request under one id until it is answered, or that numbers its requests, chooses
+    /// the id itself. RFC 8489 asks for random ids, as [#request(StunMethod,List)] draws, so that an off-path
+    /// attacker cannot forge a response; an id the caller chooses gives that up unless the response is authenticated.
+    ///
+    /// @param method        the method
+    /// @param transactionId the transaction id
+    /// @param attributes    the attributes, copied
+    public static StunMessage request(StunMethod method, StunTransactionId transactionId,
+                                      List<StunAttribute> attributes) {
+        return of(StunClass.REQUEST, method, transactionId, attributes);
+    }
+
     /// {@return an indication with a fresh random transaction id}
     ///
     /// @param method     the method
@@ -127,14 +163,15 @@ public final class StunMessage {
         return of(StunClass.INDICATION, method, StunTransactionId.random(), attributes);
     }
 
-    /// {@return a success response to this request, with its method and transaction id}
+    /// {@return a success response to this request, with its method, transaction id, cookie and dialect}
     ///
     /// @param attributes the attributes, copied
     public StunMessage successResponse(List<StunAttribute> attributes) {
-        return of(StunClass.SUCCESS_RESPONSE, method, transactionId, attributes);
+        return of(StunClass.SUCCESS_RESPONSE, cookie, dialect, method, transactionId, attributes);
     }
 
-    /// {@return an error response to this request, with an `ERROR-CODE` first and then `attributes`}
+    /// {@return an error response to this request, with an `ERROR-CODE` first and then `attributes`, and the
+    /// request's method, transaction id, cookie and dialect}
     ///
     /// @param code       the error code, `300..699`
     /// @param reason     the reason phrase
@@ -144,7 +181,35 @@ public final class StunMessage {
         var all = new ArrayList<StunAttribute>(attributes.size() + 1);
         all.add(new ErrorCode(code, reason));
         all.addAll(attributes);
-        return of(StunClass.ERROR_RESPONSE, method, transactionId, all);
+        return of(StunClass.ERROR_RESPONSE, cookie, dialect, method, transactionId, all);
+    }
+
+    /// {@return a message built locally like this one but in `dialect`: its custom attributes are written by the
+    /// dialect's codecs and it carries the dialect's [cookie][StunDialect#cookie()]; this message itself when it is
+    /// already a message built locally with that dialect and cookie}
+    ///
+    /// A message encoded after this call decodes with the same dialect. The copy is not a decoded message, so
+    /// [#verifyIntegrity(StunKey)] returns `false` for it.
+    ///
+    /// @param dialect the dialect
+    public StunMessage withDialect(StunDialect dialect) {
+        Objects.requireNonNull(dialect, "dialect cannot be null");
+        if (raw == null && this.dialect == dialect && cookie == dialect.cookie()) {
+            return this;
+        }
+        return new StunMessage(messageClass, dialect.cookie(), dialect, method, transactionId, attributes, null);
+    }
+
+    /// {@return a message built locally like this one but carrying `cookie` at offset 4}
+    ///
+    /// For a message whose cookie is not its dialect's, such as one sent to a legacy RFC 3489 agent with the first
+    /// bits of a 128-bit transaction id there; [#withDialect(StunDialect)] sets a dialect together with its cookie.
+    /// The copy is not a decoded message, so [#verifyIntegrity(StunKey)] returns `false` for it.
+    ///
+    /// @param cookie the 32 bits at offset 4
+    /// @spec https://www.rfc-editor.org/rfc/rfc3489.html RFC 3489: STUN - Simple Traversal of User Datagram Protocol (UDP) Through Network Address Translators (NATs)
+    public StunMessage withCookie(int cookie) {
+        return new StunMessage(messageClass, cookie, dialect, method, transactionId, attributes, null);
     }
 
     /// {@return whether a packet looks like a STUN message}
@@ -156,12 +221,40 @@ public final class StunMessage {
     /// @param packet the packet
     /// @spec https://www.rfc-editor.org/rfc/rfc7983.html RFC 7983: Multiplexing Scheme Updates for Secure Real-time Transport Protocol (SRTP) Extension for Datagram Transport Layer Security (DTLS)
     public static boolean isStun(ByteBuffer packet) {
+        return isStun(packet, 3, MAGIC_COOKIE, true);
+    }
+
+    /// {@return whether a packet has the format of a STUN message of a dialect}
+    ///
+    /// The packet is the buffer's remaining bytes, which are not moved. It qualifies when it holds at least the
+    /// header, the two most significant bits of its first byte are zero (RFC 8489 section 5), the dialect's cookie
+    /// is at offset 4, or any value is when the dialect does not require it, and the declared length is a multiple of
+    /// four that fits in the packet.
+    ///
+    /// Unlike [#isStun(ByteBuffer)] it takes every method, although only the methods up to `0x0FF` have a first byte
+    /// in `0..3`, the range RFC 7983 gives STUN on a port shared with DTLS and RTP. Methods `0x100..0x3FF` have
+    /// first bytes `4..15`, which RFC 7983 leaves unassigned, so a component that reads them beside those protocols
+    /// routes those bytes to STUN through its classifier (see [com.github.auties00.parley.net.PacketClassifier]).
+    /// Methods `0x400..0x4FF` have first bytes `16..19`, which RFC 7983 gives ZRTP, and methods `0x500..0xFFF` first
+    /// bytes `20..63`, which it gives DTLS: such methods cannot share a port with those protocols, since a DTLS record
+    /// would be read as STUN, all the more with a dialect whose cookie is optional.
+    ///
+    /// @param packet  the packet
+    /// @param dialect the dialect
+    /// @spec https://www.rfc-editor.org/rfc/rfc7983.html RFC 7983: Multiplexing Scheme Updates for Secure Real-time Transport Protocol (SRTP) Extension for Datagram Transport Layer Security (DTLS)
+    public static boolean isStun(ByteBuffer packet, StunDialect dialect) {
+        return isStun(packet, 0x3F, dialect.cookie(), dialect.cookieRequired());
+    }
+
+    /// {@return whether a packet looks like a STUN message whose first byte is at most `maxFirstByte` and that
+    /// carries `cookie`, or any cookie unless `required`}
+    private static boolean isStun(ByteBuffer packet, int maxFirstByte, int cookie, boolean required) {
         var start = packet.position();
-        if (packet.remaining() < HEADER_LENGTH || (packet.get(start) & 0xFF) > 3) {
+        if (packet.remaining() < HEADER_LENGTH || (packet.get(start) & 0xFF) > maxFirstByte) {
             return false;
         }
         var length = networkShort(packet, start + 2);
-        return networkInt(packet, start + 4) == MAGIC_COOKIE
+        return (!required || networkInt(packet, start + 4) == cookie)
                 && (length & 3) == 0
                 && HEADER_LENGTH + length <= packet.remaining();
     }
@@ -179,30 +272,50 @@ public final class StunMessage {
         return HEADER_LENGTH + networkShort(packet, packet.position() + 2);
     }
 
-    /// Decodes a STUN message without copying it.
+    /// Decodes a STUN message in [StunDialect#RFC8489] without copying it.
     ///
     /// The message is the buffer's remaining bytes; the buffer's position is not moved. Bytes after the length the
     /// header declares are ignored. The returned message holds views of the buffer (see the class documentation).
     ///
     /// @param packet the packet
     /// @return the message
-    /// @throws StunFormatException if the bytes fail [#isStun(ByteBuffer)], the method is unknown, an attribute
-    ///                             overflows the message, a value of a known type is malformed, or `FINGERPRINT`
-    ///                             does not match
+    /// @throws StunFormatException if the bytes fail [#isStun(ByteBuffer,StunDialect)] in
+    ///                             [StunDialect#RFC8489], an attribute overflows the message, a value of a
+    ///                             comprehension-required type Parley models is malformed, or `FINGERPRINT` does not
+    ///                             match
     public static StunMessage decode(ByteBuffer packet) throws StunFormatException {
+        return decode(packet, StunDialect.RFC8489);
+    }
+
+    /// Decodes a STUN message in a dialect without copying it.
+    ///
+    /// As [#decode(ByteBuffer)], with the dialect's cookie and codecs: an attribute whose type has a codec in the
+    /// dialect decodes through it, and the message keeps the dialect for its [#unknownComprehensionRequired()], its
+    /// [#copy()] and the `encode` methods that take no dialect. Resolving a method or an attribute type costs the
+    /// same as in [StunDialect#RFC8489] and allocates nothing; what a codec allocates is its own.
+    ///
+    /// @param packet  the packet
+    /// @param dialect the dialect
+    /// @return the message
+    /// @throws StunFormatException   if the bytes fail [#isStun(ByteBuffer,StunDialect)], an attribute overflows the
+    ///                               message, a value of a comprehension-required type Parley models or the dialect
+    ///                               has a codec for is malformed, or `FINGERPRINT` does not match
+    /// @throws IllegalStateException if a codec of the dialect decodes an attribute of another type
+    public static StunMessage decode(ByteBuffer packet, StunDialect dialect) throws StunFormatException {
         Objects.requireNonNull(packet, "packet cannot be null");
-        if (!isStun(packet)) {
+        Objects.requireNonNull(dialect, "dialect cannot be null");
+        if (!isStun(packet, dialect)) {
             throw new StunFormatException("not a STUN message");
         }
         var start = packet.position();
         var type = networkShort(packet, start);
         var length = networkShort(packet, start + 2);
+        var cookie = networkInt(packet, start + 4);
         var raw = packet.slice(start, HEADER_LENGTH + length);
         var classBits = ((type >>> 7) & 0b10) | ((type >>> 4) & 0b01);
         var methodCode = (type & 0x000F) | ((type >>> 1) & 0x0070) | ((type >>> 2) & 0x0F80);
         var messageClass = StunClass.ofBits(classBits);
-        var method = StunMethod.ofCode(methodCode)
-                .orElseThrow(() -> new StunFormatException("unknown STUN method 0x" + Integer.toHexString(methodCode)));
+        var method = dialect.method(methodCode);
         var transactionId = StunTransactionId.read(raw, 8);
         var attributes = new ArrayList<StunAttribute>();
         var integrityOffset = -1;
@@ -219,7 +332,7 @@ public final class StunMessage {
             var next = valueStart + ((attributeLength + 3) & ~3);
             var value = raw.slice(valueStart, attributeLength);
             if (attributeType == Fingerprint.TYPE) {
-                var fingerprint = (Fingerprint) StunAttributeCodec.decode(attributeType, value, transactionId);
+                var fingerprint = (Fingerprint) StandardStunAttributes.decode(attributeType, value, transactionId);
                 if (fingerprint.crc() != fingerprint(raw, offset)) {
                     throw new StunFormatException("FINGERPRINT does not match");
                 }
@@ -238,7 +351,10 @@ public final class StunMessage {
             }
             StunAttribute attribute;
             try {
-                attribute = StunAttributeCodec.decode(attributeType, value, transactionId);
+                var codec = dialect.codec(attributeType);
+                attribute = codec == null
+                        ? StandardStunAttributes.decode(attributeType, value, transactionId)
+                        : decodeCustom(codec, attributeType, value, transactionId);
             } catch (StunFormatException exception) {
                 if (StunAttribute.isComprehensionRequired(attributeType)) {
                     throw exception;
@@ -248,8 +364,20 @@ public final class StunMessage {
             attributes.add(attribute);
             offset = next;
         }
-        return new StunMessage(messageClass, method, transactionId, List.copyOf(attributes), raw, integrityOffset,
-                integritySha256Offset);
+        return new StunMessage(messageClass, cookie, dialect, method, transactionId, List.copyOf(attributes), raw);
+    }
+
+    /// {@return the attribute a dialect's codec decodes from `value`}
+    ///
+    /// @throws IllegalStateException if the codec decodes an attribute of another type
+    private static StunAttribute decodeCustom(StunAttributeCodec<?> codec, int type, ByteBuffer value,
+                                              StunTransactionId transactionId) throws StunFormatException {
+        var attribute = codec.decode(type, value, transactionId);
+        if (attribute.type() != type) {
+            throw new IllegalStateException("the codec of STUN attribute 0x" + Integer.toHexString(type)
+                    + " decoded an attribute of type 0x" + Integer.toHexString(attribute.type()));
+        }
+        return attribute;
     }
 
     /// {@return the class}
@@ -260,6 +388,23 @@ public final class StunMessage {
     /// {@return the method}
     public StunMethod method() {
         return method;
+    }
+
+    /// {@return the 32 bits at offset 4: [#MAGIC_COOKIE] for a message of RFC 5389 or later, a dialect's
+    /// proprietary cookie, or the first 32 bits of the 128-bit transaction id of a legacy RFC 3489 message}
+    ///
+    /// The responses built from a request carry its cookie, as an RFC 3489 server echoes the whole transaction id.
+    ///
+    /// @spec https://www.rfc-editor.org/rfc/rfc3489.html RFC 3489: STUN - Simple Traversal of User Datagram Protocol (UDP) Through Network Address Translators (NATs)
+    public int cookie() {
+        return cookie;
+    }
+
+    /// {@return the dialect the message was decoded with or, for a message built locally, the one its custom
+    /// attributes encode with: [StunDialect#RFC8489], the request's for a response built from it, or the one given to
+    /// [#withDialect(StunDialect)]}
+    public StunDialect dialect() {
+        return dialect;
     }
 
     /// {@return the transaction id}
@@ -307,15 +452,23 @@ public final class StunMessage {
         return attribute(ErrorCode.class);
     }
 
-    /// {@return the comprehension-required attribute types the message carries that Parley does not understand}
+    /// {@return the comprehension-required attribute types the message carries that neither Parley nor its
+    /// [#dialect()] understands}
     ///
     /// A server answers a request with such types with a 420 error listing them; a client discards a response with
-    /// them.
+    /// them. A type the dialect declares known, or has a codec for, is not listed.
     public List<Integer> unknownComprehensionRequired() {
-        return attributes.stream()
-                .filter(attribute -> attribute instanceof Unknown && StunAttribute.isComprehensionRequired(attribute.type()))
-                .map(StunAttribute::type)
-                .toList();
+        List<Integer> unknown = null;
+        for (var attribute : attributes) {
+            if (attribute instanceof Unknown && StunAttribute.isComprehensionRequired(attribute.type())
+                    && dialect.attributeEntry(attribute.type()) == null) {
+                if (unknown == null) {
+                    unknown = new ArrayList<>(2);
+                }
+                unknown.add(attribute.type());
+            }
+        }
+        return unknown == null ? List.of() : List.copyOf(unknown);
     }
 
     /// {@return whether the message was decoded and carries a message integrity attribute that verifies under
@@ -332,16 +485,50 @@ public final class StunMessage {
         if (raw == null) {
             return false;
         }
+        var integritySha256Offset = integrityOffset(MessageIntegritySha256.TYPE);
         if (integritySha256Offset >= 0) {
             var length = raw.getShort(integritySha256Offset + 2) & 0xFFFF;
             var expected = hmac("HmacSHA256", key, raw, integritySha256Offset, integritySha256Offset - HEADER_LENGTH + 4 + length);
             return equalsPrefix(expected, raw, integritySha256Offset + 4, length);
         }
+        var integrityOffset = integrityOffset(MessageIntegrity.TYPE);
         if (integrityOffset >= 0) {
             var expected = hmac("HmacSHA1", key, raw, integrityOffset, integrityOffset - HEADER_LENGTH + 24);
             return equalsPrefix(expected, raw, integrityOffset + 4, MessageIntegrity.LENGTH);
         }
         return false;
+    }
+
+    /// {@return the offset in [#raw] of the integrity attribute of type `type` that decoding kept, or `-1` when it
+    /// kept none}
+    ///
+    /// Decoding keeps the first integrity attribute, and after it only a `MESSAGE-INTEGRITY-SHA256` that follows a
+    /// `MESSAGE-INTEGRITY`, up to `FINGERPRINT`; the walk applies the same rules to bytes decoding already bounded.
+    private int integrityOffset(int type) {
+        var end = raw.limit();
+        var offset = HEADER_LENGTH;
+        var integrity = false;
+        var integritySha256 = false;
+        while (offset + 4 <= end) {
+            var attributeType = raw.getShort(offset) & 0xFFFF;
+            if (attributeType == Fingerprint.TYPE) {
+                return -1;
+            }
+            var next = offset + 4 + (((raw.getShort(offset + 2) & 0xFFFF) + 3) & ~3);
+            if (attributeType == MessageIntegrity.TYPE && !integrity && !integritySha256) {
+                if (type == MessageIntegrity.TYPE) {
+                    return offset;
+                }
+                integrity = true;
+            } else if (attributeType == MessageIntegritySha256.TYPE && !integritySha256) {
+                if (type == MessageIntegritySha256.TYPE) {
+                    return offset;
+                }
+                integritySha256 = true;
+            }
+            offset = next;
+        }
+        return -1;
     }
 
     /// {@return the integrity attribute the message carries, or an empty optional when it carries none}
@@ -360,54 +547,89 @@ public final class StunMessage {
         }
         var owned = ByteBuffer.allocate(raw.remaining()).put(raw.duplicate()).flip();
         try {
-            return decode(owned);
+            return decode(owned, dialect);
         } catch (StunFormatException exception) {
             throw new IllegalStateException("a decoded message no longer decodes", exception);
         }
     }
 
     /// {@return the encoded length of the message without integrity or `FINGERPRINT`}
+    ///
+    /// @throws IllegalArgumentException if a custom attribute has no codec in the message's [#dialect()]
     public int encodedLength() {
-        return length(Optional.empty(), false);
+        return length(null, false);
     }
 
     /// {@return the encoded length of the message without integrity}
     ///
     /// @param fingerprint whether `FINGERPRINT` is appended
+    /// @throws IllegalArgumentException if a custom attribute has no codec in the message's [#dialect()]
     public int encodedLength(boolean fingerprint) {
-        return length(Optional.empty(), fingerprint);
+        return length(null, fingerprint);
     }
 
     /// {@return the encoded length of the message signed with an integrity attribute}
     ///
     /// @param integrity   the integrity attribute appended
     /// @param fingerprint whether `FINGERPRINT` is appended after it
+    /// @throws IllegalArgumentException if a custom attribute has no codec in the message's [#dialect()]
     public int encodedLength(StunIntegrity integrity, boolean fingerprint) {
         Objects.requireNonNull(integrity, "integrity cannot be null");
-        return length(Optional.of(integrity), fingerprint);
+        return length(integrity, fingerprint);
     }
 
-    private int length(Optional<StunIntegrity> integrity, boolean fingerprint) {
+    /// {@return the encoded length of the message, with `integrity` unless it is `null`}
+    private int length(StunIntegrity integrity, boolean fingerprint) {
         var length = HEADER_LENGTH;
         for (var attribute : attributes) {
             if (isComputed(attribute)) {
                 continue;
             }
-            length += 4 + ((StunAttributeCodec.valueLength(attribute) + 3) & ~3);
+            length += 4 + ((valueLength(attribute) + 3) & ~3);
         }
-        if (integrity.isPresent()) {
-            length += integrity.get() == StunIntegrity.HMAC_SHA256 ? 36 : 24;
+        if (integrity != null) {
+            length += integrity == StunIntegrity.HMAC_SHA256 ? 36 : 24;
         }
         return fingerprint ? length + 8 : length;
+    }
+
+    /// {@return the length of an attribute's value, through the dialect's codec for a custom one}
+    private int valueLength(StunAttribute attribute) {
+        if (attribute instanceof Custom custom) {
+            var length = codecOf(custom).encodedLength(custom);
+            if (length < 0 || length > 0xFFFF) {
+                throw new IllegalArgumentException("custom STUN attribute 0x" + Integer.toHexString(custom.type())
+                        + " of " + length + " bytes");
+            }
+            return length;
+        }
+        return StandardStunAttributes.valueLength(attribute);
+    }
+
+    /// {@return the codec the message's dialect holds for a custom attribute's type, typed for it}
+    ///
+    /// @throws IllegalArgumentException if the dialect has none
+    @SuppressWarnings("unchecked")
+    private StunAttributeCodec<Custom> codecOf(Custom custom) {
+        var codec = dialect.codec(custom.type());
+        if (codec == null) {
+            throw new IllegalArgumentException("no codec for the custom STUN attribute 0x"
+                    + Integer.toHexString(custom.type()) + " in " + dialect);
+        }
+        return (StunAttributeCodec<Custom>) codec;
     }
 
     /// {@return the message encoded into a new buffer, without integrity}
     ///
     /// @param fingerprint whether to append `FINGERPRINT`
-    /// @throws IllegalArgumentException if the attributes do not fit in 65535 bytes
+    /// @throws IllegalArgumentException if the attributes do not fit in 65535 bytes, or a custom attribute has no
+    ///                                  codec in the message's [#dialect()]
+    /// @throws ClassCastException       if the codec the dialect holds for a custom attribute's type encodes another
+    ///                                  class
+    /// @throws IllegalStateException    if a codec writes another number of bytes than it reported
     public ByteBuffer encode(boolean fingerprint) {
-        var buffer = ByteBuffer.allocate(length(Optional.empty(), fingerprint));
-        write(buffer, Optional.empty(), StunIntegrity.HMAC_SHA1, fingerprint);
+        var buffer = ByteBuffer.allocate(length(null, fingerprint));
+        write(buffer, null, StunIntegrity.HMAC_SHA1, fingerprint);
         return buffer.flip();
     }
 
@@ -416,12 +638,16 @@ public final class StunMessage {
     /// @param key         the key
     /// @param integrity   the integrity attribute to append
     /// @param fingerprint whether to append `FINGERPRINT` after it
-    /// @throws IllegalArgumentException if the attributes do not fit in 65535 bytes
+    /// @throws IllegalArgumentException if the attributes do not fit in 65535 bytes, or a custom attribute has no
+    ///                                  codec in the message's [#dialect()]
+    /// @throws ClassCastException       if the codec the dialect holds for a custom attribute's type encodes another
+    ///                                  class
+    /// @throws IllegalStateException    if a codec writes another number of bytes than it reported
     public ByteBuffer encode(StunKey key, StunIntegrity integrity, boolean fingerprint) {
         Objects.requireNonNull(key, "key cannot be null");
         Objects.requireNonNull(integrity, "integrity cannot be null");
-        var buffer = ByteBuffer.allocate(length(Optional.of(integrity), fingerprint));
-        write(buffer, Optional.of(key), integrity, fingerprint);
+        var buffer = ByteBuffer.allocate(length(integrity, fingerprint));
+        write(buffer, key, integrity, fingerprint);
         return buffer.flip();
     }
 
@@ -430,9 +656,13 @@ public final class StunMessage {
     /// @param destination the buffer, with at least [#encodedLength()] bytes remaining
     /// @return the number of bytes written
     /// @throws java.nio.BufferOverflowException if the message does not fit
-    /// @throws IllegalArgumentException         if the attributes do not fit in 65535 bytes
+    /// @throws IllegalArgumentException         if the attributes do not fit in 65535 bytes, or a custom attribute
+    ///                                          has no codec in the message's [#dialect()]
+    /// @throws ClassCastException               if the codec the dialect holds for a custom attribute's type encodes
+    ///                                          another class
+    /// @throws IllegalStateException            if a codec writes another number of bytes than it reported
     public int encodeTo(ByteBuffer destination) {
-        return write(destination, Optional.empty(), StunIntegrity.HMAC_SHA1, false);
+        return write(destination, null, StunIntegrity.HMAC_SHA1, false);
     }
 
     /// Encodes the message at the buffer's position, which advances past it, without integrity.
@@ -441,9 +671,13 @@ public final class StunMessage {
     /// @param fingerprint whether to append `FINGERPRINT`
     /// @return the number of bytes written
     /// @throws java.nio.BufferOverflowException if the message does not fit
-    /// @throws IllegalArgumentException         if the attributes do not fit in 65535 bytes
+    /// @throws IllegalArgumentException         if the attributes do not fit in 65535 bytes, or a custom attribute
+    ///                                          has no codec in the message's [#dialect()]
+    /// @throws ClassCastException               if the codec the dialect holds for a custom attribute's type encodes
+    ///                                          another class
+    /// @throws IllegalStateException            if a codec writes another number of bytes than it reported
     public int encodeTo(ByteBuffer destination, boolean fingerprint) {
-        return write(destination, Optional.empty(), StunIntegrity.HMAC_SHA1, fingerprint);
+        return write(destination, null, StunIntegrity.HMAC_SHA1, fingerprint);
     }
 
     /// Encodes the message at the buffer's position, which advances past it, signed with `key`.
@@ -457,16 +691,23 @@ public final class StunMessage {
     /// @param fingerprint whether to append `FINGERPRINT`
     /// @return the number of bytes written
     /// @throws java.nio.BufferOverflowException if the message does not fit
-    /// @throws IllegalArgumentException         if the attributes do not fit in 65535 bytes
+    /// @throws IllegalArgumentException         if the attributes do not fit in 65535 bytes, or a custom attribute
+    ///                                          has no codec in the message's [#dialect()]
+    /// @throws ClassCastException               if the codec the dialect holds for a custom attribute's type encodes
+    ///                                          another class
+    /// @throws IllegalStateException            if a codec writes another number of bytes than it reported
     public int encodeTo(ByteBuffer destination, StunKey key, StunIntegrity integrity, boolean fingerprint) {
         Objects.requireNonNull(key, "key cannot be null");
-        return write(destination, Optional.of(key), integrity, fingerprint);
+        return write(destination, key, integrity, fingerprint);
     }
 
-    private int write(ByteBuffer destination, Optional<StunKey> key, StunIntegrity integrity, boolean fingerprint) {
+    /// Writes the message, signed with `key` unless it is `null`, its custom attributes through its dialect.
+    ///
+    /// @throws IllegalStateException if a codec writes another number of bytes than it reported
+    private int write(ByteBuffer destination, StunKey key, StunIntegrity integrity, boolean fingerprint) {
         Objects.requireNonNull(destination, "destination cannot be null");
         Objects.requireNonNull(integrity, "integrity cannot be null");
-        var total = length(key.map(_ -> integrity), fingerprint);
+        var total = length(key == null ? null : integrity, fingerprint);
         if (total - HEADER_LENGTH > 0xFFFF) {
             throw new IllegalArgumentException("STUN message longer than 65535 bytes");
         }
@@ -481,27 +722,31 @@ public final class StunMessage {
                 | ((classBits & 0b01) << 4) | ((classBits & 0b10) << 7);
         view.putShort((short) messageType);
         view.putShort((short) 0);
-        view.putInt(MAGIC_COOKIE);
+        view.putInt(cookie);
         transactionId.write(view);
         for (var attribute : attributes) {
             if (isComputed(attribute)) {
                 continue;
             }
-            var length = StunAttributeCodec.valueLength(attribute);
+            var length = valueLength(attribute);
             view.putShort((short) attribute.type());
             view.putShort((short) length);
-            StunAttributeCodec.encode(attribute, view, transactionId);
+            if (attribute instanceof Custom custom) {
+                writeCustom(custom, view, length);
+            } else {
+                StandardStunAttributes.encode(attribute, view, transactionId);
+            }
             for (var pad = (4 - (length & 3)) & 3; pad > 0; pad--) {
                 view.put((byte) 0);
             }
         }
-        if (key.isPresent()) {
+        if (key != null) {
             var offset = view.position();
             if (integrity == StunIntegrity.HMAC_SHA256) {
-                var hmac = hmac("HmacSHA256", key.get(), view, offset, offset - HEADER_LENGTH + 36);
+                var hmac = hmac("HmacSHA256", key, view, offset, offset - HEADER_LENGTH + 36);
                 view.putShort((short) MessageIntegritySha256.TYPE).putShort((short) 32).put(hmac);
             } else {
-                var hmac = hmac("HmacSHA1", key.get(), view, offset, offset - HEADER_LENGTH + 24);
+                var hmac = hmac("HmacSHA1", key, view, offset, offset - HEADER_LENGTH + 24);
                 view.putShort((short) MessageIntegrity.TYPE).putShort((short) 20).put(hmac);
             }
         }
@@ -514,6 +759,28 @@ public final class StunMessage {
         view.putShort(2, (short) (view.position() - HEADER_LENGTH));
         destination.position(start + total);
         return total;
+    }
+
+    /// Writes a custom attribute's value through its codec, the view's limit held at the value's end so the codec
+    /// cannot write past it.
+    ///
+    /// @throws IllegalStateException if the codec writes another number of bytes than `length`
+    private void writeCustom(Custom custom, ByteBuffer view, int length) {
+        var valueStart = view.position();
+        var limit = view.limit();
+        view.limit(valueStart + length);
+        try {
+            codecOf(custom).encode(custom, view, transactionId);
+        } catch (java.nio.BufferOverflowException exception) {
+            throw new IllegalStateException("the codec of STUN attribute 0x" + Integer.toHexString(custom.type())
+                    + " wrote more than the " + length + " bytes it reported", exception);
+        } finally {
+            view.limit(limit);
+        }
+        if (view.position() != valueStart + length) {
+            throw new IllegalStateException("the codec of STUN attribute 0x" + Integer.toHexString(custom.type())
+                    + " wrote " + (view.position() - valueStart) + " bytes, not the " + length + " it reported");
+        }
     }
 
     /// {@return whether an attribute is one the encoder computes instead of copying}
@@ -569,25 +836,27 @@ public final class StunMessage {
         return difference == 0;
     }
 
-    /// {@return whether `other` is a message with the same class, method, transaction id and attributes}
+    /// {@return whether `other` is a message with the same class, method, cookie, transaction id and attributes;
+    /// the dialects the two were decoded with are not compared}
     @Override
     public boolean equals(Object other) {
         return other instanceof StunMessage that
                 && messageClass == that.messageClass
-                && method == that.method
+                && cookie == that.cookie
+                && method.equals(that.method)
                 && transactionId.equals(that.transactionId)
                 && attributes.equals(that.attributes);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(messageClass, method, transactionId, attributes);
+        return Objects.hash(messageClass, cookie, method, transactionId, attributes);
     }
 
-    /// {@return the class, method, transaction id and attribute types}
+    /// {@return the class, the method as the message's dialect names it, the transaction id and the attribute types}
     @Override
     public String toString() {
-        return "StunMessage[" + method + " " + messageClass + ", id=" + transactionId + ", attributes="
+        return "StunMessage[" + dialect.methodName(method) + " " + messageClass + ", id=" + transactionId + ", attributes="
                 + attributes.stream().map(attribute -> attribute.getClass().getSimpleName()).toList() + "]";
     }
 }

@@ -6,7 +6,13 @@
 /// of the long-term credential mechanism (`REALM`, `NONCE`, `PASSWORD-ALGORITHMS`, `USERHASH`), of ICE (`PRIORITY`,
 /// `USE-CANDIDATE`, `ICE-CONTROLLING`, `ICE-CONTROLLED`) and of TURN, with `MESSAGE-INTEGRITY`,
 /// `MESSAGE-INTEGRITY-SHA256` and `FINGERPRINT`. Unknown attributes are kept as [StunAttribute.Unknown], so a server
-/// can report the comprehension-required ones.
+/// can report the comprehension-required ones, and every method number decodes as a [StunMethod].
+///
+/// The vocabulary is open: a [StunDialect], given to each socket or tunnel that reads STUN rather than registered
+/// globally, names the methods of a vendor's extension, declares the attribute types it understands, decodes and
+/// encodes its own [StunAttribute.Custom] attributes through [StunAttributeCodec]s, and sets the cookie of legacy or
+/// proprietary agents. Client transactions take the caller's transaction ids and any [StunRetransmissionSchedule],
+/// and a request kept alive under one id can be replaced or cancelled while it runs.
 ///
 /// Unless otherwise noted, passing `null` to a method or constructor of a type in this package throws
 /// [NullPointerException].

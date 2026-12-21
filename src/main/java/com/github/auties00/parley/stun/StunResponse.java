@@ -8,7 +8,8 @@ import java.util.Objects;
 /// @param message       the response, a success or an error, owning its bytes
 /// @param roundTripTime the time from the last transmission of the request to the response; when the request was
 ///                      retransmitted the response may answer an earlier transmission, so the value is a lower bound
-/// @param transmissions how many times the request was sent
+/// @param transmissions how many times the request it answers was sent, counted from the last time
+///                      [StunClientTransactions#supersede(StunTransactionId,StunMessage)] replaced the request
 public record StunResponse(StunMessage message, Duration roundTripTime, int transmissions) {
     /// Creates a response.
     ///

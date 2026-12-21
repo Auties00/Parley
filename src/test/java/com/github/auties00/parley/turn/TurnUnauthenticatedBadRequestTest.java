@@ -36,7 +36,7 @@ class TurnUnauthenticatedBadRequestTest {
                 return List.of(request.errorResponse(400, "Bad Request", List.of()).encode(true),
                         ScriptedTurnServer.challenge(request, "nonce-1"));
             }
-            if (request.method() == StunMethod.ALLOCATE) {
+            if (StunMethod.ALLOCATE.equals(request.method())) {
                 return List.<ByteBuffer>of(ScriptedTurnServer.success(request, List.of(
                         new StunAttribute.XorRelayedAddress(relayed),
                         new StunAttribute.XorMappedAddress(relayed),

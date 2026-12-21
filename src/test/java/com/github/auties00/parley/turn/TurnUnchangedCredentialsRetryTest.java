@@ -37,13 +37,13 @@ class TurnUnchangedCredentialsRetryTest {
             if (!ScriptedTurnServer.signed(request)) {
                 return List.of(ScriptedTurnServer.challenge(request, "nonce-" + nonces.get()));
             }
-            if (request.method() == StunMethod.ALLOCATE) {
+            if (StunMethod.ALLOCATE.equals(request.method())) {
                 return List.<ByteBuffer>of(ScriptedTurnServer.success(request, List.of(
                         new StunAttribute.XorRelayedAddress(relayed),
                         new StunAttribute.XorMappedAddress(relayed),
                         new StunAttribute.Lifetime(Duration.ofMinutes(10)))));
             }
-            if (request.method() == StunMethod.CREATE_PERMISSION) {
+            if (StunMethod.CREATE_PERMISSION.equals(request.method())) {
                 // the credential is no longer accepted: a challenge in the same realm, with a fresh nonce
                 return List.of(ScriptedTurnServer.challenge(request, "nonce-" + nonces.incrementAndGet()));
             }
@@ -61,7 +61,7 @@ class TurnUnchangedCredentialsRetryTest {
                 }
                 assertInstanceOf(TurnException.class, thrown);
                 var permissions = server.received().stream()
-                        .filter(request -> request.method() == StunMethod.CREATE_PERMISSION)
+                        .filter(request -> StunMethod.CREATE_PERMISSION.equals(request.method()))
                         .map(StunMessage::transactionId)
                         .distinct()
                         .count();

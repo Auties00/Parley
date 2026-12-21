@@ -185,8 +185,13 @@ public final class TurnClient implements AutoCloseable {
     /// Whether [#close()] started; guarded by [#lock].
     private boolean closing;
 
-    /// Whether [#close()] finished closing the connection; requests fail from then on.
+    /// Whether [#close()] is past its waits and closing the connection; requests fail and no thread of the client
+    /// starts from then on. Written under [#lock].
     private volatile boolean closed;
+
+    /// The reading threads of every connection the client opened and the refresh timer of its allocation, each added
+    /// as it starts, which [#close()] waits for; guarded by [#lock].
+    private final List<Thread> threads = new ArrayList<>(2);
 
     /// The DSCP value of the UDP socket, from [#setTrafficClass(int)], which a socket opened by a redirection takes
     /// too; `0` before a call.
@@ -333,7 +338,22 @@ public final class TurnClient implements AutoCloseable {
     ///
     /// @throws IllegalStateException if the stack's thread factory refuses the thread
     private void startReading(Link reading) {
-        newReader(reading).start();
+        startThread(newReader(reading));
+    }
+
+    /// Starts a thread of the client and records it for [#close()] to wait for, unless the client is closed, so a
+    /// close waits for every thread it let start and none starts after it.
+    ///
+    /// @return whether the thread started
+    private boolean startThread(Thread thread) {
+        synchronized (lock) {
+            if (closed) {
+                return false;
+            }
+            threads.add(thread);
+            thread.start();
+            return true;
+        }
     }
 
     /// Creates, without starting it, the reading thread of a link.
@@ -391,7 +411,10 @@ public final class TurnClient implements AutoCloseable {
         if (dscp != 0) {
             markQuietly(replacement, dscp);
         }
-        reader.start();
+        if (!startThread(reader)) {
+            // the client closed meanwhile, and its close may have seen the previous link only
+            replacement.close();
+        }
         previous.close();
         if (dropped != null) {
             dropped.forget();
@@ -603,6 +626,9 @@ public final class TurnClient implements AutoCloseable {
                     if (!closedMeanwhile) {
                         allocation = created;
                         abandonedAllocate = false;
+                        // started under the lock, so a close that sees the allocation also waits for its refresher
+                        threads.add(refresher);
+                        refresher.start();
                     }
                 }
                 if (closedMeanwhile) {
@@ -610,7 +636,6 @@ public final class TurnClient implements AutoCloseable {
                     created.deallocate();
                     throw new IOException("the TURN client is closed");
                 }
-                refresher.start();
                 return created;
             }
             var error = response.errorCode().orElseThrow(() -> new TurnException("error response without ERROR-CODE"));
@@ -720,8 +745,8 @@ public final class TurnClient implements AutoCloseable {
             }
             var key = signingKey;
             var current = link;
-            var allocate = method == StunMethod.ALLOCATE;
-            var response = current.transactions().execute(request, () -> {
+            var allocate = method.equals(StunMethod.ALLOCATE);
+            var response = current.transactions().execute(request, _ -> {
                         if (!allocate || !allocateRetransmissionsStopped) {
                             current.send(encoded.duplicate());
                         }
@@ -1023,21 +1048,26 @@ public final class TurnClient implements AutoCloseable {
         }
         if (message.messageClass().isResponse()) {
             source.transactions().complete(message);
-        } else if (message.messageClass() == StunClass.INDICATION && message.method() == StunMethod.DATA && current != null
+        } else if (message.messageClass() == StunClass.INDICATION && StunMethod.DATA.equals(message.method()) && current != null
                 && message.unknownComprehensionRequired().isEmpty()) {
             current.onDataIndication(message, arrival);
         }
     }
 
-    /// Deletes the allocation, if any, with a zero-lifetime Refresh (waiting at most one second), and closes the
-    /// connection, which ends the reading and refresh threads. Calling it again has no effect.
+    /// Deletes the allocation, if any, with a zero-lifetime Refresh (waiting at most one second), closes the
+    /// connection, which ends the reading, refresh and writer threads, and waits for them to end, unless it runs on
+    /// one of them, so a call to the allocation's [TurnDataReceiver] still running delays the return. Calling it again
+    /// has no effect.
     ///
     /// An Allocate still running gets the same second to finish, so that an allocation the server grants meanwhile
     /// is deleted too, as is one the server may have granted to an Allocate abandoned by an interrupt or a timeout
     /// before its response arrived, or to an Allocate still retransmitting when that second ends (which stops
-    /// retransmitting); the method returns within about two seconds however the server and the network
-    /// behave. A caller whose thread is interrupted gets the same waits, and its interrupt status is set again on
-    /// return.
+    /// retransmitting). The deletion takes about two seconds at most however the server and the network behave. The
+    /// wait for the threads that follows ends as soon as they return, which they do at once when the
+    /// [TurnDataReceiver] does not block and the stack's [DatagramEndpoint] and [StreamConnection] end a receive,
+    /// read or write in progress when they are closed, as their contracts require; a receiver that blocks, or a custom
+    /// endpoint or connection that does not end its blocked call, holds the close up for as long. A caller whose thread
+    /// is interrupted gets the same waits, and its interrupt status is set again on return.
     @Override
     public void close() {
         TurnAllocation current;
@@ -1073,16 +1103,56 @@ public final class TurnClient implements AutoCloseable {
                 Thread.currentThread().interrupt();
             }
         }
-        closed = true;
-        var connection = link;
+        Link connection;
+        StunKey used;
+        List<Thread> started;
+        synchronized (lock) {
+            closed = true;
+            connection = link;
+            used = key;
+            started = List.copyOf(threads);
+        }
         connection.transactions().close();
         connection.close();
-        StunKey used;
-        synchronized (lock) {
-            used = key;
-        }
         if (used != null) {
             used.forget();
+        }
+        // a socket closed while its reader is blocked on it is released by that reader once it wakes, so the socket is
+        // only gone once the reader ended
+        awaitThreads(started, connection);
+    }
+
+    /// Waits for `started` to end, except the calling thread, and for the writer thread of `connection`; an interrupt
+    /// does not cut the wait short, and the interrupt status is set again on return.
+    private static void awaitThreads(List<Thread> started, Link connection) {
+        var current = Thread.currentThread();
+        var wasInterrupted = Thread.interrupted();
+        try {
+            for (var thread : started) {
+                if (thread == current) {
+                    continue;
+                }
+                while (true) {
+                    try {
+                        thread.join();
+                        break;
+                    } catch (InterruptedException exception) {
+                        wasInterrupted = true;
+                    }
+                }
+            }
+            while (true) {
+                try {
+                    connection.awaitThreads();
+                    break;
+                } catch (InterruptedException exception) {
+                    wasInterrupted = true;
+                }
+            }
+        } finally {
+            if (wasInterrupted) {
+                current.interrupt();
+            }
         }
     }
 
@@ -1147,6 +1217,13 @@ public final class TurnClient implements AutoCloseable {
 
         /// {@return whether the connection is a stream}
         boolean isStream();
+
+        /// Waits, after [#close()], for the threads of the link itself to end; a link without threads of its own
+        /// returns at once.
+        ///
+        /// @throws InterruptedException if the calling thread is interrupted while it waits
+        default void awaitThreads() throws InterruptedException {
+        }
 
         /// Closes the connection.
         void close();
@@ -1335,6 +1412,11 @@ public final class TurnClient implements AutoCloseable {
             } catch (IOException _) {
                 // A failed close leaves nothing to release.
             }
+        }
+
+        @Override
+        public void awaitThreads() throws InterruptedException {
+            writer.awaitTermination();
         }
     }
 }

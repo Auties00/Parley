@@ -45,12 +45,12 @@ class TurnAllocationMismatchOnPermissionTest {
             if (!ScriptedTurnServer.signed(request)) {
                 return List.of(ScriptedTurnServer.challenge(request, "nonce-1"));
             }
-            if (request.method() == StunMethod.ALLOCATE) {
+            if (StunMethod.ALLOCATE.equals(request.method())) {
                 return List.<ByteBuffer>of(ScriptedTurnServer.success(request, List.of(
                         new StunAttribute.XorRelayedAddress(relayed),
                         new StunAttribute.Lifetime(Duration.ofMinutes(10)))));
             }
-            if (request.method() == refused) {
+            if (refused.equals(request.method())) {
                 // the server no longer holds an allocation for this 5-tuple
                 return List.of(request.errorResponse(StunAttribute.ErrorCode.ALLOCATION_MISMATCH,
                         "Allocation Mismatch", List.of()).encode(ScriptedTurnServer.key(), StunIntegrity.HMAC_SHA1, true));
@@ -62,7 +62,7 @@ class TurnAllocationMismatchOnPermissionTest {
                     MonotonicClock.system(), Duration.ofSeconds(5))) {
                 var allocation = client.allocate(TurnAllocationOptions.IPV4, Duration.ofSeconds(5));
                 var failure = assertThrows(TurnException.class, () -> {
-                    if (refused == StunMethod.CREATE_PERMISSION) {
+                    if (refused.equals(StunMethod.CREATE_PERMISSION)) {
                         allocation.createPermission(peer.getAddress(), Duration.ofSeconds(5));
                     } else {
                         allocation.bindChannel(peer, Duration.ofSeconds(5));

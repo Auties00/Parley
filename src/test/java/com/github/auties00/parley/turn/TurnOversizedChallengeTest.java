@@ -88,7 +88,7 @@ class TurnOversizedChallengeTest {
             if (!ScriptedTurnServer.signed(request)) {
                 return List.of(challenge(request));
             }
-            if (request.method() == StunMethod.ALLOCATE) {
+            if (StunMethod.ALLOCATE.equals(request.method())) {
                 return List.of(request.successResponse(List.of(new StunAttribute.XorRelayedAddress(relayed),
                         new StunAttribute.XorMappedAddress(relayed),
                         new StunAttribute.Lifetime(Duration.ofMinutes(10)))).encode(key(), StunIntegrity.HMAC_SHA1, true));
@@ -133,13 +133,13 @@ class TurnOversizedChallengeTest {
             if (!ScriptedTurnServer.signed(request)) {
                 return List.of(challenge(request));
             }
-            if (request.method() == StunMethod.ALLOCATE) {
+            if (StunMethod.ALLOCATE.equals(request.method())) {
                 // two seconds, so the client refreshes after one
                 return List.of(request.successResponse(List.of(new StunAttribute.XorRelayedAddress(relayed),
                         new StunAttribute.XorMappedAddress(relayed),
                         new StunAttribute.Lifetime(Duration.ofSeconds(2)))).encode(key(), StunIntegrity.HMAC_SHA1, true));
             }
-            if (request.method() == StunMethod.REFRESH) {
+            if (StunMethod.REFRESH.equals(request.method())) {
                 refreshes.add(request);
                 refreshSeen.set(true);
                 return List.of(staleNonce(request));

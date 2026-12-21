@@ -105,7 +105,7 @@ public final class MemoryTurnServer implements AutoCloseable {
         } catch (StunFormatException exception) {
             return;
         }
-        if (message.messageClass() == StunClass.INDICATION && message.method() == StunMethod.SEND) {
+        if (message.messageClass() == StunClass.INDICATION && StunMethod.SEND.equals(message.method())) {
             var allocation = allocations.get(client);
             var peer = message.attribute(StunAttribute.XorPeerAddress.class);
             var data = message.attribute(StunAttribute.Data.class);
@@ -118,10 +118,10 @@ public final class MemoryTurnServer implements AutoCloseable {
         if (message.messageClass() != StunClass.REQUEST) {
             return;
         }
-        var response = switch (message.method()) {
-            case BINDING -> message.successResponse(List.of(new StunAttribute.XorMappedAddress(client)));
-            case ALLOCATE -> allocate(client, message);
-            case REFRESH -> {
+        var response = switch (message.method().code()) {
+            case 0x001 /* Binding */ -> message.successResponse(List.of(new StunAttribute.XorMappedAddress(client)));
+            case 0x003 /* Allocate */ -> allocate(client, message);
+            case 0x004 /* Refresh */ -> {
                 var lifetime = message.attribute(StunAttribute.Lifetime.class).map(StunAttribute.Lifetime::lifetime);
                 if (lifetime.isPresent() && lifetime.get().isZero()) {
                     var removed = allocations.remove(client);
@@ -131,7 +131,7 @@ public final class MemoryTurnServer implements AutoCloseable {
                 }
                 yield message.successResponse(List.of(new StunAttribute.Lifetime(lifetime.orElse(Duration.ofMinutes(10)))));
             }
-            case CREATE_PERMISSION -> {
+            case 0x008 /* CreatePermission */ -> {
                 var allocation = allocations.get(client);
                 if (allocation == null) {
                     yield message.errorResponse(437, "Allocation Mismatch", List.of());
@@ -140,7 +140,7 @@ public final class MemoryTurnServer implements AutoCloseable {
                         .forEach(peer -> allocation.permissions.add(peer.address().getAddress()));
                 yield message.successResponse(List.of());
             }
-            case CHANNEL_BIND -> {
+            case 0x009 /* ChannelBind */ -> {
                 var allocation = allocations.get(client);
                 var channel = message.attribute(StunAttribute.ChannelNumber.class);
                 var peer = message.attribute(StunAttribute.XorPeerAddress.class);

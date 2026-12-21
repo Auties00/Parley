@@ -153,6 +153,9 @@ public final class FrameWriter implements AutoCloseable {
     /// Whether the writer thread has returned.
     private boolean finished;
 
+    /// The writer thread, which [#awaitTermination()] joins.
+    private final Thread writingThread;
+
     /// Why the writer failed, or `null`.
     private IOException failure;
 
@@ -188,7 +191,8 @@ public final class FrameWriter implements AutoCloseable {
         if (watchdog == null) {
             throw new IllegalStateException("the thread factory refused to create a thread");
         }
-        writerThread(thread, body, PLATFORM_WRITER).start();
+        this.writingThread = writerThread(thread, body, PLATFORM_WRITER);
+        writingThread.start();
         watchdog.start();
     }
 
@@ -350,6 +354,17 @@ public final class FrameWriter implements AutoCloseable {
             watch.signalAll();
         } finally {
             lock.unlock();
+        }
+    }
+
+    /// Waits for the writer thread to end, which it does once the writer is closed or failed, or ended the
+    /// connection's output. A closed writer's thread may still be in a write, which returns once the connection is
+    /// closed; the owner closes the connection first. Returns at once when called on the writer thread.
+    ///
+    /// @throws InterruptedException if the calling thread is interrupted while it waits
+    public void awaitTermination() throws InterruptedException {
+        if (writingThread != Thread.currentThread()) {
+            writingThread.join();
         }
     }
 

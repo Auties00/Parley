@@ -42,7 +42,7 @@ class TurnUnauthenticatedAllocateOrphanTest {
         private volatile boolean allocateAfterDeletion;
 
         List<ByteBuffer> answer(StunMessage request) {
-            if (request.method() == StunMethod.ALLOCATE) {
+            if (StunMethod.ALLOCATE.equals(request.method())) {
                 if (deletions > 0) {
                     allocateAfterDeletion = true;
                 }
@@ -63,7 +63,7 @@ class TurnUnauthenticatedAllocateOrphanTest {
                         new StunAttribute.XorRelayedAddress(new InetSocketAddress(InetAddress.ofLiteral("127.0.0.1"), 50000)),
                         new StunAttribute.Lifetime(Duration.ofMinutes(10)))).encode(true));
             }
-            if (request.method() == StunMethod.REFRESH) {
+            if (StunMethod.REFRESH.equals(request.method())) {
                 var lifetime = request.attribute(StunAttribute.Lifetime.class).map(StunAttribute.Lifetime::lifetime);
                 if (granted.get() == null) {
                     return List.of(request.errorResponse(437, "Allocation Mismatch", List.of()).encode(true));

@@ -32,11 +32,13 @@ import com.github.auties00.parley.stun.StunAttribute.XorMappedAddress;
 import com.github.auties00.parley.stun.StunAttribute;
 import com.github.auties00.parley.stun.StunClass;
 import com.github.auties00.parley.stun.StunClientTransactions;
+import com.github.auties00.parley.stun.StunDialect;
 import com.github.auties00.parley.stun.StunFormatException;
 import com.github.auties00.parley.stun.StunIntegrity;
 import com.github.auties00.parley.stun.StunKey;
 import com.github.auties00.parley.stun.StunMessage;
 import com.github.auties00.parley.stun.StunMethod;
+import com.github.auties00.parley.stun.StunPacketReceiver;
 import com.github.auties00.parley.stun.StunRetransmission;
 import com.github.auties00.parley.stun.StunServer;
 import com.github.auties00.parley.stun.StunTransactionId;
@@ -79,6 +81,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -154,6 +157,18 @@ import java.util.function.Predicate;
 /// pair of the highest-priority local and remote UDP candidates, the pair the controlling agent's rule names, without
 /// checks or consent freshness.
 ///
+/// # Other STUN on the checked paths
+///
+/// The agent reads STUN in [StunDialect#RFC8489] unless [Builder#stunDialect(StunDialect)] gives it another, whose
+/// attribute types it then accepts in checks and whose custom attributes it can send. It answers Binding requests and
+/// matches the responses to its own checks; every other STUN message from the remote address of a candidate pair (a
+/// request or indication of another method, any indication, a response to no check of the agent) goes to the
+/// [Builder#stunReceiver(StunPacketReceiver)], or is dropped without one. An [IceCheckCustomizer]
+/// ([Builder#checkCustomizer(IceCheckCustomizer)]) adds attributes to the checks the agent sends and answers, and
+/// may refuse authentic checks. These extension points never stop the agent: a message a codec of the dialect fails
+/// to decode is dropped, a check or answer whose customizer attributes cannot be encoded goes out without them, and
+/// a receiver or customizer that throws is logged.
+///
 /// # Untrusted input
 ///
 /// Remote candidates come from signaling and peer-reflexive ones from connectivity checks: at most
@@ -227,6 +242,11 @@ import java.util.function.Predicate;
 /// resolution of each `.local` name and ICE-TCP connects. Every public method is safe for concurrent use and returns without waiting on the network, except
 /// [#awaitConnected(Duration)] and [#send(ByteBuffer)]; over a TCP pair even [#send(ByteBuffer)] only queues the
 /// datagram for the writer, so a peer that stops reading never blocks a sender or the timer.
+///
+/// [#close()] waits for the receivers' calls in progress, for its TURN allocations to be deleted, and, at most one
+/// second for them all, for the timer, the readers of the host UDP sockets and the event listener's call in progress;
+/// an interrupt ends that last wait at once. A listener still busy after it takes the remaining events on its own, so
+/// a close must not be called while holding something the listener needs, such as a lock the listener takes.
 ///
 /// @implNote This implementation keeps checking the pairs of the checklist after a pair is nominated, where RFC 8445
 /// section 8.1.2 removes the ones not yet checked, and nominates a fallback pair after the nominated one lost
@@ -302,6 +322,16 @@ public final class IceAgent implements IceTransport {
 
     /// The longest pause before an accept that failed is retried.
     private static final Duration ACCEPT_RETRY_MAX = Duration.ofSeconds(1);
+
+    /// The longest [#close()] waits, all together, for the timer thread, the readers of the host UDP sockets and the
+    /// event listener's call in progress to end: one second, the time a TURN client of the agent gets to delete its
+    /// allocation, since a listener that blocks, or waits for something the closer holds, must not hold the close up
+    /// for good.
+    static final Duration CLOSE_THREAD_WAIT = Duration.ofSeconds(1);
+
+    /// How long a reader waiting for [#receiveLock] waits between two looks at [#deliveriesStopped], so a reader
+    /// queued behind a receiver that closes the agent gives up its datagram soon after the close starts.
+    private static final long RECEIVE_LOCK_POLL_NANOS = 10_000_000L;
 
     /// The failed receives in a row after which a host UDP socket is given up, about four seconds of retries.
     static final int MAX_READ_FAILURES = 8;
@@ -525,6 +555,10 @@ public final class IceAgent implements IceTransport {
     /// so their deleting Refresh ends with the agent; guarded by [#lock].
     private final Set<Thread> releaserThreads = new HashSet<>();
 
+    /// The readers of the host UDP sockets, each added as it starts and removed as it ends, which [#close()] interrupts
+    /// once it closed their sockets and waits for; guarded by [#lock].
+    private final Set<Thread> hostReaders = new HashSet<>();
+
     /// The TURN clients [#releaseResource(AutoCloseable)] took out of [#resources] and is still closing, waited for by
     /// [#close()]; guarded by [#lock].
     private int closingReleases;
@@ -648,6 +682,15 @@ public final class IceAgent implements IceTransport {
     /// The classifier that decides which first bytes are tried as STUN.
     private final PacketClassifier classifier;
 
+    /// The dialect STUN on the candidates is read and checks are written in.
+    private final StunDialect stunDialect;
+
+    /// The receiver of the STUN messages the agent does not handle, or `null` to drop them.
+    private final StunPacketReceiver stunReceiver;
+
+    /// What the agent adds to its checks and which authentic checks it answers.
+    private final IceCheckCustomizer checkCustomizer;
+
     /// Whether [#close()] stopped the delivery of application datagrams; set before it waits on
     /// [#startingDeliveries], so a delivery that counts itself after that wait sees it.
     private volatile boolean deliveriesStopped;
@@ -656,10 +699,12 @@ public final class IceAgent implements IceTransport {
     /// waits to drop to those of its own thread, so no receiver call starts after it returns.
     private final AtomicInteger startingDeliveries = new AtomicInteger();
 
-    /// Held for each receiver call, so the readers of every socket, TCP link and TURN allocation call the receiver one
-    /// packet at a time, as the [PacketReceiver] contract requires; never taken by [#close()], so a receiver that
-    /// closes the agent does not wait for itself.
-    private final Object receiveLock = new Object();
+    /// Held for each call of the packet receiver and of the STUN receiver, so the readers of every socket, TCP link
+    /// and TURN allocation call them one packet at a time, as the [PacketReceiver] and [StunPacketReceiver]
+    /// contracts require; never taken by [#close()], so a receiver that closes the agent does not wait for itself. A
+    /// reader waiting for it gives up its datagram once [#deliveriesStopped] is set (see [#acquireReceiveLock()]), so
+    /// a close made by a receiver, which holds it, can wait for the other readers to end.
+    private final ReentrantLock receiveLock = new ReentrantLock();
 
     /// The deliveries of each thread counted in [#startingDeliveries], so a receiver that closes the agent does not
     /// wait for its own call; one element, allocated once per thread.
@@ -687,8 +732,16 @@ public final class IceAgent implements IceTransport {
     /// The STUN transactions of server-reflexive gathering.
     private final StunClientTransactions gatherTransactions;
 
+    /// The server-reflexive gathering requests in flight, so a host socket of an agent with a STUN dialect of its own
+    /// reads a STUN response in [StunDialect#RFC8489] only while one may answer it.
+    private final AtomicInteger gatherRequests = new AtomicInteger();
+
     /// The events waiting for the dispatcher.
     private final LinkedBlockingQueue<Optional<IceEvent>> events = new LinkedBlockingQueue<>();
+
+    /// The thread that delivers [#events], which [#close()] waits for; `null` only while a failed constructor closes
+    /// the agent.
+    private final Thread dispatcher;
 
     /// The sockets, listeners, connections and TURN clients to close; guarded by [#lock].
     private final List<AutoCloseable> resources = new ArrayList<>();
@@ -740,6 +793,9 @@ public final class IceAgent implements IceTransport {
         this.listener = builder.listener;
         this.receiver = builder.receiver;
         this.classifier = builder.classifier;
+        this.stunDialect = builder.stunDialect;
+        this.stunReceiver = builder.stunReceiver;
+        this.checkCustomizer = builder.checkCustomizer;
         this.timers = timersOf(builder.timers, builder.consent);
         this.externalLiveness = builder.consent instanceof ConsentPolicy.External external
                 ? external.lastAuthenticNanos() : null;
@@ -763,6 +819,7 @@ public final class IceAgent implements IceTransport {
             if (dispatcher == null) {
                 throw new IllegalStateException("the thread factory refused the ICE event dispatcher thread");
             }
+            this.dispatcher = dispatcher;
             dispatcher.start();
             if (builder.candidatePoolSize > 0) {
                 lock.lock();
@@ -1509,10 +1566,18 @@ public final class IceAgent implements IceTransport {
     /// over TCP as it does over UDP: after the close returns, the datagrams still queued on it are written, its output
     /// ends, and it is closed once the peer ends its side, or at most five seconds after the close, reading and
     /// discarding what the peer still sends meanwhile, since closing it over unread bytes would reset it and make the
-    /// peer discard the goodbye. The close waits for the receiver calls in progress on other threads to return, so no
-    /// receiver call starts after it returns; a receiver that closes the agent does not wait for its own call. A
-    /// caller whose thread is interrupted gets the same waits, and its interrupt status is set again on return.
-    /// Calling it again has no effect.
+    /// peer discard the goodbye. The close waits for the calls of the packet receiver and of the STUN receiver in
+    /// progress on other threads to return, so no receiver call starts after it returns. It then waits, at most one
+    /// second for them all, for the timer thread and the readers of the host UDP sockets to end and, unless it runs on
+    /// the event listener's thread, for the listener to take the events raised before the close, the change to
+    /// [IceTransportState#CLOSED] among them; a listener still busy when that wait ends takes the rest of them on its
+    /// own after the close returned. A close must therefore not be called while holding something the listener needs,
+    /// such as a lock the listener takes: the close would wait the whole second for it. A receiver that closes the
+    /// agent waits neither for its own call nor for the TURN allocations and the agent's threads, whose readers may be
+    /// waiting for that call to return: they end in the background once it does. A caller whose thread is
+    /// interrupted, before or during the close, still waits for the TURN allocations to be deleted, since cutting that
+    /// wait short could leave an allocation on its server, but the interrupt ends the wait for the agent's threads at
+    /// once; its interrupt status is set again on return. Calling it again has no effect.
     @Override
     public void close() {
         List<AutoCloseable> toClose;
@@ -1521,6 +1586,7 @@ public final class IceAgent implements IceTransport {
         List<Thread> gathering;
         List<Thread> connectors;
         List<Thread> releasers;
+        List<Thread> readers;
         var credentials = new ArrayList<IceParameters>(2);
         var remoteKeys = new ArrayList<StunKey>(2);
         lock.lock();
@@ -1556,6 +1622,7 @@ public final class IceAgent implements IceTransport {
             connectorThreads.clear();
             releasers = List.copyOf(releaserThreads);
             releaserThreads.clear();
+            readers = List.copyOf(hostReaders);
         } finally {
             lock.unlock();
         }
@@ -1594,7 +1661,9 @@ public final class IceAgent implements IceTransport {
                         closers.add(logContext.start(runtime.threads(ParleyThreadRole.SHORT_LIVED),
                                 () -> closeResource(resource)));
                     } catch (IllegalStateException refused) {
-                        // A refused closer closes its client here, one timeout later at worst
+                        // A refused closer closes its client here, one timeout later at worst; the client waits for
+                        // its readers, which give up a datagram waiting for the receive lock now that deliveries
+                        // stopped, so a receiver that closes the agent, holding that lock, does not wait for itself
                         closeResource(resource);
                     }
                 }
@@ -1623,37 +1692,24 @@ public final class IceAgent implements IceTransport {
             if (!lingering.isEmpty()) {
                 closeAfterLinger(lingering);
             }
-            // a TURN client an ICE restart or a gathering task took out of the resources is closed by the thread that
-            // took it, which may still wait for the server to delete its allocation
-            var joined = new ArrayList<Thread>(closers);
-            joined.addAll(releasers);
-            joined.remove(Thread.currentThread());
-            for (var thread : joined) {
-                while (true) {
-                    try {
-                        thread.join();
-                        break;
-                    } catch (InterruptedException exception) {
-                        interrupted = true;
-                    }
+            // their sockets are closed, so the receive each reader returns to fails; the interrupt ends the pause a
+            // reader may be taking after an earlier failed receive
+            for (var reader : readers) {
+                if (reader != Thread.currentThread()) {
+                    reader.interrupt();
                 }
             }
-            lock.lock();
-            try {
-                while (closingReleases > 0) {
-                    try {
-                        releasesClosed.await();
-                    } catch (InterruptedException exception) {
-                        interrupted = true;
-                    }
+            // a TURN client waits for its reader, which may wait for the receive lock a receiver that closes the agent
+            // holds until it returns, so such a close leaves the TURN clients to end in the background
+            if (own > 0) {
+                try {
+                    logContext.start(runtime.threads(ParleyThreadRole.SHORT_LIVED),
+                            () -> awaitTurnClients(closers, releasers, gathering));
+                } catch (IllegalStateException refused) {
+                    // The gathering threads end on their own once their exchanges fail on the closed agent
                 }
-            } finally {
-                lock.unlock();
-            }
-            for (var thread : gathering) {
-                if (thread != Thread.currentThread()) {
-                    thread.interrupt();
-                }
+            } else {
+                interrupted |= awaitTurnClients(closers, releasers, gathering);
             }
             if (closingResponder != null) {
                 closingResponder.close();
@@ -1668,10 +1724,95 @@ public final class IceAgent implements IceTransport {
             keys.values().forEach(StunKey::forget);
             keys.clear();
             events.add(Optional.empty());
+            // a close from a receiver does not wait, as for the TURN clients, and an interrupted one ends the wait at
+            // once; a listener still busy after it takes the events queued before the close on its own
+            if (own == 0 && !interrupted) {
+                interrupted = awaitAgentThreads(readers);
+            }
         } finally {
             if (interrupted) {
                 Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    /// Waits for the TURN clients a close is closing to end, then interrupts the gathering threads, which an interrupt
+    /// would have stopped from deleting an allocation the server grants while its client closes.
+    ///
+    /// A TURN client an ICE restart or a gathering task took out of the resources is closed by the thread that took
+    /// it, which may still wait for the server to delete its allocation.
+    ///
+    /// @param closers   the threads closing the clients of the resources
+    /// @param releasers the threads releasing the allocations of earlier gatherings
+    /// @param gathering the gathering threads
+    /// @return whether the calling thread was interrupted while it waited, its interrupt status then being clear
+    private boolean awaitTurnClients(List<Thread> closers, List<Thread> releasers, List<Thread> gathering) {
+        var interrupted = false;
+        var joined = new ArrayList<Thread>(closers);
+        joined.addAll(releasers);
+        joined.remove(Thread.currentThread());
+        for (var thread : joined) {
+            while (true) {
+                try {
+                    thread.join();
+                    break;
+                } catch (InterruptedException exception) {
+                    interrupted = true;
+                }
+            }
+        }
+        lock.lock();
+        try {
+            while (closingReleases > 0) {
+                try {
+                    releasesClosed.await();
+                } catch (InterruptedException exception) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+        for (var thread : gathering) {
+            if (thread != Thread.currentThread()) {
+                thread.interrupt();
+            }
+        }
+        return interrupted;
+    }
+
+    /// Waits, at most [#CLOSE_THREAD_WAIT] for them all, for the timer thread, the readers of the host UDP sockets and
+    /// the dispatcher to end, except the calling thread; an interrupt ends the wait at once.
+    ///
+    /// @param readers the readers of the host UDP sockets the close closed
+    /// @return whether the calling thread was interrupted while it waited, its interrupt status then being clear
+    private boolean awaitAgentThreads(List<Thread> readers) {
+        var deadline = System.nanoTime() + CLOSE_THREAD_WAIT.toNanos();
+        var current = Thread.currentThread();
+        try {
+            scheduler.awaitTermination(deadline);
+            for (var reader : readers) {
+                if (reader != current) {
+                    joinUntil(reader, deadline);
+                }
+            }
+            var dispatching = dispatcher;
+            if (dispatching != null && dispatching != current) {
+                joinUntil(dispatching, deadline);
+            }
+            return false;
+        } catch (InterruptedException exception) {
+            return true;
+        }
+    }
+
+    /// Waits for `thread` to end, at most until `deadline`, a value of [System#nanoTime()].
+    ///
+    /// @throws InterruptedException if the calling thread is interrupted while it waits
+    static void joinUntil(Thread thread, long deadline) throws InterruptedException {
+        var left = deadline - System.nanoTime();
+        if (left > 0) {
+            thread.join(Duration.ofNanos(left));
         }
     }
 
@@ -1907,7 +2048,18 @@ public final class IceAgent implements IceTransport {
                         foundation("host", address, "udp"));
                 // the reader exists before the candidate is announced, so a refused thread leaves no candidate that
                 // never receives
-                var reader = newThreadOrNull(ParleyThreadRole.READER, () -> readUdp(host, endpoint));
+                var reader = newThreadOrNull(ParleyThreadRole.READER, () -> {
+                    try {
+                        readUdp(host, endpoint);
+                    } finally {
+                        lock.lock();
+                        try {
+                            hostReaders.remove(Thread.currentThread());
+                        } finally {
+                            lock.unlock();
+                        }
+                    }
+                });
                 if (reader == null) {
                     closeResource(endpoint);
                     continue;
@@ -1927,8 +2079,19 @@ public final class IceAgent implements IceTransport {
                 }
                 addLocal(host, signaledHost(host));
                 addAnnounced(host);
+                // started under the lock, and only while the agent is open, so a close waits for every reader it
+                // started and none starts after it
+                lock.lock();
+                try {
+                    if (closed) {
+                        return false;
+                    }
+                    hostReaders.add(reader);
+                    reader.start();
+                } finally {
+                    lock.unlock();
+                }
                 udpBases.add(host);
-                reader.start();
             } catch (IOException exception) {
                 // on a mux the failure is another agent holding this agent's username fragment, which loses the
                 // candidate on the shared port: worth a warning, where a failed bind of an own socket is not
@@ -2238,8 +2401,14 @@ public final class IceAgent implements IceTransport {
             var request = StunMessage.request(StunMethod.BINDING, List.of());
             var encoded = request.encode(true);
             var schedule = timers.checkRetransmission().truncatedTo(remainingGatherTime(start));
-            var response = gatherTransactions.execute(request, () -> path.endpoint().send(encoded.duplicate(), target),
-                    schedule, _ -> true).message();
+            StunMessage response;
+            gatherRequests.incrementAndGet();
+            try {
+                response = gatherTransactions.execute(request, _ -> path.endpoint().send(encoded.duplicate(), target),
+                        schedule, _ -> true).message();
+            } finally {
+                gatherRequests.decrementAndGet();
+            }
             var mapped = response.attribute(XorMappedAddress.class).map(XorMappedAddress::address)
                     .or(() -> response.attribute(StunAttribute.MappedAddress.class).map(StunAttribute.MappedAddress::address));
             if (response.messageClass() != StunClass.SUCCESS_RESPONSE || mapped.isEmpty()) {
@@ -2580,7 +2749,8 @@ public final class IceAgent implements IceTransport {
         StunMessage response;
         do {
             response = readStunMessage(connection);
-        } while (!response.transactionId().equals(request.transactionId()) || !response.messageClass().isResponse());
+        } while (!response.transactionId().equals(request.transactionId()) || !response.messageClass().isResponse()
+                || !StunMethod.BINDING.equals(response.method()));
         var answer = response;
         var unknown = answer.unknownComprehensionRequired();
         if (!unknown.isEmpty()) {
@@ -3907,8 +4077,10 @@ public final class IceAgent implements IceTransport {
         if (useCandidate) {
             attributes.add(new UseCandidate());
         }
-        var request = StunMessage.request(StunMethod.BINDING, attributes);
-        var encoded = request.encode(credentialsRemote.key(), StunIntegrity.HMAC_SHA1, true);
+        var request = StunMessage.request(StunMethod.BINDING, attributes).withDialect(stunDialect);
+        var encoded = checkCustomizer == IceCheckCustomizer.NONE
+                ? request.encode(credentialsRemote.key(), StunIntegrity.HMAC_SHA1, true)
+                : customizedCheck(request, pair, useCandidate, credentialsRemote.key());
         var reliable = pair.local.protocol == IceProtocol.TCP;
         var check = new Check(request.transactionId(), pair, encoded, useCandidate, consent, role, reliable);
         checks.put(check.id, check);
@@ -4345,45 +4517,49 @@ public final class IceAgent implements IceTransport {
 
     /// Handles one datagram that arrived on a local candidate: STUN goes to the agent, anything else from a known
     /// remote address to the receiver. A datagram is STUN when its first byte classifies as
-    /// [PacketClassifier#STUN] and it parses as a STUN message.
+    /// [PacketClassifier#STUN] and it parses as a STUN message of the agent's dialect; the STUN the agent does not
+    /// handle goes to the STUN receiver, and a message the dialect fails to decode is dropped.
     private void onPacket(LocalCandidate local, TcpLink link, ByteBuffer packet, InetSocketAddress source, long arrival) {
-        if (classifier.classify(packet) == PacketClassifier.STUN && StunMessage.isStun(packet)) {
+        var stun = classifier.classify(packet) == PacketClassifier.STUN;
+        if (stun && stunDialect != StunDialect.RFC8489 && link == null && gatherResponse(local, packet)) {
+            return;
+        }
+        if (stun && StunMessage.isStun(packet, stunDialect)) {
             StunMessage message;
             try {
-                message = StunMessage.decode(packet);
+                message = StunMessage.decode(packet, stunDialect);
             } catch (StunFormatException exception) {
                 return;
-            }
-            if (message.method() != StunMethod.BINDING) {
+            } catch (RuntimeException exception) {
+                // a codec of the dialect that breaks its contract on input any peer can send
+                if (LOGGER.isLoggable(Level.WARNING)) {
+                    LOGGER.log(Level.WARNING, "a codec of the ICE agent's STUN dialect failed; the message is dropped",
+                            exception);
+                }
                 return;
             }
-            if (link == null && local.path instanceof UdpPath && gatherTransactions.complete(message)) {
+            if (!StunMethod.BINDING.equals(message.method()) || message.messageClass() == StunClass.INDICATION) {
+                deliverStun(local, link, message, source, arrival);
                 return;
             }
+            if (stunDialect == StunDialect.RFC8489 && link == null && local.path instanceof UdpPath
+                    && gatherTransactions.complete(message)) {
+                return;
+            }
+            var handled = true;
             switch (message.messageClass()) {
                 case REQUEST -> handleRequest(local, link, message, source, arrival);
-                case SUCCESS_RESPONSE, ERROR_RESPONSE -> handleResponse(local, link, message, source, arrival);
+                case SUCCESS_RESPONSE, ERROR_RESPONSE -> handled = handleResponse(local, link, message, source, arrival);
                 case INDICATION -> {
                 }
             }
             drainOutgoing();
+            if (!handled) {
+                deliverStun(local, link, message, source, arrival);
+            }
             return;
         }
-        CheckPair pair;
-        var version = routesVersion.get();
-        var cached = lastRoute;
-        if (cached != null && cached.version() == version && cached.local() == local
-                && cached.remote().equals(source)) {
-            pair = cached.pair();
-        } else {
-            pair = routes.get(new PairKey(local, source));
-            if (pair != null) {
-                lastRoute = new CachedRoute(local, source, pair, version);
-            }
-        }
-        if (pair == null && link != null) {
-            pair = findByLink(link);
-        }
+        var pair = routeOf(local, link, source);
         if (pair == null) {
             return;
         }
@@ -4391,8 +4567,12 @@ public final class IceAgent implements IceTransport {
         pair.bytesReceived.addAndGet(packet.remaining());
         pair.lastPacketReceivedNanos = arrival;
         // the delivery counts itself under the lock, so a reader waiting for the lock behind a receiver that closes the
-        // agent is not counted and does not hold that close up, and it reads the stop flag only once it holds the lock
-        synchronized (receiveLock) {
+        // agent is not counted and does not hold that close up, and it reads the stop flag only once it holds the lock;
+        // one still waiting when the close starts gives its datagram up
+        if (!acquireReceiveLock()) {
+            return;
+        }
+        try {
             startingDeliveries.incrementAndGet();
             var deliveries = threadDeliveries.get();
             deliveries[0]++;
@@ -4412,6 +4592,115 @@ public final class IceAgent implements IceTransport {
                 // every caller is a reader thread of the library, which nothing interrupts, so an interrupt status is
                 // one the receiver left set, which would otherwise fail the reader's next read of its socket
                 Thread.interrupted();
+            }
+        } finally {
+            receiveLock.unlock();
+        }
+    }
+
+    /// {@return the pair whose remote address `source` is on `local`, or that owns `link`, or `null` when none
+    /// does}
+    private CheckPair routeOf(LocalCandidate local, TcpLink link, InetSocketAddress source) {
+        CheckPair pair;
+        var version = routesVersion.get();
+        var cached = lastRoute;
+        if (cached != null && cached.version() == version && cached.local() == local
+                && cached.remote().equals(source)) {
+            pair = cached.pair();
+        } else {
+            pair = routes.get(new PairKey(local, source));
+            if (pair != null) {
+                lastRoute = new CachedRoute(local, source, pair, version);
+            }
+        }
+        if (pair == null && link != null) {
+            pair = findByLink(link);
+        }
+        return pair;
+    }
+
+    /// {@return whether a datagram on a host socket is a STUN server's response to a gathering request, which it then
+    /// completes}
+    ///
+    /// Gathering speaks [StunDialect#RFC8489] whatever the agent's dialect, so while a request is in flight a response
+    /// is read in that dialect before the agent's: the server's magic cookie may fail a dialect that requires another,
+    /// and a codec of the dialect may replace the `XOR-MAPPED-ADDRESS` the candidate comes from.
+    private boolean gatherResponse(LocalCandidate local, ByteBuffer packet) {
+        // the low bit of the first byte is the C1 bit of the type, set in both response classes
+        if (gatherRequests.get() == 0 || !(local.path instanceof UdpPath) || !StunMessage.isStun(packet)
+                || (packet.get(packet.position()) & 0x01) == 0) {
+            return false;
+        }
+        try {
+            return gatherTransactions.complete(StunMessage.decode(packet));
+        } catch (StunFormatException exception) {
+            return false;
+        }
+    }
+
+    /// Hands a STUN message the agent does not handle to the STUN receiver, when it came from the remote address of a
+    /// candidate pair; any other is dropped. The call is serialized with the packet receiver's and counted like them,
+    /// so [#close()] waits for it.
+    private void deliverStun(LocalCandidate local, TcpLink link, StunMessage message, InetSocketAddress source,
+                             long arrival) {
+        if (stunReceiver == null || routeOf(local, link, source) == null) {
+            return;
+        }
+        // counted and checked under the lock, as the packet receiver's calls are
+        if (!acquireReceiveLock()) {
+            return;
+        }
+        try {
+            startingDeliveries.incrementAndGet();
+            var deliveries = threadDeliveries.get();
+            deliveries[0]++;
+            try {
+                if (deliveriesStopped) {
+                    return;
+                }
+                stunReceiver.receive(message, source, arrival);
+            } catch (RuntimeException exception) {
+                if (LOGGER.isLoggable(Level.WARNING)) {
+                    LOGGER.log(Level.WARNING, "the ICE STUN receiver failed", exception);
+                }
+            } finally {
+                deliveries[0]--;
+                startingDeliveries.decrementAndGet();
+                // as for the packet receiver: an interrupt status the receiver left set would fail the reader's next
+                // read
+                Thread.interrupted();
+            }
+        } finally {
+            receiveLock.unlock();
+        }
+    }
+
+    /// Takes [#receiveLock] for a delivery, giving up once [#deliveriesStopped] is set while the lock is held by
+    /// another delivery: a receiver that closes the agent holds it until it returns, and its close may wait for this
+    /// reader, a TURN client's close among them.
+    ///
+    /// @return whether the caller now holds the lock
+    private boolean acquireReceiveLock() {
+        if (receiveLock.tryLock()) {
+            return true;
+        }
+        var interrupted = false;
+        try {
+            while (!deliveriesStopped) {
+                try {
+                    if (receiveLock.tryLock(RECEIVE_LOCK_POLL_NANOS, TimeUnit.NANOSECONDS)) {
+                        return true;
+                    }
+                } catch (InterruptedException exception) {
+                    // an interrupt is for the reader's loop to handle: the wait goes on, and the status is set again
+                    // after it
+                    interrupted = true;
+                }
+            }
+            return false;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
             }
         }
     }
@@ -4458,6 +4747,9 @@ public final class IceAgent implements IceTransport {
                 respondError(local, link, source, request, ErrorCode.UNAUTHENTICATED, "Unauthenticated", null);
                 return;
             }
+            if (checkCustomizer != IceCheckCustomizer.NONE && !acceptRequest(request, source)) {
+                return;
+            }
             var verdict = answeredRequests.classify(request.transactionId(), local, source, arrival);
             if (verdict == RequestReplayCache.Verdict.REPLAY) {
                 replayedRequests++;
@@ -4501,10 +4793,7 @@ public final class IceAgent implements IceTransport {
                     }
                 }
             }
-            var response = request.successResponse(List.of(new XorMappedAddress(source)));
-            // RFC 8489 section 9.1.4: the response is signed with the mechanism the request used, so a peer that
-            // signs with MESSAGE-INTEGRITY-SHA256 alone gets a response it does not discard as a downgrade
-            outgoing.add(new Outgoing(local, link, source, response.encode(keyOf(matched), request.integrity().orElseThrow(), true)));
+            outgoing.add(new Outgoing(local, link, source, successResponse(request, source, keyOf(matched))));
             if (matched != localParameters) {
                 if (retained != null && retained.local == local && retained.remoteAddress.equals(source)) {
                     retained.requestsReceived++;
@@ -4629,6 +4918,71 @@ public final class IceAgent implements IceTransport {
         return Optional.of(remoteParameters.usernameFragment());
     }
 
+    /// {@return a check request encoded and signed with `key`, with the customizer's attributes after the agent's}
+    ///
+    /// A customizer that throws, or returns attributes the agent's dialect cannot encode (a custom attribute without
+    /// a codec, a codec that fails), leaves the check without its attributes. The caller holds [#lock].
+    private ByteBuffer customizedCheck(StunMessage request, CheckPair pair, boolean useCandidate, StunKey key) {
+        try {
+            var extra = checkCustomizer.requestAttributes(pair.toPublic(), useCandidate);
+            if (!extra.isEmpty()) {
+                var attributes = new ArrayList<StunAttribute>(request.attributes().size() + extra.size());
+                attributes.addAll(request.attributes());
+                attributes.addAll(extra);
+                return StunMessage.request(StunMethod.BINDING, request.transactionId(), attributes)
+                        .withDialect(stunDialect)
+                        .encode(key, StunIntegrity.HMAC_SHA1, true);
+            }
+        } catch (RuntimeException exception) {
+            if (LOGGER.isLoggable(Level.WARNING)) {
+                LOGGER.log(Level.WARNING, "the ICE check customizer failed, or returned attributes the agent's STUN "
+                        + "dialect cannot encode; the check carries none of its attributes", exception);
+            }
+        }
+        return request.encode(key, StunIntegrity.HMAC_SHA1, true);
+    }
+
+    /// {@return the customizer's verdict on an authentic request, `false` when it throws}; the caller holds [#lock]
+    private boolean acceptRequest(StunMessage request, InetSocketAddress source) {
+        try {
+            return checkCustomizer.acceptRequest(request, source);
+        } catch (RuntimeException exception) {
+            if (LOGGER.isLoggable(Level.WARNING)) {
+                LOGGER.log(Level.WARNING, "the ICE check customizer failed; the request is dropped", exception);
+            }
+            return false;
+        }
+    }
+
+    /// {@return the success response to an authentic request, encoded and signed with `key`: `XOR-MAPPED-ADDRESS`,
+    /// then the customizer's attributes}
+    ///
+    /// The response is signed with the mechanism the request used (RFC 8489 section 9.1.4), so a peer that signs
+    /// with `MESSAGE-INTEGRITY-SHA256` alone gets a response it does not discard as a downgrade. A customizer that
+    /// throws, or returns attributes the agent's dialect cannot encode, leaves the response without its attributes.
+    /// The caller holds [#lock].
+    private ByteBuffer successResponse(StunMessage request, InetSocketAddress source, StunKey key) {
+        var integrity = request.integrity().orElseThrow();
+        var mapped = new XorMappedAddress(source);
+        if (checkCustomizer != IceCheckCustomizer.NONE) {
+            try {
+                var extra = checkCustomizer.responseAttributes(request, source);
+                if (!extra.isEmpty()) {
+                    var attributes = new ArrayList<StunAttribute>(1 + extra.size());
+                    attributes.add(mapped);
+                    attributes.addAll(extra);
+                    return request.successResponse(attributes).encode(key, integrity, true);
+                }
+            } catch (RuntimeException exception) {
+                if (LOGGER.isLoggable(Level.WARNING)) {
+                    LOGGER.log(Level.WARNING, "the ICE check customizer failed, or returned attributes the agent's "
+                            + "STUN dialect cannot encode; the response carries none of its attributes", exception);
+                }
+            }
+        }
+        return request.successResponse(List.of(mapped)).encode(key, integrity, true);
+    }
+
     /// Queues an error response to a request, signed when the request's credentials are known with the integrity
     /// mechanism the request used (RFC 8489 section 9.1.4); the caller holds [#lock].
     private void respondError(LocalCandidate local, TcpLink link, InetSocketAddress source, StunMessage request, int code,
@@ -4656,18 +5010,19 @@ public final class IceAgent implements IceTransport {
     ///
     /// @param local the local candidate the response arrived on
     /// @param link  the TCP connection it arrived on, or `null` over UDP
-    private void handleResponse(LocalCandidate local, TcpLink link, StunMessage response, InetSocketAddress source,
-                                long arrival) {
+    /// @return whether the response answers one of the agent's checks, so it is the agent's whatever it did with it
+    private boolean handleResponse(LocalCandidate local, TcpLink link, StunMessage response, InetSocketAddress source,
+                                   long arrival) {
         lock.lock();
         try {
             var check = checks.get(response.transactionId());
             if (check == null || closed) {
-                return;
+                return check != null;
             }
             var pair = check.pair;
             var credentials = pair == retained && retainedRemote != null ? retainedRemote : remoteParameters;
             if (credentials == null || !response.verifyIntegrity(credentials.key())) {
-                return;
+                return true;
             }
             checks.remove(check.id);
             check.cancel();
@@ -4681,7 +5036,7 @@ public final class IceAgent implements IceTransport {
                     }
                     updateState();
                 }
-                return;
+                return true;
             }
             pair.responsesReceived++;
             // timed from the first transmission: a retransmission shares the transaction id, so the response may
@@ -4699,7 +5054,7 @@ public final class IceAgent implements IceTransport {
                     }
                     updateState();
                 }
-                return;
+                return true;
             }
             if (!confirmRoute(local, source)) {
                 refuseMuxRoute(source);
@@ -4712,11 +5067,11 @@ public final class IceAgent implements IceTransport {
                     }
                     updateState();
                 }
-                return;
+                return true;
             }
             if (check.consent) {
                 if (pair.consentExpired) {
-                    return;
+                    return true;
                 }
                 if (response.messageClass() == StunClass.SUCCESS_RESPONSE) {
                     pair.lastConsentNanos = arrival;
@@ -4730,7 +5085,7 @@ public final class IceAgent implements IceTransport {
                     // an authenticated 403 revokes consent at once (RFC 7675 section 5.2)
                     expireConsent(pair);
                 }
-                return;
+                return true;
             }
             if (pair.inFlight == check) {
                 pair.inFlight = null;
@@ -4746,7 +5101,7 @@ public final class IceAgent implements IceTransport {
                     setPairState(pair, IceCandidatePairState.WAITING);
                     triggered.add(pair);
                     ensureTicking();
-                    return;
+                    return true;
                 }
                 setPairState(pair, IceCandidatePairState.FAILED);
                 if (nominating == pair) {
@@ -4754,7 +5109,7 @@ public final class IceAgent implements IceTransport {
                     scheduleNomination();
                 }
                 updateState();
-                return;
+                return true;
             }
             var mapped = response.attribute(XorMappedAddress.class).map(XorMappedAddress::address);
             if (mapped.isPresent() && !pair.local.base.equals(mapped.get()) && pair.local.protocol == IceProtocol.UDP
@@ -4799,6 +5154,7 @@ public final class IceAgent implements IceTransport {
             updateSelection();
             updateState();
             ensureTicking();
+            return true;
         } finally {
             lock.unlock();
         }
@@ -5260,7 +5616,7 @@ public final class IceAgent implements IceTransport {
             return;
         }
         pair.lastKeepaliveNanos = now;
-        var indication = StunMessage.indication(StunMethod.BINDING, List.of()).encode(true);
+        var indication = StunMessage.indication(StunMethod.BINDING, List.of()).withDialect(stunDialect).encode(true);
         outgoing.add(new Outgoing(pair.local, pair.link, pair.remoteAddress, indication));
     }
 
@@ -6148,6 +6504,15 @@ public final class IceAgent implements IceTransport {
         /// The classifier that decides which first bytes are tried as STUN.
         private PacketClassifier classifier = PacketClassifier.RFC7983;
 
+        /// The dialect STUN is read and written in.
+        private StunDialect stunDialect = StunDialect.RFC8489;
+
+        /// The receiver of the STUN the agent does not handle, or `null` for none.
+        private StunPacketReceiver stunReceiver;
+
+        /// The check customizer.
+        private IceCheckCustomizer checkCustomizer = IceCheckCustomizer.NONE;
+
         /// Whether TCP candidates are gathered.
         private boolean tcpCandidates = true;
 
@@ -6312,7 +6677,10 @@ public final class IceAgent implements IceTransport {
         /// Sets the listener of events, called serially, in order, on one thread of the stack.
         ///
         /// The listener may block: the events after it wait for it, in an unbounded queue, and nothing else does;
-        /// checks, consent and the packet paths run on threads of their own.
+        /// checks, consent and the packet paths run on threads of their own. [IceAgent#close()] waits at most one
+        /// second for the call in progress and the events queued before the close; a listener still busy then takes
+        /// the rest after the close returned. So a close must not be called while holding something the listener
+        /// needs, such as a lock the listener takes, or it waits that whole second.
         ///
         /// @param listener the listener
         /// @return this builder
@@ -6342,6 +6710,61 @@ public final class IceAgent implements IceTransport {
         /// @spec https://www.rfc-editor.org/rfc/rfc7983.html RFC 7983: Multiplexing Scheme Updates for Secure Real-time Transport Protocol (SRTP) Extension for Datagram Transport Layer Security (DTLS)
         public Builder classifier(PacketClassifier classifier) {
             this.classifier = Objects.requireNonNull(classifier, "classifier cannot be null");
+            return this;
+        }
+
+        /// Sets the dialect the agent reads the STUN on its candidates in and writes its checks in;
+        /// [StunDialect#RFC8489] by default.
+        ///
+        /// A dialect that declares the attribute types a peer adds to its checks makes the agent answer them instead
+        /// of refusing them with a 420 (Unknown Attribute) error, and accept the responses that carry them instead of
+        /// failing the check; its codecs encode the custom attributes an [IceCheckCustomizer] adds, and decode the
+        /// messages the [STUN receiver][#stunReceiver(StunPacketReceiver)] gets. A dialect that gives a type Parley
+        /// models a codec of its own changes what the agent reads from that type, so the types ICE uses (`USERNAME`,
+        /// `PRIORITY`, `USE-CANDIDATE`, `ICE-CONTROLLING`, `ICE-CONTROLLED`, `XOR-MAPPED-ADDRESS`) keep their
+        /// standard meaning only in a dialect that leaves them alone. Checks and keepalives carry the dialect's
+        /// cookie. Gathering from STUN and TURN servers always uses [StunDialect#RFC8489], the servers' responses
+        /// included, whatever cookie the dialect requires. An [IceUdpMux] or [IceTcpMux] routes STUN by its first
+        /// byte and header whatever its cookie, so an agent with such a dialect shares one with the others.
+        ///
+        /// @param dialect the dialect
+        /// @return this builder
+        public Builder stunDialect(StunDialect dialect) {
+            this.stunDialect = Objects.requireNonNull(dialect, "dialect cannot be null");
+            return this;
+        }
+
+        /// Sets the receiver of the STUN messages that arrive from the remote address of a candidate pair and that
+        /// the agent does not handle itself: requests and indications of methods other than Binding, every
+        /// indication, and responses whose transaction id names none of the agent's checks (a late answer to a check
+        /// the agent no longer waits for is one). Without a receiver they are dropped, as are STUN messages from
+        /// addresses no pair has. A method above `0x0FF` has a first byte outside the range
+        /// [PacketClassifier#RFC7983] tries as STUN, so its messages reach the receiver only through a
+        /// [classifier][#classifier(PacketClassifier)] that routes that byte to [PacketClassifier#STUN]: the methods
+        /// `0x100..0x3FF` have first bytes `4..15`, which RFC 7983 leaves unassigned, while the methods from `0x400`
+        /// have the first bytes RFC 7983 gives ZRTP and DTLS, so they cannot share the agent's paths with DTLS. On an
+        /// [IceUdpMux], such a message reaches the agent only from an address bound to it.
+        ///
+        /// The receiver runs on the reading thread of the socket, TCP connection or relay allocation the message
+        /// arrived on, without the agent's lock, so it may call the agent, for instance to answer through
+        /// [IceAgent#send(ByteBuffer)]; it must not block, since the packets behind the message wait for it. Its calls
+        /// and the [packet receiver's][IceAgent#setReceiver(PacketReceiver)] run one at a time, and none starts after
+        /// [IceAgent#close()] returns. The message is decoded in the [agent's dialect][#stunDialect(StunDialect)].
+        ///
+        /// @param receiver the receiver
+        /// @return this builder
+        public Builder stunReceiver(StunPacketReceiver receiver) {
+            this.stunReceiver = Objects.requireNonNull(receiver, "receiver cannot be null");
+            return this;
+        }
+
+        /// Sets what the agent adds to the checks it sends and answers, and which authentic checks it answers;
+        /// [IceCheckCustomizer#NONE] by default.
+        ///
+        /// @param customizer the customizer, called with the agent's lock held
+        /// @return this builder
+        public Builder checkCustomizer(IceCheckCustomizer customizer) {
+            this.checkCustomizer = Objects.requireNonNull(customizer, "customizer cannot be null");
             return this;
         }
 

@@ -37,13 +37,13 @@ class TurnIcmpErrorPublicationOrderTest {
             if (!ScriptedTurnServer.signed(request)) {
                 return List.of(ScriptedTurnServer.challenge(request, "nonce-1"));
             }
-            if (request.method() == StunMethod.ALLOCATE) {
+            if (StunMethod.ALLOCATE.equals(request.method())) {
                 return List.<ByteBuffer>of(ScriptedTurnServer.success(request, List.of(
                         new StunAttribute.XorRelayedAddress(relayed),
                         new StunAttribute.XorMappedAddress(relayed),
                         new StunAttribute.Lifetime(Duration.ofMinutes(10)))));
             }
-            if (request.method() == StunMethod.CREATE_PERMISSION) {
+            if (StunMethod.CREATE_PERMISSION.equals(request.method())) {
                 try {
                     self.sendToClient(ScriptedTurnServer.success(request, List.of()));
                     // the relay's datagram to the peer was refused: the server reports the ICMP error

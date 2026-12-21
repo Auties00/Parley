@@ -33,7 +33,7 @@ class TurnExpiredAllocationReportedActiveTest {
             if (!ScriptedTurnServer.signed(request)) {
                 return List.of(ScriptedTurnServer.challenge(request, "nonce-1"));
             }
-            if (request.method() == StunMethod.ALLOCATE) {
+            if (StunMethod.ALLOCATE.equals(request.method())) {
                 // two seconds, so the client refreshes after one
                 return List.<ByteBuffer>of(ScriptedTurnServer.success(request, List.of(
                         new StunAttribute.XorRelayedAddress(relayed),
@@ -55,7 +55,7 @@ class TurnExpiredAllocationReportedActiveTest {
                 while (System.nanoTime() < expired) {
                     Thread.sleep(50);
                 }
-                var refreshes = server.received().stream().filter(request -> request.method() == StunMethod.REFRESH)
+                var refreshes = server.received().stream().filter(request -> StunMethod.REFRESH.equals(request.method()))
                         .count();
                 assertFalse(allocation.isActive(), "the allocation's two-second lifetime ran out "
                         + Duration.ofNanos(System.nanoTime() - granted).minusSeconds(2).toMillis() + " ms ago without "

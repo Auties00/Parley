@@ -13,12 +13,14 @@ import java.util.Optional;
 import java.util.OptionalInt;
 
 /// One attribute of a STUN message: the attributes of STUN, of the long-term credential mechanism, of ICE and of
-/// TURN, each as a record, and [Unknown] for any other type.
+/// TURN, each as a record, a [Custom] attribute a [StunDialect] decodes through its [StunAttributeCodec], and
+/// [Unknown] for any other type.
 ///
 /// An attribute is a type-length-value element padded to four bytes. Types `0x0000..0x7FFF` are
 /// comprehension-required: an agent that does not understand one must reject the message (a request with a 420
-/// error, a response by discarding it); [StunMessage#unknownComprehensionRequired()] lists them. Types
-/// `0x8000..0xFFFF` are comprehension-optional and are ignored when unknown.
+/// error, a response by discarding it); [StunMessage#unknownComprehensionRequired()] lists them, leaving out the ones
+/// the message's [StunDialect] declares. Types `0x8000..0xFFFF` are comprehension-optional and are ignored when
+/// unknown.
 ///
 /// Address attributes hold resolved [InetSocketAddress]es. The `XOR-` variants are XORed with the magic cookie (and,
 /// for IPv6, the transaction id) on the wire; the records hold the plain address and the codec applies the XOR.
@@ -942,7 +944,29 @@ public sealed interface StunAttribute {
         }
     }
 
-    /// Any attribute Parley does not model, or one whose value is malformed, kept as raw bytes.
+    /// An attribute an application models itself, decoded and encoded by the [StunAttributeCodec] a [StunDialect]
+    /// holds for its type.
+    ///
+    /// A message decoded with a dialect holds a custom attribute wherever the dialect has a codec for the type, and a
+    /// message holding one is encoded by the codec of its [dialect][StunMessage#dialect()], which
+    /// [StunMessage#withDialect(StunDialect)] sets; a dialect without a codec for the type refuses it. An
+    /// implementation is typically a record, so it compares by value and the messages holding it do too.
+    ///
+    /// {@snippet lang = java :
+    /// record RelayToken(ByteBuffer token) implements StunAttribute.Custom {
+    ///     static final int TYPE = 0xC011;
+    ///
+    ///     @Override
+    ///     public int type() {
+    ///         return TYPE;
+    ///     }
+    /// }
+    /// }
+    non-sealed interface Custom extends StunAttribute {
+    }
+
+    /// Any attribute neither Parley nor the message's [StunDialect] models, or one whose value is malformed, kept as
+    /// raw bytes; it encodes back to the same bytes.
     ///
     /// A decoded attribute is a read-only view of the decoded buffer, valid only as long as that buffer is.
     ///

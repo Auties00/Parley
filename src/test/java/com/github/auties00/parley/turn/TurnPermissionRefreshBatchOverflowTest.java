@@ -72,14 +72,14 @@ class TurnPermissionRefreshBatchOverflowTest {
             if (!ScriptedTurnServer.signed(request)) {
                 return List.of(ScriptedTurnServer.challenge(request, "nonce-1"));
             }
-            if (request.method() == StunMethod.ALLOCATE) {
+            if (StunMethod.ALLOCATE.equals(request.method())) {
                 // four seconds, so the allocation is refreshed after two
                 return List.<ByteBuffer>of(ScriptedTurnServer.success(request, List.of(
                         new StunAttribute.XorRelayedAddress(relayed),
                         new StunAttribute.XorMappedAddress(relayed),
                         new StunAttribute.Lifetime(Duration.ofSeconds(4)))));
             }
-            if (request.method() == StunMethod.REFRESH) {
+            if (StunMethod.REFRESH.equals(request.method())) {
                 return List.of(ScriptedTurnServer.success(request, List.of(
                         new StunAttribute.Lifetime(Duration.ofSeconds(4)))));
             }
@@ -99,7 +99,7 @@ class TurnPermissionRefreshBatchOverflowTest {
             allocation.createPermissions(peers, Duration.ofSeconds(5));
             var asked = new HashSet<InetAddress>();
             for (var request : server.received().subList(before, server.received().size())) {
-                if (request.method() == StunMethod.CREATE_PERMISSION) {
+                if (StunMethod.CREATE_PERMISSION.equals(request.method())) {
                     request.attributes(StunAttribute.XorPeerAddress.class)
                             .forEach(peer -> asked.add(peer.address().getAddress()));
                 }
@@ -136,10 +136,10 @@ class TurnPermissionRefreshBatchOverflowTest {
                 var allocationRefreshes = 0;
                 var later = server.received().subList(installedRequests, server.received().size());
                 for (var request : later) {
-                    if (request.method() == StunMethod.CREATE_PERMISSION) {
+                    if (StunMethod.CREATE_PERMISSION.equals(request.method())) {
                         request.attributes(StunAttribute.XorPeerAddress.class)
                                 .forEach(peer -> refreshedPeers.add(peer.address().getAddress()));
-                    } else if (request.method() == StunMethod.REFRESH) {
+                    } else if (StunMethod.REFRESH.equals(request.method())) {
                         allocationRefreshes++;
                     }
                 }

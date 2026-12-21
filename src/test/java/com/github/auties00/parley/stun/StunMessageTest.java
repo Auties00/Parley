@@ -87,7 +87,10 @@ class StunMessageTest {
     @ValueSource(strings = {"REQUEST", "INDICATION", "SUCCESS_RESPONSE", "ERROR_RESPONSE"})
     @DisplayName("encodes the class and method bits of every combination")
     void classAndMethodBits(String className) throws StunFormatException {
-        for (var method : StunMethod.values()) {
+        var methods = List.of(StunMethod.BINDING, StunMethod.ALLOCATE, StunMethod.REFRESH, StunMethod.SEND,
+                StunMethod.DATA, StunMethod.CREATE_PERMISSION, StunMethod.CHANNEL_BIND, StunMethod.of(0x000),
+                StunMethod.of(0x2A5), StunMethod.of(0xFFF));
+        for (var method : methods) {
             var messageClass = StunClass.valueOf(className);
             var message = StunMessage.of(messageClass, method, StunTransactionId.random(), List.of());
             var decoded = StunMessage.decode(message.encode(false));

@@ -39,7 +39,7 @@ class TurnCloseRefreshNotRetransmittedTest {
     }
 
     private static List<ByteBuffer> answer(StunMessage request, AtomicInteger deletions) {
-        if (request.method() == StunMethod.ALLOCATE) {
+        if (StunMethod.ALLOCATE.equals(request.method())) {
             if (!ScriptedTurnServer.signed(request)) {
                 return List.of(ScriptedTurnServer.challenge(request, "nonce-1"));
             }
@@ -48,7 +48,7 @@ class TurnCloseRefreshNotRetransmittedTest {
                     new StunAttribute.XorMappedAddress(new InetSocketAddress(InetAddress.ofLiteral("127.0.0.1"), 40000)),
                     new StunAttribute.Lifetime(Duration.ofMinutes(10)))));
         }
-        if (request.method() == StunMethod.REFRESH && request.attribute(StunAttribute.Lifetime.class)
+        if (StunMethod.REFRESH.equals(request.method()) && request.attribute(StunAttribute.Lifetime.class)
                 .map(lifetime -> lifetime.lifetime().isZero()).orElse(false)) {
             if (deletions.incrementAndGet() == 1) {
                 // lost in the network: no answer, and the server never saw it

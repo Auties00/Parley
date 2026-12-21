@@ -549,7 +549,7 @@ class IceLifecycleTest {
                     StunMessage request;
                     do {
                         request = readStun(socket);
-                    } while (request.method() != StunMethod.ALLOCATE);
+                    } while (!StunMethod.ALLOCATE.equals(request.method()));
                     allocateReceived.countDown();
                     release.await();
                     var grant = request.successResponse(List.of(

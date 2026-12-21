@@ -55,7 +55,7 @@ class LiteToLiteNoKeepaliveTest {
             var idle = network.sent().subList(before, network.sent().size());
             for (var sent : idle) {
                 var message = StunMessage.decode(sent.buffer());
-                assertTrue(message.messageClass() == StunClass.INDICATION && message.method() == StunMethod.BINDING,
+                assertTrue(message.messageClass() == StunClass.INDICATION && StunMethod.BINDING.equals(message.method()),
                         "an idle pair of two lite agents carries only Binding indications");
             }
             var fromFirst = idle.stream().filter(sent -> sent.from().getAddress().getHostAddress().equals("10.0.0.1")).count();

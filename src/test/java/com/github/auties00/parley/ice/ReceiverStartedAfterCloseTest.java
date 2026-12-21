@@ -1,8 +1,9 @@
 package com.github.auties00.parley.ice;
 
 import org.junit.jupiter.api.DisplayName;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -16,11 +17,11 @@ import java.lang.constant.MethodTypeDesc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
-/// `DatagramTransport.close()` promises that no receiver call starts after it returns, so a delivery that passed the
-/// agent's closed check must keep `IceAgent.close()` waiting until its receiver call is under way. The test runs the
-/// agent from a class loader that splices a pause ([ReceiverAfterCloseDeliveryHook]) right before the receiver call
-/// in `onPacket`, as a reader thread descheduled there would be, and closes the agent meanwhile; nothing else
-/// changes.
+/// `DatagramTransport.close()` promises that no receiver call starts after it returns, and the STUN receiver's contract
+/// promises the same, so a delivery that passed the agent's closed check must keep `IceAgent.close()` waiting until
+/// its receiver call is under way. The test runs the agent from a class loader that splices a pause
+/// ([ReceiverAfterCloseDeliveryHook]) right before the calls of both receivers, as a reader thread descheduled there
+/// would be, and closes the agent meanwhile; nothing else changes.
 @DisplayName("IceAgent receiver started after close")
 @Timeout(60)
 class ReceiverStartedAfterCloseTest {
@@ -67,10 +68,12 @@ class ReceiverStartedAfterCloseTest {
             var file = ClassFile.of();
             var hook = ClassDesc.of(HOOK);
             return file.transformClass(file.parse(bytes), ClassTransform.transformingMethodBodies(
-                    method -> method.methodName().equalsString("onPacket"),
+                    method -> method.methodName().equalsString("onPacket")
+                            || method.methodName().equalsString("deliverStun"),
                     (builder, element) -> {
                         if (element instanceof InvokeInstruction invoke
-                                && invoke.owner().asInternalName().equals("com/github/auties00/parley/net/PacketReceiver")
+                                && (invoke.owner().asInternalName().equals("com/github/auties00/parley/net/PacketReceiver")
+                                || invoke.owner().asInternalName().equals("com/github/auties00/parley/stun/StunPacketReceiver"))
                                 && invoke.name().equalsString("receive")) {
                             builder.invokestatic(hook, "pause", MethodTypeDesc.of(ConstantDescs.CD_void));
                         }
@@ -79,13 +82,15 @@ class ReceiverStartedAfterCloseTest {
         }
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @DisplayName("starts no receiver call after close() returned, even for a delivery paused right before its receiver call")
-    void noReceiverCallAfterClose() throws Exception {
+    void noReceiverCallAfterClose(boolean stun) throws Exception {
+        ReceiverAfterCloseDeliveryHook.reset();
         var loader = new InstrumentingLoader(ReceiverStartedAfterCloseTest.class.getClassLoader());
         var scenario = loader.loadClass(ReceiverAfterCloseScenario.class.getName());
-        var result = (int) scenario.getMethod("run").invoke(null);
-        assertNotEquals(-1, result, "no application datagram reached the paused delivery");
-        assertEquals(0, result, "receiver calls that started after close() returned");
+        var result = (int) scenario.getMethod("run", boolean.class).invoke(null, stun);
+        assertNotEquals(-1, result, "nothing reached the paused delivery");
+        assertEquals(0, result, (stun ? "STUN receiver" : "receiver") + " calls that started after close() returned");
     }
 }

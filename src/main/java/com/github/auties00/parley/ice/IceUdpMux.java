@@ -43,6 +43,12 @@ import java.util.concurrent.locks.ReentrantLock;
 /// - a STUN response or indication goes to the agent that sent the request with that transaction id;
 /// - any other datagram (DTLS, SRTP, SRTCP) goes to the agent the sender's address is bound to.
 ///
+/// A datagram counts as STUN when its first byte is in `0..3`, the range RFC 7983 gives STUN, and its header is well
+/// formed, whatever its cookie, so agents that read STUN in a
+/// [dialect][IceAgent.Builder#stunDialect(com.github.auties00.parley.stun.StunDialect)] with a cookie of its own
+/// share a mux with the others. A message of a method above `0x0FF` has another first byte, so it reaches an agent
+/// only from an address bound to it.
+///
 /// An address is bound to an agent only once that agent authenticated a check from it, or a response to one of its
 /// own checks, never by a request that merely names the agent: the username fragment travels in clear, so naming
 /// one proves nothing. An address bound to an agent that keeps confirming it is never moved to another agent, and
@@ -321,7 +327,7 @@ public final class IceUdpMux implements AutoCloseable {
 
     /// {@return the share a datagram from `source` belongs to, or `null` when none matches}
     private Share route(ByteBuffer datagram, InetSocketAddress source) {
-        if (StunMessage.isStun(datagram)) {
+        if (isStunHeader(datagram)) {
             var start = datagram.position();
             var type = datagram.getShort(start) & 0xFFFF;
             var requestClass = (type & 0x0110) == 0;
@@ -341,6 +347,20 @@ public final class IceUdpMux implements AutoCloseable {
             }
         }
         return bound(source);
+    }
+
+    /// {@return whether a datagram has the header of a STUN message whatever its cookie: at least the header, a first
+    /// byte in `0..3`, and a declared length that is a multiple of four and fits in it}
+    ///
+    /// @param datagram the datagram, its remaining bytes, which are not moved
+    /// @spec https://www.rfc-editor.org/rfc/rfc7983.html RFC 7983: Multiplexing Scheme Updates for Secure Real-time Transport Protocol (SRTP) Extension for Datagram Transport Layer Security (DTLS)
+    static boolean isStunHeader(ByteBuffer datagram) {
+        var start = datagram.position();
+        if (datagram.remaining() < StunMessage.HEADER_LENGTH || (datagram.get(start) & 0xFF) > 3) {
+            return false;
+        }
+        var length = datagram.getShort(start + 2) & 0xFFFF;
+        return (length & 3) == 0 && StunMessage.HEADER_LENGTH + length <= datagram.remaining();
     }
 
     /// {@return the open share `source` is bound to, or `null`}
@@ -407,7 +427,7 @@ public final class IceUdpMux implements AutoCloseable {
     /// whatever the number of agents. A transaction still retransmitted at the head holds the others back until it
     /// expires, at most the lifetime past its last retransmission.
     private void noteSent(Share share, ByteBuffer datagram) {
-        if (!StunMessage.isStun(datagram) || (datagram.getShort(datagram.position()) & 0x0110) != 0) {
+        if (!isStunHeader(datagram) || (datagram.getShort(datagram.position()) & 0x0110) != 0) {
             return;
         }
         var now = clock.nanos();

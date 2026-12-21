@@ -32,7 +32,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /// dual-stack socket [NetworkStack#system(ThreadFactory)] listens on there accepts both. Each accepted
 /// connection must open, within [#FIRST_MESSAGE_TIMEOUT], with a STUN binding request in RFC 4571 framing, as an
 /// RFC 6544 active candidate's first check does; the mux hands the connection, that request included, to the agent
-/// whose local username fragment opens the request's `USERNAME` attribute, and closes any other connection.
+/// whose local username fragment opens the request's `USERNAME` attribute, and closes any other connection. The
+/// request's cookie is not checked, so agents that read STUN in a
+/// [dialect][IceAgent.Builder#stunDialect(com.github.auties00.parley.stun.StunDialect)] with a cookie of its own
+/// share a mux with the others.
 ///
 /// The connections still waiting for their first message are bounded, since the port is open to anyone: at most
 /// [#MAX_PENDING] in all and [#MAX_PENDING_PER_ADDRESS] from one IP address, a new one beyond either limit closing
@@ -302,7 +305,7 @@ public final class IceTcpMux implements AutoCloseable {
             var frame = ByteBuffer.allocate(2 + length).put(header.flip());
             readFully(connection, frame);
             var message = frame.duplicate().position(2);
-            var share = StunMessage.isStun(message) && (message.getShort(2) & 0x0110) == 0
+            var share = IceUdpMux.isStunHeader(message) && (message.getShort(2) & 0x0110) == 0
                     ? byUfrag(entry.address()).get(Objects.requireNonNullElse(IceUdpMux.localUfrag(message), "")) : null;
             if (!finish(entry)) {
                 closeQuietly(connection);

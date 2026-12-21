@@ -2,6 +2,8 @@ package com.github.auties00.parley.ice;
 
 import com.github.auties00.parley.net.MemoryNetworkStack;
 import com.github.auties00.parley.net.NetworkInterfaceAddress;
+import com.github.auties00.parley.stun.StunMessage;
+import com.github.auties00.parley.stun.StunMethod;
 
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
@@ -21,7 +23,10 @@ public final class ReceiverAfterCloseScenario {
     }
 
     /// {@return the receiver calls that started after close() returned, or -1 when no delivery was paused}
-    public static int run() throws Exception {
+    ///
+    /// @param stun whether the deliveries are STUN messages the agent does not handle, which go to the STUN receiver,
+    ///             instead of application datagrams
+    public static int run(boolean stun) throws Exception {
         var network = new MemoryNetworkStack.Network();
         var closeReturned = new AtomicBoolean();
         var callsAfterClose = new AtomicInteger();
@@ -33,7 +38,16 @@ public final class ReceiverAfterCloseScenario {
                     if (closeReturned.get()) {
                         callsAfterClose.incrementAndGet();
                     }
+                })
+                .stunReceiver((message, source, arrival) -> {
+                    if (closeReturned.get()) {
+                        callsAfterClose.incrementAndGet();
+                    }
                 });
+        // an indication of a method the agent does not handle, sent as data, reaches the STUN receiver
+        var indication = StunMessage.indication(StunMethod.of(0x0C1), List.of()).encode(false);
+        var bytes = new byte[indication.remaining()];
+        indication.get(bytes);
         try (var peers = new IceTestPeers(first, second, _ -> true, _ -> true)) {
             peers.gather();
             peers.awaitConnected(Duration.ofSeconds(10));
@@ -41,7 +55,7 @@ public final class ReceiverAfterCloseScenario {
             var reached = ReceiverAfterCloseDeliveryHook.REACHED;
             var deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
             while (reached.getCount() > 0 && System.nanoTime() < deadline) {
-                peers.first.send(ByteBuffer.wrap(new byte[]{(byte) 0x80, 0x60, 0, 1}));
+                peers.first.send(ByteBuffer.wrap(stun ? bytes : new byte[]{(byte) 0x80, 0x60, 0, 1}));
                 reached.await(50, TimeUnit.MILLISECONDS);
             }
             if (reached.getCount() > 0) {

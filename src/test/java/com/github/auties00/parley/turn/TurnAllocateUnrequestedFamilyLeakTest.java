@@ -58,7 +58,7 @@ class TurnAllocateUnrequestedFamilyLeakTest {
             if (!ScriptedTurnServer.signed(request)) {
                 return List.of(ScriptedTurnServer.challenge(request, "nonce-1"));
             }
-            if (request.method() == StunMethod.REFRESH) {
+            if (StunMethod.REFRESH.equals(request.method())) {
                 return List.of(ScriptedTurnServer.success(request, List.of(new StunAttribute.Lifetime(Duration.ZERO))));
             }
             return List.of(ScriptedTurnServer.success(request, grant));
@@ -69,7 +69,7 @@ class TurnAllocateUnrequestedFamilyLeakTest {
             assertThrows(failure, () -> client.allocate(TurnAllocationOptions.IPV6, Duration.ofSeconds(5)));
             client.close();
             var deleted = server.received().stream()
-                    .anyMatch(message -> message.method() == StunMethod.REFRESH
+                    .anyMatch(message -> StunMethod.REFRESH.equals(message.method())
                             && message.attribute(StunAttribute.Lifetime.class)
                             .map(lifetime -> lifetime.lifetime().isZero()).orElse(false));
             assertTrue(deleted, "the server granted an allocation that was never deleted; received "

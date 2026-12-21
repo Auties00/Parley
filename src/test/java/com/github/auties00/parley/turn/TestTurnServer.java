@@ -577,13 +577,13 @@ public final class TestTurnServer implements AutoCloseable {
                 return;
             }
             var message = StunMessage.decode(packet);
-            if (message.method() == StunMethod.BINDING && message.messageClass() == StunClass.REQUEST) {
+            if (StunMethod.BINDING.equals(message.method()) && message.messageClass() == StunClass.REQUEST) {
                 bindings.incrementAndGet();
                 var response = message.successResponse(List.of(new StunAttribute.XorMappedAddress(client.address())));
                 client.send(response.encode(true));
                 return;
             }
-            if (message.method() == StunMethod.SEND && message.messageClass() == StunClass.INDICATION) {
+            if (StunMethod.SEND.equals(message.method()) && message.messageClass() == StunClass.INDICATION) {
                 relaySend(client, message);
                 return;
             }
@@ -595,15 +595,15 @@ public final class TestTurnServer implements AutoCloseable {
                 return;
             }
             var forger = forgery;
-            if (forger != null && message.method() == StunMethod.ALLOCATE) {
+            if (forger != null && StunMethod.ALLOCATE.equals(message.method())) {
                 client.send(forger.apply(message).encode(true));
             }
             var integrity = message.integrity().orElse(StunIntegrity.HMAC_SHA1);
-            var response = switch (message.method()) {
-                case ALLOCATE -> allocate(client, message);
-                case REFRESH -> refresh(client, message);
-                case CREATE_PERMISSION -> createPermission(client, message);
-                case CHANNEL_BIND -> channelBind(client, message);
+            var response = switch (message.method().code()) {
+                case 0x003 /* Allocate */ -> allocate(client, message);
+                case 0x004 /* Refresh */ -> refresh(client, message);
+                case 0x008 /* CreatePermission */ -> createPermission(client, message);
+                case 0x009 /* ChannelBind */ -> channelBind(client, message);
                 default -> message.errorResponse(ErrorCode.BAD_REQUEST, "Bad Request", List.of());
             };
             client.send(response.encode(key.get(), integrity, true));

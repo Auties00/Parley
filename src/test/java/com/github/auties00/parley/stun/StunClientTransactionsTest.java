@@ -27,7 +27,7 @@ class StunClientTransactionsTest {
         var transactions = new StunClientTransactions(MonotonicClock.system());
         var sends = new AtomicInteger();
         var request = StunMessage.request(StunMethod.BINDING, List.of());
-        assertThrows(StunTimeoutException.class, () -> transactions.execute(request, sends::incrementAndGet, FAST, _ -> true));
+        assertThrows(StunTimeoutException.class, () -> transactions.execute(request, _ -> sends.incrementAndGet(), FAST, _ -> true));
         assertEquals(4, sends.get());
         assertFalse(transactions.isPending(request.transactionId()));
     }
@@ -38,7 +38,7 @@ class StunClientTransactionsTest {
         var transactions = new StunClientTransactions(MonotonicClock.system());
         var request = StunMessage.request(StunMethod.BINDING, List.of());
         var sends = new AtomicInteger();
-        var response = transactions.execute(request, () -> {
+        var response = transactions.execute(request, _ -> {
             if (sends.incrementAndGet() == 2) {
                 var reply = request.successResponse(List.of(new StunAttribute.Software("server")));
                 Thread.ofVirtual().start(() -> {
@@ -62,7 +62,7 @@ class StunClientTransactionsTest {
         var request = StunMessage.request(StunMethod.BINDING, List.of());
         var sends = new AtomicInteger();
         var key = StunKey.shortTerm("right");
-        assertThrows(StunIntegrityException.class, () -> transactions.execute(request, () -> {
+        assertThrows(StunIntegrityException.class, () -> transactions.execute(request, _ -> {
             sends.incrementAndGet();
             var forged = request.successResponse(List.of()).encode(StunKey.shortTerm("wrong"), StunIntegrity.HMAC_SHA1, true);
             try {
@@ -80,7 +80,7 @@ class StunClientTransactionsTest {
         var transactions = new StunClientTransactions(MonotonicClock.system());
         var request = StunMessage.request(StunMethod.BINDING, List.of());
         var sends = new AtomicInteger();
-        assertThrows(StunIntegrityException.class, () -> transactions.execute(request, () -> {
+        assertThrows(StunIntegrityException.class, () -> transactions.execute(request, _ -> {
             sends.incrementAndGet();
             Thread.ofVirtual().start(() -> {
                 try {
@@ -101,7 +101,7 @@ class StunClientTransactionsTest {
         var sends = new AtomicInteger();
         var key = StunKey.shortTerm("right");
         var started = System.nanoTime();
-        var failure = assertThrows(StunUnknownAttributeException.class, () -> transactions.execute(request, () -> {
+        var failure = assertThrows(StunUnknownAttributeException.class, () -> transactions.execute(request, _ -> {
             sends.incrementAndGet();
             var reply = request.successResponse(List.of(new StunAttribute.Unknown(0x0777, java.nio.ByteBuffer.allocate(4))))
                     .encode(key, StunIntegrity.HMAC_SHA1, true);
@@ -125,7 +125,7 @@ class StunClientTransactionsTest {
     void unknownAttributeErrorResponse() {
         var transactions = new StunClientTransactions(MonotonicClock.system());
         var request = StunMessage.request(StunMethod.BINDING, List.of());
-        var failure = assertThrows(StunUnknownAttributeException.class, () -> transactions.execute(request, () -> {
+        var failure = assertThrows(StunUnknownAttributeException.class, () -> transactions.execute(request, _ -> {
             var reply = request.errorResponse(400, "Bad Request",
                     List.of(new StunAttribute.Unknown(0x0030, java.nio.ByteBuffer.allocate(4))));
             try {
@@ -144,7 +144,7 @@ class StunClientTransactionsTest {
         var request = StunMessage.request(StunMethod.BINDING, List.of());
         var sends = new AtomicInteger();
         var key = StunKey.shortTerm("right");
-        assertThrows(StunIntegrityException.class, () -> transactions.execute(request, () -> {
+        assertThrows(StunIntegrityException.class, () -> transactions.execute(request, _ -> {
             sends.incrementAndGet();
             var forged = request.successResponse(List.of(new StunAttribute.Unknown(0x0777, java.nio.ByteBuffer.allocate(4))))
                     .encode(StunKey.shortTerm("wrong"), StunIntegrity.HMAC_SHA1, true);
@@ -165,7 +165,7 @@ class StunClientTransactionsTest {
         var failure = new IOException[1];
         var waiter = Thread.ofVirtual().start(() -> {
             try {
-                transactions.execute(request, () -> {
+                transactions.execute(request, _ -> {
                 }, StunRetransmission.ofReliable(Duration.ofSeconds(30)), _ -> true);
             } catch (IOException exception) {
                 failure[0] = exception;
@@ -179,7 +179,7 @@ class StunClientTransactionsTest {
         transactions.close();
         waiter.join(Duration.ofSeconds(5));
         assertTrue(failure[0] != null);
-        assertThrows(IOException.class, () -> transactions.execute(StunMessage.request(StunMethod.BINDING, List.of()), () -> {
+        assertThrows(IOException.class, () -> transactions.execute(StunMessage.request(StunMethod.BINDING, List.of()), _ -> {
         }, FAST, _ -> true));
     }
 
@@ -249,7 +249,7 @@ class StunClientTransactionsTest {
                 running.countDown();
                 while (true) {
                     try {
-                        transactions.execute(StunMessage.request(StunMethod.BINDING, List.of()), () -> {
+                        transactions.execute(StunMessage.request(StunMethod.BINDING, List.of()), _ -> {
                             if (!closing.get()) {
                                 throw new IOException("not yet");
                             }

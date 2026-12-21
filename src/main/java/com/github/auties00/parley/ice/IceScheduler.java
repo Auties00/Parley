@@ -28,6 +28,15 @@ interface IceScheduler extends AutoCloseable {
     @Override
     void close();
 
+    /// Waits, after [#close()], for the task running to return and the scheduler's thread to end, at most until
+    /// `deadline`, a value of [System#nanoTime()]; returns at once when called on that thread.
+    ///
+    /// @implSpec The default implementation returns at once, for a scheduler without a thread of its own.
+    /// @param deadline the time the wait ends at the latest
+    /// @throws InterruptedException if the calling thread is interrupted while it waits
+    default void awaitTermination(long deadline) throws InterruptedException {
+    }
+
     /// A scheduled task that can be cancelled.
     @FunctionalInterface
     interface Cancellable {
@@ -61,6 +70,9 @@ interface IceScheduler extends AutoCloseable {
         /// Whether [#close()] ran; guarded by [#lock].
         private boolean closed;
 
+        /// The thread that runs the tasks.
+        private final Thread thread;
+
         /// Creates the scheduler and starts its thread.
         ///
         /// @throws IllegalStateException if `threadFactory` refuses the thread
@@ -70,6 +82,7 @@ interface IceScheduler extends AutoCloseable {
             if (thread == null) {
                 throw new IllegalStateException("the thread factory refused the ICE timer thread");
             }
+            this.thread = thread;
             thread.start();
         }
 
@@ -141,6 +154,13 @@ interface IceScheduler extends AutoCloseable {
                 changed.signalAll();
             } finally {
                 lock.unlock();
+            }
+        }
+
+        @Override
+        public void awaitTermination(long deadline) throws InterruptedException {
+            if (thread != Thread.currentThread()) {
+                IceAgent.joinUntil(thread, deadline);
             }
         }
 

@@ -3,7 +3,8 @@ package com.github.auties00.parley.stun;
 import java.time.Duration;
 import java.util.Objects;
 
-/// The retransmission schedule of a STUN client transaction.
+/// The retransmission schedule of RFC 8489 for a STUN client transaction, the [StunRetransmissionSchedule] the
+/// transactions of Parley's own components run on.
 ///
 /// Over an unreliable transport a request is sent up to `Rc` times: the first wait is `RTO`, each later one doubles,
 /// and after the last transmission the client waits `Rm * RTO` before giving up. With the defaults of RFC 8489
@@ -17,7 +18,8 @@ import java.util.Objects;
 ///                          `reliable`
 /// @param reliable          whether the transport is reliable, so the request is never retransmitted
 /// @spec https://www.rfc-editor.org/rfc/rfc8489.html RFC 8489: Session Traversal Utilities for NAT (STUN)
-public record StunRetransmission(Duration initialRto, int maxTransmissions, int lastWaitMultiplier, boolean reliable) {
+public record StunRetransmission(Duration initialRto, int maxTransmissions, int lastWaitMultiplier, boolean reliable)
+        implements StunRetransmissionSchedule {
     /// The schedule of RFC 8489 over UDP: `RTO` 500 ms, `Rc` 7, `Rm` 16.
     public static final StunRetransmission UDP = new StunRetransmission(Duration.ofMillis(500), 7, 16, false);
 
@@ -54,6 +56,14 @@ public record StunRetransmission(Duration initialRto, int maxTransmissions, int 
     /// @param transactionTimeout the time to wait for the response, `Ti`
     public static StunRetransmission ofReliable(Duration transactionTimeout) {
         return new StunRetransmission(transactionTimeout, 1, 1, true);
+    }
+
+    @Override
+    public long waitAfterNanos(int transmissions) {
+        if (transmissions < 1 || transmissions > maxTransmissions) {
+            return -1;
+        }
+        return waitAfter(transmissions - 1).toNanos();
     }
 
     /// {@return the time to wait after transmission number `transmission` (from `0`) before the next one, or before
