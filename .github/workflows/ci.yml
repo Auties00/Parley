@@ -337,12 +337,14 @@ jobs:
       # relay path (SRTP in a data channel, both ways, through the demultiplexer, an RTP session and the pacer), and
       # per packet of an RTP session over an application's own transport with each of its extension points in use, all
       # on the sending thread, and per operation of the benchmark of each other custom extension (header extension
-      # codecs and layouts, RTCP packets and report contributors, payload formats, frame transforms), which hands
-      # nothing to another thread; they count the hand-offs between threads and, like the allocation, depend on how
-      # the threads interleave rather than on the runner's speed
+      # codecs and layouts, RTCP packets and report contributors, payload formats, frame transforms, a congestion
+      # controller of the application's own, a receive-side estimate on the RTP timestamp, the send buffer level a
+      # datagram view reports to a congestion signal, FEC schemes, redundancy selectors, playout delay policies and
+      # redundancy lookaheads), which hands nothing to another thread; they count the hand-offs between threads and,
+      # like the allocation, depend on how the threads interleave rather than on the runner's speed
       - name: Check the thread parks per data channel message against the baseline
         run: |
-          java -jar jmh/target/benchmarks.jar 'datachannel\.(DataChannel(Dtls|DtlsLatency|Datagram)?|RelayPath)Benchmark\.|cc\.(IdleWakeUp|Pacer)Benchmark\.|rtp\.(ExtensionLayout|extension\.HeaderExtensionCodec|rtcp\.RtcpCustom|session\.(ExtensionPoints|FrameTransform|RtcpCustomFeedback|RtcpCustomReport))Benchmark\.|payload\.CustomPayloadBenchmark\.|jitter\.CustomFormatPlayoutBenchmark\.' -f 1 -wi 2 -w 1s -i 2 -r 1s -prof com.github.auties00.parley.jmh.ThreadParkProfiler -foe true -rf json -rff jmh-parks.json
+          java -jar jmh/target/benchmarks.jar 'datachannel\.(DataChannel(Dtls|DtlsLatency|Datagram|DatagramSignal)?|RelayPath)Benchmark\.|cc\.(IdleWakeUp|Pacer)Benchmark\.|rtp\.(ExtensionLayout|extension\.HeaderExtensionCodec|rtcp\.RtcpCustom|session\.(ExtensionPoints|FrameTransform|LossRecovery|RtcpCustomFeedback|RtcpCustomReport|CustomCongestionController|RembSendTime))Benchmark\.|payload\.CustomPayloadBenchmark\.|jitter\.(CustomFormatPlayout|PlayoutPolicy)Benchmark\.' -f 1 -wi 2 -w 1s -i 2 -r 1s -prof com.github.auties00.parley.jmh.ThreadParkProfiler -foe true -rf json -rff jmh-parks.json
           python3 jmh/check-parks.py jmh-parks.json jmh/park-baseline.json
 
       - name: Upload the benchmark report

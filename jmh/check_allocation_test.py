@@ -101,6 +101,15 @@ class CheckAllocationTest(unittest.TestCase):
             # The BigDecimal division of the delayed ack update left one Duration per operation
             self.check([result(name, 24.0)], {name: 0.0})
 
+    def test_zero_slack_congestion_signal(self):
+        # A report to a congestion signal allocates nothing; one record or boxed timestamp per report fails
+        name = "com.github.auties00.parley.rtp.session.CustomCongestionControllerBenchmark.bufferLevel"
+        self.check([result(name, 0.0001)], {name: 0.0})
+        with self.assertRaises(SystemExit):
+            self.check([result(name, 24.0)], {name: 0.0})
+        other = "com.github.auties00.parley.rtp.session.CustomCongestionControllerBenchmark.sendReceive"
+        self.check([result(other, 600.0)], {other: 576.2})
+
     def test_stale_baseline_fails(self):
         with self.assertRaises(SystemExit) as failure:
             self.check([result("a.B.c", 2168.0)], {"a.B.c": 4232.0})

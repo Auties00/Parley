@@ -13,8 +13,8 @@ figures.
 
 The benchmarks of a path that must hand no packet to another thread (TIGHT_PREFIXES: the relay path, both ways)
 fail beyond TIGHT_SLACK parks per operation over their baseline, and beyond TIGHT_CEILING whatever their baseline:
-the parks they record come from the threads that run beside the path, not from the path, so one more hand-off per
-packet, a whole park per operation, fails them.
+the parks they record come from the threads that run beside the path, not from the path, so a hand-off of a third of
+the packets fails them.
 """
 import json
 import sys

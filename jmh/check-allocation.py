@@ -46,11 +46,15 @@ STRICT_PREFIXES = ("com.github.auties00.parley.rtp.session.ReceivePathBenchmark.
                    "com.github.auties00.parley.turn.TurnStreamSendBenchmark.sendChannelData",
                    "com.github.auties00.parley.rtp.session.RelayLayersBenchmark.",
                    "com.github.auties00.parley.rtp.session.ExtensionPointsBenchmark.",
+                   "com.github.auties00.parley.rtp.session.LossRecoveryBenchmark.",
                    "com.github.auties00.parley.rtp.ExtensionLayoutBenchmark.",
                    "com.github.auties00.parley.rtp.extension.HeaderExtensionCodecBenchmark.",
                    "com.github.auties00.parley.rtp.rtcp.RtcpCustomBenchmark.",
                    "com.github.auties00.parley.rtp.session.RtcpCustomReportBenchmark.",
+                   "com.github.auties00.parley.rtp.session.CustomCongestionControllerBenchmark.",
+                   "com.github.auties00.parley.rtp.session.RembSendTimeBenchmark.",
                    "com.github.auties00.parley.jitter.CustomFormatPlayoutBenchmark.",
+                   "com.github.auties00.parley.jitter.PlayoutPolicyBenchmark.",
                    "com.github.auties00.parley.payload.CustomPayloadBenchmark.parse[",
                    "com.github.auties00.parley.payload.CustomPayloadBenchmark.packetize[",
                    "com.github.auties00.parley.payload.CustomPayloadBenchmark.assemble[",
@@ -60,7 +64,8 @@ ZERO_SLACK = 1
 ZERO_PREFIXES = ("com.github.auties00.parley.datachannel.SctpRtoBenchmark.observeAndUpdate",
                  "com.github.auties00.parley.net.DatagramDemuxBenchmark.",
                  "com.github.auties00.parley.cc.PacerBenchmark.audioInline",
-                 "com.github.auties00.parley.cc.PacerBenchmark.audioThreaded")
+                 "com.github.auties00.parley.cc.PacerBenchmark.audioThreaded",
+                 "com.github.auties00.parley.rtp.session.CustomCongestionControllerBenchmark.bufferLevel")
 STALE_FRACTION = 0.70
 TIMED_STALE_FRACTION = 0.60
 LOOSE_STALE_FRACTION = 0.50

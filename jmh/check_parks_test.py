@@ -50,17 +50,22 @@ class CheckParksTest(unittest.TestCase):
             self.check([result("a.B.c", 4.1, size=1000)], {"a.B.c[size=1000]": 0.4})
         self.assertIn("a.B.c[size=1000]", str(failure.exception.code))
 
-    def test_tight_path_fails_one_more_hand_off(self):
+    def test_tight_path_fails_a_hand_off_of_some_packets(self):
+        # The relay path parks nothing of its own: a hand-off of half its packets fails it, which the generic
+        # limit of a 0.0 baseline (0.75) would pass
         name = "com.github.auties00.parley.datachannel.RelayPathBenchmark.send"
-        self.check([result(name, 0.55)], {name: 0.3})
+        self.check([result(name, 0.3)], {name: 0.0})
         with self.assertRaises(SystemExit) as failure:
-            self.check([result(name, 1.3)], {name: 0.3})
+            self.check([result(name, 0.5)], {name: 0.0})
         self.assertIn(name, str(failure.exception.code))
 
     def test_tight_path_has_a_ceiling(self):
         name = "com.github.auties00.parley.datachannel.RelayPathBenchmark.receive"
         with self.assertRaises(SystemExit):
             self.check([result(name, 0.97)], {name: 0.9})
+
+    def test_other_paths_keep_the_wide_limit(self):
+        self.check([result("a.B.c", 0.7)], {"a.B.c": 0.0})
 
     def test_missing_baseline_fails(self):
         with self.assertRaises(SystemExit) as failure:
