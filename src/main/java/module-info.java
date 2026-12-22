@@ -19,6 +19,7 @@
 /// | [com.github.auties00.parley.media] | Encoded frames, codecs and per-format frame metadata |
 /// | [com.github.auties00.parley.payload] | RTP payload formats: packetizers and depacketizers per codec |
 /// | [com.github.auties00.parley.jitter] | The audio playout buffer and the video frame assembler |
+/// | [com.github.auties00.parley.sframe] | SFrame end-to-end encryption of media frames (RFC 9605), per frame or per packet |
 /// | [com.github.auties00.parley.cc] | Congestion control, pacing and bitrate allocation |
 /// | [com.github.auties00.parley.rtp.session] | RTP sessions with their send and receive streams, BUNDLE demultiplexing and RTCP |
 /// | [com.github.auties00.parley.rtp.rtcp] | RTCP packets and feedback messages |
@@ -151,6 +152,7 @@ module com.github.auties00.parley {
     exports com.github.auties00.parley.media;
     exports com.github.auties00.parley.payload;
     exports com.github.auties00.parley.jitter;
+    exports com.github.auties00.parley.sframe;
     exports com.github.auties00.parley.cc;
     exports com.github.auties00.parley.rtp.session;
     exports com.github.auties00.parley.rtp.rtcp;
