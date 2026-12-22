@@ -40,7 +40,7 @@
 
     <properties>
         <!-- The version of the library; a -SNAPSHOT between releases. -->
-        <revision>0.5.0-SNAPSHOT</revision>
+        <revision>0.6.0-SNAPSHOT</revision>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <java.version>26</java.version>
         <srtp.version>1.1.0</srtp.version>
@@ -376,6 +376,8 @@
                 <coverage.rtp.rtcp.branch>0.76</coverage.rtp.rtcp.branch>
                 <coverage.sdp.line>0.93</coverage.sdp.line>
                 <coverage.sdp.branch>0.86</coverage.sdp.branch>
+                <coverage.sframe.line>0.90</coverage.sframe.line>
+                <coverage.sframe.branch>0.87</coverage.sframe.branch>
                 <coverage.stats.line>0.85</coverage.stats.line>
                 <coverage.stats.branch>0.49</coverage.stats.branch>
                 <coverage.stun.line>0.87</coverage.stun.line>
@@ -573,6 +575,24 @@
                                                     <counter>BRANCH</counter>
                                                     <value>COVEREDRATIO</value>
                                                     <minimum>${coverage.bytes.branch}</minimum>
+                                                </limit>
+                                            </limits>
+                                        </rule>
+                                        <rule>
+                                            <element>PACKAGE</element>
+                                            <includes>
+                                                <include>com.github.auties00.parley.sframe</include>
+                                            </includes>
+                                            <limits>
+                                                <limit>
+                                                    <counter>LINE</counter>
+                                                    <value>COVEREDRATIO</value>
+                                                    <minimum>${coverage.sframe.line}</minimum>
+                                                </limit>
+                                                <limit>
+                                                    <counter>BRANCH</counter>
+                                                    <value>COVEREDRATIO</value>
+                                                    <minimum>${coverage.sframe.branch}</minimum>
                                                 </limit>
                                             </limits>
                                         </rule>
