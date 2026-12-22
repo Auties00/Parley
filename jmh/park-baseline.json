@@ -64,5 +64,21 @@
   "com.github.auties00.parley.rtp.session.RtcpCustomFeedbackBenchmark.receive": 0.0,
   "com.github.auties00.parley.rtp.session.RtcpCustomReportBenchmark.regularReport[placement=COMPOUND]": 0.0,
   "com.github.auties00.parley.rtp.session.RtcpCustomReportBenchmark.regularReport[placement=STANDALONE]": 0.0,
-  "com.github.auties00.parley.rtp.session.RtcpCustomReportBenchmark.regularReport[placement=none]": 0.0
+  "com.github.auties00.parley.rtp.session.RtcpCustomReportBenchmark.regularReport[placement=none]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.decrypt[suite=AES_128_CTR_HMAC_SHA256_32]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.decrypt[suite=AES_128_CTR_HMAC_SHA256_64]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.decrypt[suite=AES_128_CTR_HMAC_SHA256_80]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.decrypt[suite=AES_128_GCM_SHA256_128]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.decrypt[suite=AES_256_GCM_SHA512_128]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.encrypt[suite=AES_128_CTR_HMAC_SHA256_32]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.encrypt[suite=AES_128_CTR_HMAC_SHA256_64]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.encrypt[suite=AES_128_CTR_HMAC_SHA256_80]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.encrypt[suite=AES_128_GCM_SHA256_128]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.encrypt[suite=AES_256_GCM_SHA512_128]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.roundTrip[suite=AES_128_CTR_HMAC_SHA256_32]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.roundTrip[suite=AES_128_CTR_HMAC_SHA256_64]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.roundTrip[suite=AES_128_CTR_HMAC_SHA256_80]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.roundTrip[suite=AES_128_GCM_SHA256_128]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameBenchmark.roundTrip[suite=AES_256_GCM_SHA512_128]": 0.0,
+  "com.github.auties00.parley.sframe.SFrameCustomBenchmark.roundTrip": 0.0
 }

@@ -45,6 +45,10 @@ STRICT_PREFIXES = ("com.github.auties00.parley.rtp.session.ReceivePathBenchmark.
                    "com.github.auties00.parley.dtls.DtlsReceiveBenchmark.",
                    "com.github.auties00.parley.turn.TurnStreamSendBenchmark.sendChannelData",
                    "com.github.auties00.parley.rtp.session.RelayLayersBenchmark.",
+                   "com.github.auties00.parley.transport.SrtpKeyingFeaturesBenchmark.protect[cipherSuite=AES_CM_",
+                   "com.github.auties00.parley.transport.SrtpKeyingFeaturesBenchmark.protectUnprotect[cipherSuite=AES_CM_",
+                   "com.github.auties00.parley.transport.SrtpRekeyBenchmark.protectUnprotect[cipherSuite=AES_CM_",
+                   "com.github.auties00.parley.transport.SrtpUnkeyedSourceBenchmark.protectUnprotect[cipherSuite=AES_CM_",
                    "com.github.auties00.parley.rtp.session.ExtensionPointsBenchmark.",
                    "com.github.auties00.parley.rtp.session.LossRecoveryBenchmark.",
                    "com.github.auties00.parley.rtp.ExtensionLayoutBenchmark.",
@@ -65,7 +69,11 @@ ZERO_PREFIXES = ("com.github.auties00.parley.datachannel.SctpRtoBenchmark.observ
                  "com.github.auties00.parley.net.DatagramDemuxBenchmark.",
                  "com.github.auties00.parley.cc.PacerBenchmark.audioInline",
                  "com.github.auties00.parley.cc.PacerBenchmark.audioThreaded",
-                 "com.github.auties00.parley.rtp.session.CustomCongestionControllerBenchmark.bufferLevel")
+                 "com.github.auties00.parley.rtp.session.CustomCongestionControllerBenchmark.bufferLevel",
+                 "com.github.auties00.parley.sframe.SFrameBenchmark.decrypt[suite=AES_128_CTR_",
+                 "com.github.auties00.parley.sframe.SFrameBenchmark.encrypt[suite=AES_128_CTR_",
+                 "com.github.auties00.parley.sframe.SFrameBenchmark.roundTrip[suite=AES_128_CTR_",
+                 "com.github.auties00.parley.sframe.SFrameCustomBenchmark.")
 STALE_FRACTION = 0.70
 TIMED_STALE_FRACTION = 0.60
 LOOSE_STALE_FRACTION = 0.50

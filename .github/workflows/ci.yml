@@ -344,7 +344,7 @@ jobs:
       # like the allocation, depend on how the threads interleave rather than on the runner's speed
       - name: Check the thread parks per data channel message against the baseline
         run: |
-          java -jar jmh/target/benchmarks.jar 'datachannel\.(DataChannel(Dtls|DtlsLatency|Datagram|DatagramSignal)?|RelayPath)Benchmark\.|cc\.(IdleWakeUp|Pacer)Benchmark\.|rtp\.(ExtensionLayout|extension\.HeaderExtensionCodec|rtcp\.RtcpCustom|session\.(ExtensionPoints|FrameTransform|LossRecovery|RtcpCustomFeedback|RtcpCustomReport|CustomCongestionController|RembSendTime))Benchmark\.|payload\.CustomPayloadBenchmark\.|jitter\.(CustomFormatPlayout|PlayoutPolicy)Benchmark\.' -f 1 -wi 2 -w 1s -i 2 -r 1s -prof com.github.auties00.parley.jmh.ThreadParkProfiler -foe true -rf json -rff jmh-parks.json
+          java -jar jmh/target/benchmarks.jar 'datachannel\.(DataChannel(Dtls|DtlsLatency|Datagram|DatagramSignal)?|RelayPath)Benchmark\.|cc\.(IdleWakeUp|Pacer)Benchmark\.|rtp\.(ExtensionLayout|extension\.HeaderExtensionCodec|rtcp\.RtcpCustom|session\.(ExtensionPoints|FrameTransform|LossRecovery|RtcpCustomFeedback|RtcpCustomReport|CustomCongestionController|RembSendTime))Benchmark\.|payload\.CustomPayloadBenchmark\.|jitter\.(CustomFormatPlayout|PlayoutPolicy)Benchmark\.|sframe\.SFrame(Custom)?Benchmark\.' -f 1 -wi 2 -w 1s -i 2 -r 1s -prof com.github.auties00.parley.jmh.ThreadParkProfiler -foe true -rf json -rff jmh-parks.json
           python3 jmh/check-parks.py jmh-parks.json jmh/park-baseline.json
 
       - name: Upload the benchmark report

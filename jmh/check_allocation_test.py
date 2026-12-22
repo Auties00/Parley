@@ -94,6 +94,31 @@ class CheckAllocationTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.check([result(name, 448.0, payloadSize=160)], {name + "[payloadSize=160]": 400.0})
 
+    def test_strict_srtp_rekey(self):
+        # Receiving around a rekey allocates what an unchanged stream does under AES-CM; one more object per packet
+        # fails it, while the AES-GCM runs keep the default tolerance
+        name = "com.github.auties00.parley.transport.SrtpRekeyBenchmark.protectUnprotect"
+        params = dict(cipherSuite="AES_CM_128_HMAC_SHA1_80", keying="perSource", traffic="oldKeyInGrace")
+        key = name + "[cipherSuite=AES_CM_128_HMAC_SHA1_80,keying=perSource,traffic=oldKeyInGrace]"
+        self.check([result(name, 424.0, **params)], {key: 400.0})
+        with self.assertRaises(SystemExit):
+            self.check([result(name, 448.0, **params)], {key: 400.0})
+        gcm = name + "[cipherSuite=AEAD_AES_128_GCM,keying=perSource,traffic=oldKeyInGrace]"
+        self.check([result(name, 2100.0, **dict(params, cipherSuite="AEAD_AES_128_GCM"))], {gcm: 2000.0})
+
+    def test_strict_srtp_unkeyed_source(self):
+        # Receiving beside sources a rekey left unkeyed, or from one of them, allocates what an unchanged stream does
+        # under AES-CM; one more object per packet fails it, while the AES-GCM runs keep the default tolerance
+        name = "com.github.auties00.parley.transport.SrtpUnkeyedSourceBenchmark.protectUnprotect"
+        for source in ("keyed", "unkeyed"):
+            params = dict(cipherSuite="AES_CM_128_HMAC_SHA1_80", source=source)
+            key = name + "[cipherSuite=AES_CM_128_HMAC_SHA1_80,source=" + source + "]"
+            self.check([result(name, 424.0, **params)], {key: 400.0})
+            with self.assertRaises(SystemExit):
+                self.check([result(name, 448.0, **params)], {key: 400.0})
+            gcm = name + "[cipherSuite=AEAD_AES_128_GCM,source=" + source + "]"
+            self.check([result(name, 2100.0, **dict(params, cipherSuite="AEAD_AES_128_GCM"))], {gcm: 2000.0})
+
     def test_zero_slack(self):
         name = "com.github.auties00.parley.datachannel.SctpRtoBenchmark.observeAndUpdate"
         self.check([result(name, 0.0001)], {name: 0.0})
@@ -109,6 +134,24 @@ class CheckAllocationTest(unittest.TestCase):
             self.check([result(name, 24.0)], {name: 0.0})
         other = "com.github.auties00.parley.rtp.session.CustomCongestionControllerBenchmark.sendReceive"
         self.check([result(other, 600.0)], {other: 576.2})
+
+    def test_zero_slack_sframe(self):
+        # The counter-mode suites and the custom SPIs allocate nothing per frame; the GCM suites keep what the JDK's
+        # GCM engine allocates, which escape analysis varies from run to run, under the default tolerance
+        name = "com.github.auties00.parley.sframe.SFrameBenchmark.roundTrip"
+        self.check([result(name, 0.0001, suite="AES_128_CTR_HMAC_SHA256_32")],
+                   {name + "[suite=AES_128_CTR_HMAC_SHA256_32]": 0.0})
+        with self.assertRaises(SystemExit):
+            self.check([result(name, 24.0, suite="AES_128_CTR_HMAC_SHA256_80")],
+                       {name + "[suite=AES_128_CTR_HMAC_SHA256_80]": 0.0})
+        self.check([result(name, 2120.0, suite="AES_128_GCM_SHA256_128")],
+                   {name + "[suite=AES_128_GCM_SHA256_128]": 2000.0})
+        with self.assertRaises(SystemExit):
+            self.check([result(name, 2300.0, suite="AES_128_GCM_SHA256_128")],
+                       {name + "[suite=AES_128_GCM_SHA256_128]": 2000.0})
+        custom = "com.github.auties00.parley.sframe.SFrameCustomBenchmark.roundTrip"
+        with self.assertRaises(SystemExit):
+            self.check([result(custom, 24.0)], {custom: 0.0})
 
     def test_stale_baseline_fails(self):
         with self.assertRaises(SystemExit) as failure:
