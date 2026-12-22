@@ -129,7 +129,7 @@ class DtlsSpoofedHelloTest {
         list.add(new Forged("a DTLS 1.3 ServerHello sharing an unoffered group", Target.CLIENT,
                 handshake(HandshakeMessage.SERVER_HELLO, 0, 0, serverHello(0xFEFD, bytes32, 0x1301,
                         TlsPrf.concat(versions13, extension(Handshake.EXT_KEY_SHARE,
-                                new TlsWriter().u16(NamedGroup.SECP384R1.id()).vector16(new byte[97]).toByteArray()))))));
+                                new TlsWriter().u16(DtlsNamedGroup.SECP384R1.id()).vector16(new byte[97]).toByteArray()))))));
         list.add(new Forged("a HelloVerifyRequest", Target.CLIENT, handshake(HandshakeMessage.HELLO_VERIFY_REQUEST, 0, 0,
                 new TlsWriter().u16(0xFEFF).vector8(HexFormat.of().parseHex("deadbeef")).toByteArray())));
         list.add(new Forged("a HelloRetryRequest with a cookie", Target.CLIENT,
@@ -139,7 +139,7 @@ class DtlsSpoofedHelloTest {
         list.add(new Forged("a HelloRetryRequest for P-256", Target.CLIENT,
                 handshake(HandshakeMessage.SERVER_HELLO, 0, 0, serverHello(0xFEFD, Handshake.HELLO_RETRY_REQUEST_RANDOM,
                         0x1301, TlsPrf.concat(versions13, extension(Handshake.EXT_KEY_SHARE,
-                                new TlsWriter().u16(NamedGroup.SECP256R1.id()).toByteArray()))))));
+                                new TlsWriter().u16(DtlsNamedGroup.SECP256R1.id()).toByteArray()))))));
         list.add(new Forged("a DTLS 1.2-only ClientHello offering no suite", Target.SERVER,
                 handshake(HandshakeMessage.CLIENT_HELLO, 0, 0, clientHello(bytes32, false, List.of(0x0000), random))));
         return list;
@@ -209,7 +209,7 @@ class DtlsSpoofedHelloTest {
                         handshake(HandshakeMessage.SERVER_HELLO, messageSeq, recordSequence,
                                 serverHello(0xFEFD, bytes32, 0x1301 + random.nextInt(3),
                                         TlsPrf.concat(versions13, extension(Handshake.EXT_KEY_SHARE,
-                                                new TlsWriter().u16(NamedGroup.SECP384R1.id()).vector16(new byte[97])
+                                                new TlsWriter().u16(DtlsNamedGroup.SECP384R1.id()).vector16(new byte[97])
                                                         .toByteArray())))));
                 case 3 -> {
                     var cookie = new byte[1 + random.nextInt(64)];
@@ -308,7 +308,7 @@ class DtlsSpoofedHelloTest {
                     random -> {
                         var point = randomBytes(random, 65);
                         point[0] = 4;
-                        return new TlsWriter(160).u8(3).u16(NamedGroup.SECP256R1.id()).vector8(point).u16(0x0403)
+                        return new TlsWriter(160).u8(3).u16(DtlsNamedGroup.SECP256R1.id()).vector8(point).u16(0x0403)
                                 .vector16(randomBytes(random, 70)).toByteArray();
                     }),
             new Kind("a malformed CertificateRequest", HandshakeMessage.CERTIFICATE_REQUEST,

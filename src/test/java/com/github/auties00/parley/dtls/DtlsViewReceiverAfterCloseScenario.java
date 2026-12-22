@@ -98,8 +98,13 @@ public final class DtlsViewReceiverAfterCloseScenario {
         var clientCertificate = DtlsCertificate.generateEcdsa();
         var serverCertificate = DtlsCertificate.generateEcdsa();
         var timeout = Duration.ofSeconds(20);
-        try (var client = DtlsTransport.over(a, DtlsConfig.of(clientCertificate).withVersions(Set.of(DtlsVersion.DTLS_1_3)));
-             var server = DtlsTransport.over(b, DtlsConfig.of(serverCertificate).withVersions(Set.of(DtlsVersion.DTLS_1_3)))) {
+        // The pipe delivers each flight whole on the sending thread, so no retransmission is needed; one fired by a
+        // slow host would deliver into the peer while this side holds its lock, as the peer's flight does the reverse
+        var retransmit = timeout.multipliedBy(2);
+        try (var client = DtlsTransport.over(a, DtlsConfig.of(clientCertificate)
+                .withVersions(Set.of(DtlsVersion.DTLS_1_3)).withInitialRetransmit(retransmit));
+             var server = DtlsTransport.over(b, DtlsConfig.of(serverCertificate)
+                     .withVersions(Set.of(DtlsVersion.DTLS_1_3)).withInitialRetransmit(retransmit))) {
             var failure = new AtomicReference<Throwable>();
             var serverHandshake = Thread.ofVirtual().start(() -> {
                 try {

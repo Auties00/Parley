@@ -43,7 +43,11 @@ import java.util.function.Consumer;
 /// only if that verifier accepts it; a [deferred][DtlsCertificateVerifier#deferred(Duration)] verifier decides after
 /// the handshake completed, while the association is held. The handshake returns the SRTP keys of both directions, exported with
 /// `EXTRACTOR-dtls_srtp`. It offers and accepts `use_srtp` with an empty master key identifier only: a server
-/// declines a client's MKI, and a client refuses a server that answers with one.
+/// declines a client's MKI, and a client refuses a server that answers with one. Keying material for other
+/// protocols comes from [#exportKeyingMaterial(String,byte\[\],int)], under the labels the configuration lists. The
+/// configuration also restricts the [cipher suites][DtlsConfig#withCipherSuites(List)],
+/// [groups][DtlsConfig#withNamedGroups(List)] and [signature schemes][DtlsConfig#withSignatureSchemes(List)], and
+/// adds [hello extensions][DtlsExtension] of the application's own.
 ///
 /// A DTLS 1.3 association counts the received records that fail authentication with each key, as RFC 9147 section
 /// 4.5.3 requires: once 2^35 failed with the key the peer protects with, it asks the peer to update its keys, forgets a
@@ -196,6 +200,41 @@ public sealed interface DtlsTransport extends AutoCloseable permits DtlsConnecti
     /// reads them here once it completes. The transport wipes its own copy when it closes or fails; each call returns
     /// a new instance the caller owns.
     Optional<DtlsSrtpKeys> srtpKeys();
+
+    /// {@return `length` bytes of keying material exported from the association under `label` and `context`}
+    ///
+    /// Both endpoints of one association compute the same bytes for the same label, context and length, and an
+    /// endpoint of any other association computes unrelated ones, so the material keys a protocol bound to this
+    /// association: end-to-end media keys, a group key's initial secret, a channel binding. Only the labels of
+    /// [DtlsConfig#exporterLabels()] can be exported: a transport keeps the secrets they need once the handshake
+    /// completed and wipes the rest, then wipes those too when it closes or fails.
+    ///
+    /// In DTLS 1.2 this is the RFC 5705 exporter, the PRF over the master secret, where a `null` context and an
+    /// empty one give different material. In DTLS 1.3 it is the RFC 8446 section 7.5 exporter with the DTLS 1.3
+    /// label prefix of RFC 9147, where a `null` context is the empty one. A DTLS 1.2 association whose peer did not
+    /// negotiate the extended master secret exports nothing: without it an attacker that completes a handshake with
+    /// each endpoint can give the two associations one master secret, so their material would be equal.
+    ///
+    /// The material is computed on the calling thread; it does not wait for the reader thread beyond a brief lock.
+    /// Each call returns a new array the caller owns, and wipes once it keyed what it needed.
+    ///
+    /// @apiNote `EXTRACTOR-dtls_srtp` is the label of the SRTP keys the handshake already returns. A label of the
+    /// application's own conventionally starts with `EXPERIMENTAL`, which RFC 5705 reserves for private use.
+    ///
+    /// @param label   the label, one of [DtlsConfig#exporterLabels()]
+    /// @param context the context, at most 65,535 bytes, or `null` for none; not modified
+    /// @param length  the number of bytes, 1 to 255 times the hash length of the negotiated cipher suite (8,160 bytes
+    ///                for a SHA-256 suite, 12,240 for a SHA-384 one)
+    /// @throws IllegalArgumentException if `label` is not configured, `context` is too long or `length` is out of
+    ///                                  range
+    /// @throws IllegalStateException    if the handshake has not completed, a deferred verifier has not confirmed the
+    ///                                  peer yet, the transport closed or failed, or a DTLS 1.2 peer did not negotiate
+    ///                                  the extended master secret
+    /// @spec https://www.rfc-editor.org/rfc/rfc5705.html RFC 5705: Keying Material Exporters for Transport Layer Security (TLS)
+    /// @spec https://www.rfc-editor.org/rfc/rfc8446.html RFC 8446: The Transport Layer Security (TLS) Protocol Version 1.3
+    /// @spec https://www.rfc-editor.org/rfc/rfc9147.html RFC 9147: The Datagram Transport Layer Security (DTLS) Protocol Version 1.3
+    /// @spec https://www.rfc-editor.org/rfc/rfc7627.html RFC 7627: Transport Layer Security (TLS) Session Hash and Extended Master Secret Extension
+    byte[] exportKeyingMaterial(String label, byte[] context, int length);
 
     /// {@return the peer's certificate, absent before it was received and verified}
     ///

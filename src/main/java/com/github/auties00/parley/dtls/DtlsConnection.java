@@ -24,9 +24,7 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.EnumSet;
 import java.util.Objects;
-import java.util.Set;
 import java.util.Optional;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -93,9 +91,6 @@ final class DtlsConnection implements DtlsTransport {
 
     /// The lower transport.
     private final DatagramTransport lower;
-
-    /// The cipher suites a client offers.
-    private final Set<CipherSuite> cipherSuites;
 
     /// The settings.
     private final DtlsConfig config;
@@ -184,7 +179,7 @@ final class DtlsConnection implements DtlsTransport {
     private volatile DtlsVersion version;
 
     /// The negotiated cipher suite.
-    private volatile CipherSuite suite;
+    private volatile DtlsCipherSuite suite;
 
     /// The negotiated SRTP profile.
     private volatile SrtpProfile srtpProfile;
@@ -209,6 +204,14 @@ final class DtlsConnection implements DtlsTransport {
 
     /// Guards [#srtpKeys] and [#handshakeKeys], so a copy never reads keys being wiped.
     private final Object keysLock = new Object();
+
+    /// The exporter of the configured labels, `null` before the handshake completed and when no label is configured;
+    /// written once and read under [#lock], wiped when the association closes or fails.
+    private KeyingMaterialExporter exporter;
+
+    /// Why the association offers no exporter although labels are configured, or `null`; written once with
+    /// [#exporter] and read under [#lock].
+    private String exporterRefusal;
 
     /// The handshake, `null` before it started; guarded by [#lock].
     private Handshake handshake;
@@ -334,20 +337,9 @@ final class DtlsConnection implements DtlsTransport {
     /// @param lower  the lower transport
     /// @param config the settings
     DtlsConnection(DatagramTransport lower, DtlsConfig config) {
-        this(lower, config, EnumSet.allOf(CipherSuite.class));
-    }
-
-    /// Creates a transport that offers, as a client, only some cipher suites, and takes over the lower transport's
-    /// receiver; the tests use it to negotiate each suite in turn.
-    ///
-    /// @param lower        the lower transport
-    /// @param config       the settings
-    /// @param cipherSuites the suites a client offers, in their usual order of preference
-    DtlsConnection(DatagramTransport lower, DtlsConfig config, Set<CipherSuite> cipherSuites) {
         this.lower = Objects.requireNonNull(lower, "lower cannot be null");
         this.config = Objects.requireNonNull(config, "config cannot be null");
         this.classifier = config.classifier();
-        this.cipherSuites = Set.copyOf(cipherSuites);
         lower.setReceiver(this::onLowerPacket);
     }
 
@@ -476,6 +468,31 @@ final class DtlsConnection implements DtlsTransport {
     }
 
     @Override
+    public byte[] exportKeyingMaterial(String label, byte[] context, int length) {
+        Objects.requireNonNull(label, "label cannot be null");
+        if (!config.exporterLabels().contains(label)) {
+            throw new IllegalArgumentException("exporter label not configured: " + label);
+        }
+        KeyingMaterialExporter keying;
+        lock.lock();
+        try {
+            if (!established || held || closed) {
+                throw new IllegalStateException(closed ? "the association closed and its exporter secrets were wiped"
+                        : held ? "the peer awaits confirmation" : "the handshake has not completed");
+            }
+            if (exporterRefusal != null) {
+                throw new IllegalStateException(exporterRefusal);
+            }
+            keying = exporter;
+        } finally {
+            unlock();
+        }
+        // computed outside the lock, so the reader thread never waits for it; a close meanwhile wipes the secrets
+        // under the exporter's own lock, and the export then throws
+        return keying.export(label, context, length);
+    }
+
+    @Override
     public void updateKeys(boolean requestPeerUpdate) throws IOException {
         lock.lock();
         try {
@@ -506,7 +523,7 @@ final class DtlsConnection implements DtlsTransport {
     @Override
     public DtlsTransport restart() {
         close();
-        return new DtlsConnection(lower, config, cipherSuites);
+        return new DtlsConnection(lower, config);
     }
 
     @Override
@@ -569,11 +586,6 @@ final class DtlsConnection implements DtlsTransport {
         }
     }
 
-    /// {@return the cipher suites a client offers}
-    Set<CipherSuite> cipherSuites() {
-        return cipherSuites;
-    }
-
     /// {@return the settings}
     DtlsConfig config() {
         return config;
@@ -608,7 +620,7 @@ final class DtlsConnection implements DtlsTransport {
     ///
     /// @param version the version
     /// @param suite   the suite
-    void onVersionNegotiated(DtlsVersion version, CipherSuite suite) {
+    void onVersionNegotiated(DtlsVersion version, DtlsCipherSuite suite) {
         this.version = version;
         this.suite = suite;
         records.setVersion(version);
@@ -1442,6 +1454,14 @@ final class DtlsConnection implements DtlsTransport {
             remoteCertificates = handshake.peerChain;
         }
         localCertificate = handshake.localCertificate == null ? null : handshake.localCertificate.certificate();
+        if (!config.exporterLabels().isEmpty()) {
+            if (version == DtlsVersion.DTLS_1_2 && !handshake.extendedMasterSecret) {
+                exporterRefusal = "the peer did not negotiate the extended master secret, without which an attacker "
+                        + "can bring two associations to one master secret";
+            } else {
+                exporter = handshake.keyingMaterialExporter();
+            }
+        }
         handshake.forgetHandshakeSecrets();
         ackScheduled = false;
         // nothing of the handshake epochs is ever released again, so what a forger buffered there is freed
@@ -1858,6 +1878,10 @@ final class DtlsConnection implements DtlsTransport {
             pendingStates.add(next);
             if ((next == DtlsState.CLOSED || next == DtlsState.FAILED) && handshake != null) {
                 handshake.forgetSecrets();
+                var keying = exporter;
+                if (keying != null) {
+                    keying.wipe();
+                }
                 synchronized (keysLock) {
                     if (srtpKeys != null) {
                         srtpKeys.wipe();

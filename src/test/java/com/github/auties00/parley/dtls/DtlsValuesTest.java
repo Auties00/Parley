@@ -225,11 +225,11 @@ class DtlsValuesTest {
         @CsvSource({"true", "false"})
         @DisplayName("never offers or knows the SHA-1 signature schemes, as RFC 9155 requires")
         void noSha1Schemes(boolean includeLegacy) throws DtlsException {
-            var offered = Handshake.readSignatureAlgorithms(Handshake.signatureAlgorithms(includeLegacy));
+            var offered = Handshake.readSignatureAlgorithms(Handshake.signatureAlgorithms(List.of(DtlsSignatureScheme.values()), includeLegacy));
             assertFalse(offered.contains(0x0203));
             assertFalse(offered.contains(0x0201));
-            assertEquals(Optional.empty(), SignatureScheme.ofId(0x0203));
-            assertEquals(Optional.empty(), SignatureScheme.ofId(0x0201));
+            assertEquals(Optional.empty(), DtlsSignatureScheme.ofId(0x0203));
+            assertEquals(Optional.empty(), DtlsSignatureScheme.ofId(0x0201));
         }
 
         @Test

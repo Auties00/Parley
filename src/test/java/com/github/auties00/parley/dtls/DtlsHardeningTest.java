@@ -217,8 +217,8 @@ class DtlsHardeningTest {
             var layer = new RecordLayer();
             layer.setVersion(DtlsVersion.DTLS_1_3);
             var secret = new byte[32];
-            var retired = Dtls13RecordCipher.fromSecret(CipherSuite.TLS_AES_128_GCM_SHA256, secret);
-            var current = Dtls13RecordCipher.fromSecret(CipherSuite.TLS_AES_128_GCM_SHA256, secret);
+            var retired = Dtls13RecordCipher.fromSecret(DtlsCipherSuite.TLS_AES_128_GCM_SHA256, secret);
+            var current = Dtls13RecordCipher.fromSecret(DtlsCipherSuite.TLS_AES_128_GCM_SHA256, secret);
             layer.installWrite(3, retired);
             layer.installWrite(4, current);
             layer.retireWriteEpochsBelow(4);

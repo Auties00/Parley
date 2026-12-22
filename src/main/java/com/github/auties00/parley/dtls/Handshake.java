@@ -85,7 +85,7 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
     DtlsVersion version;
 
     /// The negotiated cipher suite, `null` until the `ServerHello`.
-    CipherSuite suite;
+    DtlsCipherSuite suite;
 
     /// The negotiated SRTP profile, `null` when none is agreed yet.
     SrtpProfile profile;
@@ -132,6 +132,9 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
 
     /// The DTLS 1.3 exporter master secret.
     byte[] exporterSecret;
+
+    /// Whether the DTLS 1.2 extended master secret was negotiated.
+    boolean extendedMasterSecret;
 
     /// Creates the state of a handshake.
     ///
@@ -276,13 +279,21 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
         return new UseSrtp(List.copyOf(profiles), listed, mki);
     }
 
-    /// {@return the data of a `signature_algorithms` extension}
+    /// {@return the data of a `signature_algorithms` extension listing the configured schemes}
     ///
     /// @param includeLegacy whether to include the DTLS 1.2-only schemes
-    static byte[] signatureAlgorithms(boolean includeLegacy) {
+    final byte[] signatureAlgorithms(boolean includeLegacy) {
+        return signatureAlgorithms(config.signatureSchemes(), includeLegacy);
+    }
+
+    /// {@return the data of a `signature_algorithms` extension}
+    ///
+    /// @param configured    the schemes, in preference order
+    /// @param includeLegacy whether to include the DTLS 1.2-only schemes
+    static byte[] signatureAlgorithms(List<DtlsSignatureScheme> configured, boolean includeLegacy) {
         var writer = new TlsWriter();
         var mark = writer.open16();
-        for (var scheme : SignatureScheme.advertised(includeLegacy)) {
+        for (var scheme : DtlsSignatureScheme.advertised(configured, includeLegacy)) {
             writer.u16(scheme.id());
         }
         writer.close(mark);
@@ -312,11 +323,11 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
         return values;
     }
 
-    /// {@return the data of a `supported_groups` extension listing every group of this library}
-    static byte[] supportedGroups() {
+    /// {@return the data of a `supported_groups` extension listing the configured groups}
+    final byte[] supportedGroups() {
         var writer = new TlsWriter();
         var mark = writer.open16();
-        for (var group : NamedGroup.values()) {
+        for (var group : config.namedGroups()) {
             writer.u16(group.id());
         }
         writer.close(mark);
@@ -484,7 +495,8 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
                                                       DtlsVersion version) {
         for (var certificate : config.certificates()) {
             if (types.contains(certificate.keyType())
-                    && SignatureScheme.choose(certificate.privateKey(), peerSchemes, version).isPresent()) {
+                    && DtlsSignatureScheme.choose(config.signatureSchemes(), certificate.privateKey(), peerSchemes,
+                    version).isPresent()) {
                 return Optional.of(certificate);
             }
         }
@@ -498,7 +510,7 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
     /// @throws DtlsException if no scheme fits the local key or signing fails
     final byte[] signature(List<Integer> peerSchemes, byte[] signed) throws DtlsException {
         var key = localCertificate.privateKey();
-        var scheme = SignatureScheme.choose(key, peerSchemes, version)
+        var scheme = DtlsSignatureScheme.choose(config.signatureSchemes(), key, peerSchemes, version)
                 .orElseThrow(() -> new DtlsException(DtlsAlert.HANDSHAKE_FAILURE, "no common signature scheme"));
         return new TlsWriter(256).u16(scheme.id()).vector16(scheme.sign(key, signed)).toByteArray();
     }
@@ -513,7 +525,7 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
         var code = reader.u16();
         var signature = reader.vector16();
         var key = peerCertificate.getPublicKey();
-        var scheme = SignatureScheme.ofId(code)
+        var scheme = DtlsSignatureScheme.ofId(code)
                 .filter(candidate -> offered.contains(code) && candidate.accepts(key, version))
                 .orElseThrow(() -> new DtlsException(DtlsAlert.ILLEGAL_PARAMETER, "unacceptable signature scheme 0x"
                         + Integer.toHexString(code)));
@@ -524,7 +536,8 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
 
     /// {@return the scheme codes this side advertises, as a list}
     final List<Integer> advertisedSchemes() {
-        return SignatureScheme.advertised(version != DtlsVersion.DTLS_1_3).stream().map(SignatureScheme::id).toList();
+        return DtlsSignatureScheme.advertised(config.signatureSchemes(), version != DtlsVersion.DTLS_1_3).stream()
+                .map(DtlsSignatureScheme::id).toList();
     }
 
     /// Derives the DTLS 1.2 master secret and installs the epoch 1 keys of both directions.
@@ -685,10 +698,64 @@ abstract sealed class Handshake permits ClientHandshake, ServerHandshake {
     final byte[] export(String label, int length) {
         var hash = suite.hash();
         if (version == DtlsVersion.DTLS_1_3) {
-            var secret = Hkdf.deriveSecret(hash, exporterSecret, label, hash.hash(new byte[0]));
-            return Hkdf.expandLabel(hash, secret, "exporter", hash.hash(new byte[0]), length);
+            var secret = KeyingMaterialExporter.labelSecret13(hash, Hkdf.DTLS13, exporterSecret, label);
+            try {
+                return KeyingMaterialExporter.expand13(hash, Hkdf.DTLS13, secret, null, length);
+            } finally {
+                wipe(secret);
+            }
         }
-        return TlsPrf.compute(hash, masterSecret, label, TlsPrf.concat(clientRandom, serverRandom), length);
+        return KeyingMaterialExporter.export12(hash, masterSecret, TlsPrf.concat(clientRandom, serverRandom), label,
+                null, length);
+    }
+
+    /// {@return the exporter of the configured labels, built from the secrets the handshake still holds, or `null`
+    /// when no label is configured}
+    ///
+    /// Called once the handshake completed, before [#forgetHandshakeSecrets()] wipes those secrets.
+    final KeyingMaterialExporter keyingMaterialExporter() {
+        var labels = config.exporterLabels();
+        if (labels.isEmpty()) {
+            return null;
+        }
+        return version == DtlsVersion.DTLS_1_3
+                ? KeyingMaterialExporter.dtls13(suite.hash(), Hkdf.DTLS13, exporterSecret, labels)
+                : KeyingMaterialExporter.dtls12(suite.hash(), masterSecret, clientRandom, serverRandom, labels);
+    }
+
+    /// Writes the extensions of the application's own, after this library's.
+    ///
+    /// @param writer the writer, inside the extensions vector
+    /// @param data   the data of each extension, by type, in order
+    static void writeCustomExtensions(TlsWriter writer, Map<Integer, byte[]> data) {
+        for (var entry : data.entrySet()) {
+            writeExtension(writer, entry.getKey(), entry.getValue());
+        }
+    }
+
+    /// {@return a copy of the data an extension's callback returned, checked against the 16-bit length bound}
+    ///
+    /// @param extension the extension
+    /// @param data      the data, not `null`
+    /// @throws DtlsException with `internal_error` if the data is too long
+    static byte[] checkedExtensionData(DtlsExtension extension, byte[] data) throws DtlsException {
+        if (data.length > DtlsExtension.MAX_DATA_LENGTH) {
+            throw new DtlsException(DtlsAlert.INTERNAL_ERROR, "extension " + extension.type() + " returned "
+                    + data.length + " bytes, above " + DtlsExtension.MAX_DATA_LENGTH);
+        }
+        return data.clone();
+    }
+
+    /// {@return the failure a callback of an extension threw, given `handshake_failure` when it names no alert}
+    ///
+    /// @param extension the extension
+    /// @param failure   what it threw
+    static DtlsException extensionFailure(DtlsExtension extension, DtlsException failure) {
+        if (failure.alert().isPresent()) {
+            return failure;
+        }
+        return new DtlsException(DtlsAlert.HANDSHAKE_FAILURE, false,
+                "extension " + extension.type() + " refused the handshake: " + failure.getMessage(), failure);
     }
 
     /// {@return the SRTP keys of the negotiated profile, assigned to this side's role}

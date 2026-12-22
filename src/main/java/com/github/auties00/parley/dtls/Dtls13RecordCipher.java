@@ -91,7 +91,7 @@ final class Dtls13RecordCipher {
     ///
     /// @param suite  the negotiated suite
     /// @param secret the traffic secret
-    static Dtls13RecordCipher fromSecret(CipherSuite suite, byte[] secret) {
+    static Dtls13RecordCipher fromSecret(DtlsCipherSuite suite, byte[] secret) {
         var hash = suite.hash();
         var aead = suite.aead();
         var key = Hkdf.expandLabel(hash, secret, "key", new byte[0], aead.keyLength());

@@ -31,7 +31,7 @@ class DtlsApplicationDataTest {
     @EnumSource(value = DtlsVersion.class, names = {"DTLS_1_2", "DTLS_1_3"})
     @DisplayName("hands each decrypted payload over at the start of an array of its own and leaves the sender's array intact")
     void handsOverPlaintext(DtlsVersion version) throws Exception {
-        try (var pair = DtlsSecurityTest.connect(version, Set.of(CipherSuite.values()))) {
+        try (var pair = DtlsSecurityTest.connect(version, Set.of(DtlsCipherSuite.values()))) {
             var owned = new LinkedBlockingQueue<ByteBuffer>();
             var borrowed = new LinkedBlockingQueue<ByteBuffer>();
             pair.server().applicationData().setReceiver(new OwnedPacketReceiver() {

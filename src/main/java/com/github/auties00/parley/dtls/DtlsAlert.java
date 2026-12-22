@@ -67,7 +67,13 @@ public enum DtlsAlert {
     UNSUPPORTED_EXTENSION(110),
 
     /// `certificate_required` (116): the peer sent no certificate although one is required.
-    CERTIFICATE_REQUIRED(116);
+    CERTIFICATE_REQUIRED(116),
+
+    /// `no_application_protocol` (120): the server supports none of the application protocols the client offered
+    /// with ALPN, which an application negotiates through a [DtlsExtension].
+    ///
+    /// @spec https://www.rfc-editor.org/rfc/rfc7301.html RFC 7301: Transport Layer Security (TLS) Application-Layer Protocol Negotiation Extension
+    NO_APPLICATION_PROTOCOL(120);
 
     /// The alert description code.
     private final int code;

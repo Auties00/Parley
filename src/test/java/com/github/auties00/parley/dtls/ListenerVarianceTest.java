@@ -44,7 +44,7 @@ class ListenerVarianceTest {
     void dtlsStatesReachAGenericSink() throws Exception {
         var events = new LinkedBlockingQueue<Object>();
         Consumer<Object> sink = events::add;
-        try (var pair = DtlsSecurityTest.connect(DtlsVersion.DTLS_1_3, Set.of(CipherSuite.values()))) {
+        try (var pair = DtlsSecurityTest.connect(DtlsVersion.DTLS_1_3, Set.of(DtlsCipherSuite.values()))) {
             pair.client().setStateListener(sink);
             pair.client().close();
             assertEquals(DtlsState.CLOSED, events.poll(10, TimeUnit.SECONDS));

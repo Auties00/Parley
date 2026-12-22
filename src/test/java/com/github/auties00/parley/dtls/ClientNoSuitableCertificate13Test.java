@@ -40,7 +40,7 @@ class ClientNoSuitableCertificate13Test {
                     client.onMessage(new HandshakeMessage(message.type(), seq, body.toByteArray()), item.epoch());
                 }
                 case HandshakeMessage.CERTIFICATE_VERIFY -> {
-                    var scheme = SignatureScheme.ECDSA_SECP256R1_SHA256;
+                    var scheme = DtlsSignatureScheme.ECDSA_SECP256R1_SHA256;
                     var signature = scheme.sign(SERVER.privateKey(), client.certificateVerifyContent13(true));
                     var body = new TlsWriter(128).u16(scheme.id()).vector16(signature).toByteArray();
                     client.onMessage(new HandshakeMessage(message.type(), seq, body), item.epoch());

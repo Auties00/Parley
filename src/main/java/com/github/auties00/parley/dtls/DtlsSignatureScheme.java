@@ -10,20 +10,23 @@ import java.security.interfaces.EdECKey;
 import java.security.interfaces.RSAKey;
 import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PSSParameterSpec;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
-/// The signature schemes this library signs and verifies handshake messages with, in its order of preference.
+/// The signature schemes this library signs and verifies handshake messages with, in its default order of preference.
 ///
 /// DTLS 1.3 binds an ECDSA scheme to its curve and allows RSA only with PSS; DTLS 1.2 pairs any ECDSA curve with any
 /// hash and also allows PKCS #1 v1.5. No SHA-1 or MD5 scheme is implemented: a peer that signs with one is refused
 /// with `illegal_parameter`, as no such code is ever offered.
 ///
+/// [DtlsConfig#withSignatureSchemes(java.util.List)] restricts and orders the schemes a transport lists in
+/// `signature_algorithms` and its certificate requests, signs with and accepts; by default it uses every constant, in
+/// declaration order.
+///
 /// @spec https://www.rfc-editor.org/rfc/rfc8446.html RFC 8446: The Transport Layer Security (TLS) Protocol Version 1.3
 /// @spec https://www.rfc-editor.org/rfc/rfc5246.html RFC 5246: The Transport Layer Security (TLS) Protocol Version 1.2
 /// @spec https://www.rfc-editor.org/rfc/rfc9155.html RFC 9155: Deprecating MD5 and SHA-1 Signature Hashes in TLS 1.2 and DTLS 1.2
-enum SignatureScheme {
+public enum DtlsSignatureScheme {
     /// `ecdsa_secp256r1_sha256`.
     ECDSA_SECP256R1_SHA256(0x0403, "SHA256withECDSA", KeyType.EC, 256, true, null),
 
@@ -76,7 +79,7 @@ enum SignatureScheme {
     private final PSSParameterSpec pss;
 
     /// Creates a scheme constant.
-    SignatureScheme(int id, String algorithm, KeyType keyType, int curveBits, boolean tls13, PSSParameterSpec pss) {
+    DtlsSignatureScheme(int id, String algorithm, KeyType keyType, int curveBits, boolean tls13, PSSParameterSpec pss) {
         this.id = id;
         this.algorithm = algorithm;
         this.keyType = keyType;
@@ -88,7 +91,7 @@ enum SignatureScheme {
     /// {@return the scheme with an IANA code, or an empty optional for one this library does not implement}
     ///
     /// @param id the code
-    static Optional<SignatureScheme> ofId(int id) {
+    static Optional<DtlsSignatureScheme> ofId(int id) {
         for (var scheme : values()) {
             if (scheme.id == id) {
                 return Optional.of(scheme);
@@ -97,20 +100,23 @@ enum SignatureScheme {
         return Optional.empty();
     }
 
-    /// {@return the schemes this library advertises in `signature_algorithms`, in preference order}
+    /// {@return the schemes of `configured` a transport advertises in `signature_algorithms`, in their order}
     ///
+    /// @param configured    the configured schemes, in preference order
     /// @param includeLegacy whether to include the DTLS 1.2-only schemes
-    static List<SignatureScheme> advertised(boolean includeLegacy) {
-        return Arrays.stream(values()).filter(scheme -> includeLegacy || scheme.tls13).toList();
+    static List<DtlsSignatureScheme> advertised(List<DtlsSignatureScheme> configured, boolean includeLegacy) {
+        return configured.stream().filter(scheme -> includeLegacy || scheme.tls13).toList();
     }
 
-    /// {@return the first scheme, in this library's preference, that the peer lists and that signs with `key`}
+    /// {@return the first scheme of `configured` that the peer lists and that signs with `key`}
     ///
+    /// @param configured  the configured schemes, in preference order
     /// @param key         the signing key
     /// @param peerSchemes the codes the peer listed
-    /// @param version     the negotiated version
-    static Optional<SignatureScheme> choose(PrivateKey key, List<Integer> peerSchemes, DtlsVersion version) {
-        for (var scheme : values()) {
+    /// @param version     the negotiated version, or `null` while a DTLS 1.2 server still chooses its certificate
+    static Optional<DtlsSignatureScheme> choose(List<DtlsSignatureScheme> configured, PrivateKey key,
+                                                List<Integer> peerSchemes, DtlsVersion version) {
+        for (var scheme : configured) {
             if (peerSchemes.contains(scheme.id) && scheme.accepts(key, version)) {
                 return Optional.of(scheme);
             }
@@ -118,9 +124,14 @@ enum SignatureScheme {
         return Optional.empty();
     }
 
-    /// {@return the IANA code}
-    int id() {
+    /// {@return the IANA code of the scheme, the 16-bit value of `signature_algorithms`}
+    public int id() {
         return id;
+    }
+
+    /// {@return whether DTLS 1.3 allows the scheme; the PKCS #1 v1.5 schemes are DTLS 1.2 only}
+    public boolean allowedInDtls13() {
+        return tls13;
     }
 
     /// {@return whether the scheme may be used with a key in a version}

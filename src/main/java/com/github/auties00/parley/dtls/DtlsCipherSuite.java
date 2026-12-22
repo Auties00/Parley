@@ -1,17 +1,20 @@
 package com.github.auties00.parley.dtls;
 
-import java.util.List;
 import java.util.Optional;
 
-/// The cipher suites this library negotiates, in its order of preference within each version.
+/// The cipher suites this library negotiates, in its default order of preference within each version.
 ///
 /// The DTLS 1.2 suites are ECDHE key exchanges authenticated by the certificate's key type; the DTLS 1.3 suites name
 /// only the record protection and the hash, since the key exchange and the signature are negotiated separately.
+/// Every suite is an AEAD suite with forward secrecy: no suite of a weaker kind exists to enable.
+///
+/// [DtlsConfig#withCipherSuites(java.util.List)] restricts and orders the suites a transport offers and accepts; by
+/// default it uses every constant, in declaration order.
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc5289.html RFC 5289: TLS Elliptic Curve Cipher Suites with SHA-256/384 and AES Galois Counter Mode (GCM)
 /// @spec https://www.rfc-editor.org/rfc/rfc7905.html RFC 7905: ChaCha20-Poly1305 Cipher Suites for Transport Layer Security (TLS)
 /// @spec https://www.rfc-editor.org/rfc/rfc8446.html RFC 8446: The Transport Layer Security (TLS) Protocol Version 1.3
-enum CipherSuite {
+public enum DtlsCipherSuite {
     /// `TLS_AES_128_GCM_SHA256`.
     TLS_AES_128_GCM_SHA256(0x1301, DtlsVersion.DTLS_1_3, null, Aead.AES_128_GCM, HashAlgorithm.SHA256),
 
@@ -58,7 +61,7 @@ enum CipherSuite {
     private final HashAlgorithm hash;
 
     /// Creates a suite constant.
-    CipherSuite(int id, DtlsVersion version, KeyType keyType, Aead aead, HashAlgorithm hash) {
+    DtlsCipherSuite(int id, DtlsVersion version, KeyType keyType, Aead aead, HashAlgorithm hash) {
         this.id = id;
         this.version = version;
         this.keyType = keyType;
@@ -69,7 +72,7 @@ enum CipherSuite {
     /// {@return the suite with an IANA code, or an empty optional for a code this library does not implement}
     ///
     /// @param id the code
-    static Optional<CipherSuite> ofId(int id) {
+    static Optional<DtlsCipherSuite> ofId(int id) {
         for (var suite : values()) {
             if (suite.id == id) {
                 return Optional.of(suite);
@@ -78,20 +81,13 @@ enum CipherSuite {
         return Optional.empty();
     }
 
-    /// {@return the suites of a version, in preference order}
-    ///
-    /// @param version the version
-    static List<CipherSuite> of(DtlsVersion version) {
-        return java.util.Arrays.stream(values()).filter(suite -> suite.version == version).toList();
-    }
-
-    /// {@return the IANA code}
-    int id() {
+    /// {@return the IANA code of the suite, the 16-bit value of the `cipher_suites` list}
+    public int id() {
         return id;
     }
 
-    /// {@return the version the suite belongs to}
-    DtlsVersion version() {
+    /// {@return the version the suite belongs to: a suite is negotiated only in its own version}
+    public DtlsVersion version() {
         return version;
     }
 

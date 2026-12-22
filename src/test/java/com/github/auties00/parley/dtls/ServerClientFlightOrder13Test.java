@@ -48,7 +48,7 @@ class ServerClientFlightOrder13Test {
         driver.server.onMessage(verify, 2);
         // a second CertificateVerify, validly signed over the transcript that now holds the first one
         var signed = driver.server.certificateVerifyContent13(false);
-        var scheme = SignatureScheme.ECDSA_SECP256R1_SHA256;
+        var scheme = DtlsSignatureScheme.ECDSA_SECP256R1_SHA256;
         var body = new TlsWriter(128).u16(scheme.id()).vector16(scheme.sign(CLIENT.privateKey(), signed)).toByteArray();
         var second = new HandshakeMessage(HandshakeMessage.CERTIFICATE_VERIFY, verify.messageSeq() + 1, body);
         var failure = assertThrows(DtlsException.class, () -> driver.server.onMessage(second, 2),

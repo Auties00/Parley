@@ -174,8 +174,8 @@ class RecordCodecTest {
             reader.setVersion(DtlsVersion.DTLS_1_3);
             for (var epoch = 2; epoch <= 5; epoch++) {
                 secret[0] = (byte) epoch;
-                writer.installWrite(epoch, Dtls13RecordCipher.fromSecret(CipherSuite.TLS_CHACHA20_POLY1305_SHA256, secret));
-                reader.installRead(epoch, Dtls13RecordCipher.fromSecret(CipherSuite.TLS_CHACHA20_POLY1305_SHA256, secret));
+                writer.installWrite(epoch, Dtls13RecordCipher.fromSecret(DtlsCipherSuite.TLS_CHACHA20_POLY1305_SHA256, secret));
+                reader.installRead(epoch, Dtls13RecordCipher.fromSecret(DtlsCipherSuite.TLS_CHACHA20_POLY1305_SHA256, secret));
             }
             return new RecordLayer[]{writer, reader};
         }
@@ -352,8 +352,8 @@ class RecordCodecTest {
             reader.setVersion(DtlsVersion.DTLS_1_3);
             for (var epoch : new long[]{3, 4, 7}) {
                 secret[0] = (byte) epoch;
-                writer.installWrite(epoch, Dtls13RecordCipher.fromSecret(CipherSuite.TLS_AES_128_GCM_SHA256, secret));
-                reader.installRead(epoch, Dtls13RecordCipher.fromSecret(CipherSuite.TLS_AES_128_GCM_SHA256, secret));
+                writer.installWrite(epoch, Dtls13RecordCipher.fromSecret(DtlsCipherSuite.TLS_AES_128_GCM_SHA256, secret));
+                reader.installRead(epoch, Dtls13RecordCipher.fromSecret(DtlsCipherSuite.TLS_AES_128_GCM_SHA256, secret));
             }
             assertEquals(7, reader.newestReadEpoch13());
             // epochs 3 and 7 share their low bits: a record of epoch 7 opens, one of epoch 3 is tried with 7's key
@@ -373,8 +373,8 @@ class RecordCodecTest {
             assertEquals(failures, reader.authenticationFailures(), "a record of a dropped epoch is not opened");
 
             secret[0] = 8;
-            writer.installWrite(8, Dtls13RecordCipher.fromSecret(CipherSuite.TLS_AES_128_GCM_SHA256, secret));
-            reader.installRead(8, Dtls13RecordCipher.fromSecret(CipherSuite.TLS_AES_128_GCM_SHA256, secret));
+            writer.installWrite(8, Dtls13RecordCipher.fromSecret(DtlsCipherSuite.TLS_AES_128_GCM_SHA256, secret));
+            reader.installRead(8, Dtls13RecordCipher.fromSecret(DtlsCipherSuite.TLS_AES_128_GCM_SHA256, secret));
             assertEquals(8, reader.newestReadEpoch13());
             var eight = decode(reader, writer.encode(RecordLayer.APPLICATION_DATA, 8, new byte[20], 0xFEFD).bytes());
             assertEquals(8, eight.getFirst().epoch());

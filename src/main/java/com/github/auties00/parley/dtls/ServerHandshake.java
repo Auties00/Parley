@@ -55,13 +55,10 @@ final class ServerHandshake extends Handshake {
     private List<Integer> clientSchemes = List.of();
 
     /// The DTLS 1.2 group.
-    private NamedGroup group;
+    private DtlsNamedGroup group;
 
     /// The DTLS 1.2 ephemeral key pair.
     private java.security.KeyPair ephemeral;
-
-    /// Whether the DTLS 1.2 extended master secret was negotiated.
-    private boolean extendedMasterSecret;
 
     /// Whether the client's `CertificateVerify` verified.
     private boolean clientVerified;
@@ -73,8 +70,8 @@ final class ServerHandshake extends Handshake {
     /// @param requireSrtp        whether an SRTP profile must be agreed
     ServerHandshake(DtlsConnection connection, DtlsCertificateVerifier verifier, boolean requireSrtp) {
         super(connection, verifier, requireSrtp);
-        this.support12 = config.versions().contains(DtlsVersion.DTLS_1_2);
-        this.support13 = config.versions().contains(DtlsVersion.DTLS_1_3);
+        this.support12 = ClientHandshake.offers(config, DtlsVersion.DTLS_1_2);
+        this.support13 = ClientHandshake.offers(config, DtlsVersion.DTLS_1_3);
     }
 
     @Override
@@ -171,7 +168,7 @@ final class ServerHandshake extends Handshake {
         }
         var schemes = extensions.get(EXT_SIGNATURE_ALGORITHMS);
         var acceptedSchemes = schemes == null ? DEFAULT_SCHEMES_12 : readSignatureAlgorithms(schemes);
-        CipherSuite chosen = null;
+        DtlsCipherSuite chosen = null;
         DtlsCertificate certificate = null;
         var groupsData = extensions.get(EXT_SUPPORTED_GROUPS);
         List<Integer> offeredGroups = null;
@@ -182,7 +179,8 @@ final class ServerHandshake extends Handshake {
         }
         // the certificates are in the configured preference order, so they are tried before the suites
         for (var candidateCertificate : config.certificates()) {
-            if (SignatureScheme.choose(candidateCertificate.privateKey(), acceptedSchemes, version).isEmpty()) {
+            if (DtlsSignatureScheme.choose(config.signatureSchemes(), candidateCertificate.privateKey(), acceptedSchemes,
+                    version).isEmpty()) {
                 continue;
             }
             // an ECDSA certificate must be on a curve the client lists (RFC 8422 section 5.1)
@@ -190,8 +188,8 @@ final class ServerHandshake extends Handshake {
                     && !offeredGroups.contains(curveGroup(ec))) {
                 continue;
             }
-            for (var candidate : CipherSuite.of(DtlsVersion.DTLS_1_2)) {
-                if (suites.contains(candidate.id())
+            for (var candidate : config.cipherSuites()) {
+                if (candidate.version() == DtlsVersion.DTLS_1_2 && suites.contains(candidate.id())
                         && candidate.keyType().orElseThrow() == candidateCertificate.keyType()) {
                     chosen = candidate;
                     break;
@@ -221,7 +219,8 @@ final class ServerHandshake extends Handshake {
         if (renegotiation != null && !Arrays.equals(renegotiation, new byte[]{0})) {
             throw new DtlsException(DtlsAlert.HANDSHAKE_FAILURE, "non-empty renegotiation_info in an initial handshake");
         }
-        var secureRenegotiation = renegotiation != null || suites.contains(CipherSuite.EMPTY_RENEGOTIATION_INFO_SCSV);
+        var secureRenegotiation = renegotiation != null || suites.contains(DtlsCipherSuite.EMPTY_RENEGOTIATION_INFO_SCSV);
+        var customAnswers = negotiateCustomExtensions(DtlsVersion.DTLS_1_2, extensions);
         version = DtlsVersion.DTLS_1_2;
         clientRandom = random;
         sendSeq = message.messageSeq();
@@ -255,6 +254,7 @@ final class ServerHandshake extends Handshake {
         if (extensions.containsKey(EXT_EC_POINT_FORMATS)) {
             writeExtension(hello, EXT_EC_POINT_FORMATS, new byte[]{1, 0});
         }
+        writeCustomExtensions(hello, customAnswers);
         hello.close(list);
         var flight = new ArrayList<Outgoing>();
         flight.add(add(newMessage(HandshakeMessage.SERVER_HELLO, hello.toByteArray()), 0));
@@ -363,14 +363,14 @@ final class ServerHandshake extends Handshake {
             reader.expectEnd();
             retry = openRetryCookie(retryCookie, random);
         }
-        CipherSuite chosen = null;
+        DtlsCipherSuite chosen = null;
         if (retry != null) {
             if (suites.contains(retry.suite().id())) {
                 chosen = retry.suite();
             }
         } else {
-            for (var candidate : CipherSuite.of(DtlsVersion.DTLS_1_3)) {
-                if (suites.contains(candidate.id())) {
+            for (var candidate : config.cipherSuites()) {
+                if (candidate.version() == DtlsVersion.DTLS_1_3 && suites.contains(candidate.id())) {
                     chosen = candidate;
                     break;
                 }
@@ -379,8 +379,8 @@ final class ServerHandshake extends Handshake {
         if (chosen == null) {
             throw new DtlsException(DtlsAlert.HANDSHAKE_FAILURE, "the client offers no DTLS 1.3 cipher suite");
         }
-        NamedGroup selected = null;
-        for (var candidate : NamedGroup.values()) {
+        DtlsNamedGroup selected = null;
+        for (var candidate : config.namedGroups()) {
             if (shares.containsKey(candidate)) {
                 selected = candidate;
                 break;
@@ -405,6 +405,7 @@ final class ServerHandshake extends Handshake {
         }
         var certificate = chooseCertificate(acceptedSchemes, List.of(KeyType.EC, KeyType.RSA), DtlsVersion.DTLS_1_3)
                 .orElseThrow(() -> new DtlsException(DtlsAlert.HANDSHAKE_FAILURE, "no certificate fits the client's schemes"));
+        var customAnswers = negotiateCustomExtensions(DtlsVersion.DTLS_1_3, extensions);
         var keyPair = selected.generate();
         var shared = selected.agree(keyPair, shares.get(selected));
         version = DtlsVersion.DTLS_1_3;
@@ -444,6 +445,7 @@ final class ServerHandshake extends Handshake {
                     if (profile != null) {
                         writeExtension(encrypted, EXT_USE_SRTP, useSrtp(List.of(profile)));
                     }
+                    writeCustomExtensions(encrypted, customAnswers);
                     encrypted.close(encryptedList);
                     yield encrypted.toByteArray();
                 }
@@ -473,8 +475,8 @@ final class ServerHandshake extends Handshake {
     /// @param random      the hello's random, which the cookie binds
     /// @param chosen      the suite
     /// @param group       the group to share a key for, or `null` when the hello shares a usable one
-    private void sendHelloRetryRequest(HandshakeMessage clientHello, byte[] random, CipherSuite chosen,
-                                       NamedGroup group) throws IOException {
+    private void sendHelloRetryRequest(HandshakeMessage clientHello, byte[] random, DtlsCipherSuite chosen,
+                                       DtlsNamedGroup group) throws IOException {
         var cookie = retryCookie(random, chosen, group, chosen.hash().hash(clientHello.tlsEncoding()));
         var retry = new HandshakeMessage(HandshakeMessage.SERVER_HELLO, clientHello.messageSeq(),
                 helloRetryRequestBody(chosen, group, cookie));
@@ -486,7 +488,7 @@ final class ServerHandshake extends Handshake {
     /// @param chosen the suite
     /// @param group  the requested group, or `null`
     /// @param cookie the cookie
-    private static byte[] helloRetryRequestBody(CipherSuite chosen, NamedGroup group, byte[] cookie) {
+    private static byte[] helloRetryRequestBody(DtlsCipherSuite chosen, DtlsNamedGroup group, byte[] cookie) {
         var body = new TlsWriter(128).u16(DtlsVersion.DTLS_1_2.wireValue()).bytes(HELLO_RETRY_REQUEST_RANDOM)
                 .vector8(new byte[0]).u16(chosen.id()).u8(0);
         var list = body.open16();
@@ -505,7 +507,7 @@ final class ServerHandshake extends Handshake {
     /// ```text
     /// suite(2) || group(2) || hash(32 or 48) || HMAC-SHA256("hrr" || random || suite || group || hash)(32)
     /// ```
-    private byte[] retryCookie(byte[] random, CipherSuite chosen, NamedGroup group, byte[] firstHelloHash) {
+    private byte[] retryCookie(byte[] random, DtlsCipherSuite chosen, DtlsNamedGroup group, byte[] firstHelloHash) {
         var state = new TlsWriter(4 + firstHelloHash.length).u16(chosen.id()).u16(group == null ? 0 : group.id())
                 .bytes(firstHelloHash).toByteArray();
         return TlsPrf.concat(state, retryCookieTag(random, state));
@@ -531,9 +533,9 @@ final class ServerHandshake extends Handshake {
                 var suiteId = reader.u16();
                 var groupId = reader.u16();
                 var hash = reader.bytes(reader.remaining());
-                var chosen = CipherSuite.ofId(suiteId).orElse(null);
+                var chosen = DtlsCipherSuite.ofId(suiteId).orElse(null);
                 if (chosen != null && hash.length == chosen.hash().length()) {
-                    return new RetryCookie(chosen, groupId == 0 ? null : NamedGroup.ofId(groupId).orElse(null), hash);
+                    return new RetryCookie(chosen, groupId == 0 ? null : DtlsNamedGroup.ofId(groupId).orElse(null), hash);
                 }
             }
         }
@@ -545,7 +547,7 @@ final class ServerHandshake extends Handshake {
     /// @param suite          the suite the retry request chose
     /// @param group          the group it asked a key share for, or `null`
     /// @param firstHelloHash the hash of the hello it answered, which starts the transcript
-    private record RetryCookie(CipherSuite suite, NamedGroup group, byte[] firstHelloHash) {
+    private record RetryCookie(DtlsCipherSuite suite, DtlsNamedGroup group, byte[] firstHelloHash) {
     }
 
     /// Handles a DTLS 1.3 message of the client's final flight.
@@ -585,9 +587,42 @@ final class ServerHandshake extends Handshake {
         }
     }
 
+    /// {@return the answers of the extensions of the application's own to the client's hello, by type}
+    ///
+    /// @param negotiated the version the hello is accepted in
+    /// @param offered    the hello's extensions
+    /// @throws DtlsException if an extension refuses the hello, answers an extension the client did not offer, or
+    ///                       returns too much data
+    private Map<Integer, byte[]> negotiateCustomExtensions(DtlsVersion negotiated, Map<Integer, byte[]> offered)
+            throws DtlsException {
+        var extensions = config.extensions();
+        if (extensions.isEmpty()) {
+            return Map.of();
+        }
+        var answers = new LinkedHashMap<Integer, byte[]>();
+        for (var extension : extensions) {
+            var data = offered.get(extension.type());
+            byte[] answer;
+            try {
+                answer = extension.negotiate(negotiated, data == null ? null : data.clone());
+            } catch (DtlsException exception) {
+                throw extensionFailure(extension, exception);
+            }
+            if (answer == null) {
+                continue;
+            }
+            if (data == null) {
+                throw new DtlsException(DtlsAlert.INTERNAL_ERROR,
+                        "extension " + extension.type() + " answered although the client did not offer it");
+            }
+            answers.put(extension.type(), checkedExtensionData(extension, answer));
+        }
+        return answers;
+    }
+
     /// {@return the key shares of a `key_share` extension, by supported group}
-    private static Map<NamedGroup, PublicKey> readKeyShares(byte[] data) throws DtlsException {
-        var shares = new LinkedHashMap<NamedGroup, PublicKey>();
+    private static Map<DtlsNamedGroup, PublicKey> readKeyShares(byte[] data) throws DtlsException {
+        var shares = new LinkedHashMap<DtlsNamedGroup, PublicKey>();
         if (data == null) {
             return shares;
         }
@@ -597,7 +632,7 @@ final class ServerHandshake extends Handshake {
         while (list.hasRemaining()) {
             var id = list.u16();
             var key = list.vector16();
-            var group = NamedGroup.ofId(id);
+            var group = DtlsNamedGroup.ofId(id);
             if (group.isPresent()) {
                 if (shares.containsKey(group.get())) {
                     throw new DtlsException(DtlsAlert.ILLEGAL_PARAMETER, "key share repeated");
@@ -618,16 +653,20 @@ final class ServerHandshake extends Handshake {
         };
     }
 
-    /// {@return this side's preferred group among those the client supports}
-    private static NamedGroup chooseGroup(Map<Integer, byte[]> extensions) throws DtlsException {
+    /// {@return this side's preferred configured group among those the client supports}
+    ///
+    /// A client that sends no `supported_groups` gets P-256, the curve every DTLS 1.2 implementation supports, when it
+    /// is configured, and the first configured group otherwise.
+    private DtlsNamedGroup chooseGroup(Map<Integer, byte[]> extensions) throws DtlsException {
         var data = extensions.get(EXT_SUPPORTED_GROUPS);
         if (data == null) {
-            return NamedGroup.SECP256R1;
+            return config.namedGroups().contains(DtlsNamedGroup.SECP256R1) ? DtlsNamedGroup.SECP256R1
+                    : config.namedGroups().getFirst();
         }
         var reader = new TlsReader(data);
         var offered = readU16List(reader.sub16());
         reader.expectEnd();
-        for (var group : NamedGroup.values()) {
+        for (var group : config.namedGroups()) {
             if (offered.contains(group.id())) {
                 return group;
             }

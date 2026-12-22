@@ -82,7 +82,7 @@ class CryptoVectorsTest {
     @Test
     @DisplayName("agrees on the RFC 7748 X25519 shared secret and round-trips the key encoding")
     void x25519() throws Exception {
-        var group = NamedGroup.X25519;
+        var group = DtlsNamedGroup.X25519;
         var bobPublic = hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
         var alicePrivateBytes = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
         var alicePrivate = KeyFactory.getInstance("XDH")
@@ -96,19 +96,19 @@ class CryptoVectorsTest {
     @Test
     @DisplayName("rejects malformed key shares")
     void malformedShares() {
-        assertThrows(DtlsException.class, () -> NamedGroup.X25519.decode(new byte[31]));
-        assertThrows(DtlsException.class, () -> NamedGroup.SECP256R1.decode(new byte[65]));
-        assertThrows(DtlsException.class, () -> NamedGroup.SECP384R1.decode(new byte[]{4, 1, 2}));
+        assertThrows(DtlsException.class, () -> DtlsNamedGroup.X25519.decode(new byte[31]));
+        assertThrows(DtlsException.class, () -> DtlsNamedGroup.SECP256R1.decode(new byte[65]));
+        assertThrows(DtlsException.class, () -> DtlsNamedGroup.SECP384R1.decode(new byte[]{4, 1, 2}));
         var notOnCurve = new byte[65];
         notOnCurve[0] = 4;
         notOnCurve[64] = 1;
-        assertThrows(DtlsException.class, () -> NamedGroup.SECP256R1.decode(notOnCurve));
+        assertThrows(DtlsException.class, () -> DtlsNamedGroup.SECP256R1.decode(notOnCurve));
     }
 
     @Test
     @DisplayName("round-trips every group's key encoding and agrees on the same secret")
     void everyGroup() throws Exception {
-        for (var group : NamedGroup.values()) {
+        for (var group : DtlsNamedGroup.values()) {
             var first = group.generate();
             var second = group.generate();
             var firstPublic = group.decode(group.encode(first.getPublic()));
@@ -210,8 +210,8 @@ class CryptoVectorsTest {
     @DisplayName("derives the DTLS 1.3 record keys of a secret")
     void dtls13RecordKeys() throws Exception {
         var secret = new BigInteger("1234567890").toByteArray();
-        var sealer = Dtls13RecordCipher.fromSecret(CipherSuite.TLS_AES_256_GCM_SHA384, secret);
-        var opener = Dtls13RecordCipher.fromSecret(CipherSuite.TLS_AES_256_GCM_SHA384, secret);
+        var sealer = Dtls13RecordCipher.fromSecret(DtlsCipherSuite.TLS_AES_256_GCM_SHA384, secret);
+        var opener = Dtls13RecordCipher.fromSecret(DtlsCipherSuite.TLS_AES_256_GCM_SHA384, secret);
         var aad = new byte[]{0x2E, 0, 7, 0, 22};
         var sealed = sealer.seal(7, aad, new byte[]{1, 2, 3, 4, 5, 23});
         assertArrayEquals(new byte[]{1, 2, 3, 4, 5, 23}, opener.open(7, aad, aad.length, sealed, 0, sealed.length));

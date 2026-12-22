@@ -7,7 +7,9 @@ import java.security.PublicKey;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -68,11 +70,15 @@ final class ClientHandshake extends Handshake {
     /// The extension types an `EncryptedExtensions` may carry.
     private static final Set<Integer> ENCRYPTED_EXTENSIONS_EXTENSIONS = Set.of(EXT_USE_SRTP, EXT_SUPPORTED_GROUPS);
 
-    /// Whether DTLS 1.2 is offered.
+    /// Whether DTLS 1.2 is offered: configured, with a configured suite.
     private final boolean offer12;
 
-    /// Whether DTLS 1.3 is offered.
+    /// Whether DTLS 1.3 is offered: configured, with a configured suite.
     private final boolean offer13;
+
+    /// The data of the extensions of the application's own this side offers, by type, in configuration order; the
+    /// same in every hello of the handshake.
+    private final Map<Integer, byte[]> customOffers = new LinkedHashMap<>();
 
     /// The `ClientHello`s sent before the `ServerHello` was accepted, by message sequence number; emptied once it is.
     private final Map<Integer, Attempt> attempts = new HashMap<>();
@@ -94,13 +100,10 @@ final class ClientHandshake extends Handshake {
     private boolean serverHelloReceived;
 
     /// The DTLS 1.2 group of the server key exchange.
-    private NamedGroup group;
+    private DtlsNamedGroup group;
 
     /// The server's DTLS 1.2 ephemeral key.
     private PublicKey serverEphemeral;
-
-    /// Whether the DTLS 1.2 extended master secret was negotiated.
-    private boolean extendedMasterSecret;
 
     /// Whether the server asked for this client's certificate.
     private boolean certificateRequested;
@@ -124,8 +127,24 @@ final class ClientHandshake extends Handshake {
     /// @param requireSrtp        whether an SRTP profile must be agreed
     ClientHandshake(DtlsConnection connection, DtlsCertificateVerifier verifier, boolean requireSrtp) {
         super(connection, verifier, requireSrtp);
-        this.offer12 = config.versions().contains(DtlsVersion.DTLS_1_2);
-        this.offer13 = config.versions().contains(DtlsVersion.DTLS_1_3);
+        this.offer12 = offers(config, DtlsVersion.DTLS_1_2);
+        this.offer13 = offers(config, DtlsVersion.DTLS_1_3);
+    }
+
+    /// {@return whether a configuration negotiates a version: it lists the version and a suite of it}
+    ///
+    /// @param config  the configuration
+    /// @param version the version
+    static boolean offers(DtlsConfig config, DtlsVersion version) {
+        if (!config.versions().contains(version)) {
+            return false;
+        }
+        for (var suite : config.cipherSuites()) {
+            if (suite.version() == version) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -146,11 +165,64 @@ final class ClientHandshake extends Handshake {
     @Override
     void start() throws IOException {
         clientRandom = random();
-        var keyShares = new EnumMap<NamedGroup, KeyPair>(NamedGroup.class);
+        encodeCustomOffers();
+        var keyShares = new EnumMap<DtlsNamedGroup, KeyPair>(DtlsNamedGroup.class);
         if (offer13 && !forceGroupRetry) {
-            keyShares.put(NamedGroup.X25519, NamedGroup.X25519.generate());
+            var first = config.namedGroups().getFirst();
+            keyShares.put(first, first.generate());
         }
         sendClientHello(new byte[0], null, null, keyShares, new Transcript());
+    }
+
+    /// Asks each extension of the application's own for the data this side offers, once per handshake.
+    ///
+    /// @throws DtlsException if an extension refuses the handshake or returns too much data
+    private void encodeCustomOffers() throws DtlsException {
+        var extensions = config.extensions();
+        if (extensions.isEmpty()) {
+            return;
+        }
+        var versions = EnumSet.noneOf(DtlsVersion.class);
+        if (offer12) {
+            versions.add(DtlsVersion.DTLS_1_2);
+        }
+        if (offer13) {
+            versions.add(DtlsVersion.DTLS_1_3);
+        }
+        var offered = java.util.Collections.unmodifiableSet(versions);
+        for (var extension : extensions) {
+            byte[] data;
+            try {
+                data = extension.encodeClientHello(offered);
+            } catch (DtlsException exception) {
+                throw extensionFailure(extension, exception);
+            }
+            if (data != null) {
+                customOffers.put(extension.type(), checkedExtensionData(extension, data));
+            }
+        }
+    }
+
+    /// Passes the server's answer, or its absence, to each extension of the application's own this side offered.
+    ///
+    /// @param negotiated the negotiated version
+    /// @param extensions the extensions of the server message that answers them
+    /// @throws DtlsException if an extension refuses the answer
+    private void decodeCustomAnswers(DtlsVersion negotiated, Map<Integer, byte[]> extensions) throws DtlsException {
+        if (customOffers.isEmpty()) {
+            return;
+        }
+        for (var extension : config.extensions()) {
+            if (!customOffers.containsKey(extension.type())) {
+                continue;
+            }
+            var answered = extensions.get(extension.type());
+            try {
+                extension.decodeServerResponse(negotiated, answered == null ? null : answered.clone());
+            } catch (DtlsException exception) {
+                throw extensionFailure(extension, exception);
+            }
+        }
     }
 
     @Override
@@ -189,8 +261,8 @@ final class ClientHandshake extends Handshake {
     /// @param transcript   the transcript before the hello, which this method takes over
     /// @return the hello
     /// @throws DtlsException if this side already sent as many hellos as the server's answers may name
-    private HandshakeMessage sendClientHello(byte[] legacyCookie, byte[] retryCookie, CipherSuite retrySuite,
-                                             Map<NamedGroup, KeyPair> keyShares, Transcript transcript)
+    private HandshakeMessage sendClientHello(byte[] legacyCookie, byte[] retryCookie, DtlsCipherSuite retrySuite,
+                                             Map<DtlsNamedGroup, KeyPair> keyShares, Transcript transcript)
             throws IOException {
         if (sendSeq >= HandshakeReassembler.HELLO_WINDOW) {
             throw new DtlsException(DtlsAlert.HANDSHAKE_FAILURE, "too many HelloVerifyRequests and HelloRetryRequests");
@@ -202,15 +274,15 @@ final class ClientHandshake extends Handshake {
                 .vector8(legacyCookie);
         var suites = body.open16();
         if (offer13) {
-            for (var suite : CipherSuite.of(DtlsVersion.DTLS_1_3)) {
-                if (connection.cipherSuites().contains(suite)) {
+            for (var suite : config.cipherSuites()) {
+                if (suite.version() == DtlsVersion.DTLS_1_3) {
                     body.u16(suite.id());
                 }
             }
         }
         if (offer12) {
-            for (var suite : CipherSuite.of(DtlsVersion.DTLS_1_2)) {
-                if (connection.cipherSuites().contains(suite)) {
+            for (var suite : config.cipherSuites()) {
+                if (suite.version() == DtlsVersion.DTLS_1_2) {
                     body.u16(suite.id());
                 }
             }
@@ -248,6 +320,7 @@ final class ClientHandshake extends Handshake {
                 writeExtension(body, EXT_COOKIE, new TlsWriter().vector16(retryCookie).toByteArray());
             }
         }
+        writeCustomExtensions(body, customOffers);
         body.close(extensions);
         var hello = newMessage(HandshakeMessage.CLIENT_HELLO, body.toByteArray());
         transcript.add(hello);
@@ -359,8 +432,8 @@ final class ClientHandshake extends Handshake {
         if (compression != 0) {
             throw new DtlsException(DtlsAlert.ILLEGAL_PARAMETER, "the server chose compression");
         }
-        var chosenSuite = CipherSuite.ofId(suiteId)
-                .filter(connection.cipherSuites()::contains)
+        var chosenSuite = DtlsCipherSuite.ofId(suiteId)
+                .filter(config.cipherSuites()::contains)
                 .orElseThrow(() -> new DtlsException(DtlsAlert.ILLEGAL_PARAMETER, "the server chose an unoffered suite"));
         var supportedVersion = extensions.get(EXT_SUPPORTED_VERSIONS);
         if (supportedVersion != null) {
@@ -396,17 +469,18 @@ final class ClientHandshake extends Handshake {
 
     /// Handles a DTLS 1.3 `HelloRetryRequest`: sends a new `ClientHello` whose transcript replaces the hello it
     /// answers with its hash.
-    private void onHelloRetryRequest(Attempt attempt, HandshakeMessage message, CipherSuite chosenSuite,
+    private void onHelloRetryRequest(Attempt attempt, HandshakeMessage message, DtlsCipherSuite chosenSuite,
                                      Map<Integer, byte[]> extensions) throws IOException {
         if (attempt.retrySuite != null) {
             throw new DtlsException(DtlsAlert.UNEXPECTED_MESSAGE, "a second HelloRetryRequest");
         }
-        checkExtensions(extensions, HELLO_RETRY_REQUEST_EXTENSIONS);
-        NamedGroup requested = null;
+        checkExtensions(extensions, HELLO_RETRY_REQUEST_EXTENSIONS, false);
+        DtlsNamedGroup requested = null;
         var keyShare = extensions.get(EXT_KEY_SHARE);
         if (keyShare != null) {
             var reader = new TlsReader(keyShare);
-            requested = NamedGroup.ofId(reader.u16())
+            requested = DtlsNamedGroup.ofId(reader.u16())
+                    .filter(config.namedGroups()::contains)
                     .orElseThrow(() -> new DtlsException(DtlsAlert.ILLEGAL_PARAMETER, "the server selected an unoffered group"));
             reader.expectEnd();
             if (attempt.keyShares.containsKey(requested)) {
@@ -428,7 +502,7 @@ final class ClientHandshake extends Handshake {
         }
         var keyShares = attempt.keyShares;
         if (requested != null) {
-            keyShares = new EnumMap<>(NamedGroup.class);
+            keyShares = new EnumMap<>(DtlsNamedGroup.class);
             keyShares.put(requested, requested.generate());
         }
         var transcript = attempt.transcript.copy();
@@ -451,18 +525,18 @@ final class ClientHandshake extends Handshake {
     }
 
     /// Handles a DTLS 1.3 `ServerHello`: derives and installs the handshake keys.
-    private void serverHello13(Attempt attempt, HandshakeMessage message, byte[] random, CipherSuite chosenSuite,
+    private void serverHello13(Attempt attempt, HandshakeMessage message, byte[] random, DtlsCipherSuite chosenSuite,
                                Map<Integer, byte[]> extensions) throws IOException {
         if (attempt.retrySuite != null && attempt.retrySuite != chosenSuite) {
             throw new DtlsException(DtlsAlert.ILLEGAL_PARAMETER, "the ServerHello changed the HelloRetryRequest suite");
         }
-        checkExtensions(extensions, SERVER_HELLO_13_EXTENSIONS);
+        checkExtensions(extensions, SERVER_HELLO_13_EXTENSIONS, false);
         var share = extensions.get(EXT_KEY_SHARE);
         if (share == null) {
             throw new DtlsException(DtlsAlert.MISSING_EXTENSION, "DTLS 1.3 ServerHello without key_share");
         }
         var reader = new TlsReader(share);
-        var selected = NamedGroup.ofId(reader.u16()).filter(attempt.keyShares::containsKey)
+        var selected = DtlsNamedGroup.ofId(reader.u16()).filter(attempt.keyShares::containsKey)
                 .orElseThrow(() -> new DtlsException(DtlsAlert.ILLEGAL_PARAMETER, "the server shared an unoffered group"));
         var serverKey = selected.decode(reader.vector16());
         reader.expectEnd();
@@ -504,17 +578,22 @@ final class ClientHandshake extends Handshake {
     /// Refuses an extension of a server message that no `ClientHello` of this side offers, or that the message may not
     /// carry.
     ///
-    /// A `cookie` counts as offered whenever DTLS 1.3 is, since a `HelloRetryRequest` may carry one unrequested.
+    /// A `cookie` counts as offered whenever DTLS 1.3 is, since a `HelloRetryRequest` may carry one unrequested. An
+    /// extension of the application's own counts as offered when this side sent it, and may only answer in the
+    /// DTLS 1.2 `ServerHello` or the `EncryptedExtensions`.
     ///
-    /// @param extensions the message's extensions
-    /// @param allowed    the extension types the message may carry
+    /// @param extensions    the message's extensions
+    /// @param allowed       the extension types of this library the message may carry
+    /// @param customAllowed whether the message may carry the answers to extensions of the application's own
     /// @throws DtlsException with `unsupported_extension` for a type this side never offers, or `illegal_parameter` for
     ///                       an offered type the message may not carry
     /// @spec https://www.rfc-editor.org/rfc/rfc5246.html RFC 5246: The Transport Layer Security (TLS) Protocol Version 1.2
     /// @spec https://www.rfc-editor.org/rfc/rfc8446.html RFC 8446: The Transport Layer Security (TLS) Protocol Version 1.3
-    private void checkExtensions(Map<Integer, byte[]> extensions, Set<Integer> allowed) throws DtlsException {
+    private void checkExtensions(Map<Integer, byte[]> extensions, Set<Integer> allowed, boolean customAllowed)
+            throws DtlsException {
         for (var type : extensions.keySet()) {
-            var offered = switch (type) {
+            var custom = customOffers.containsKey(type);
+            var offered = custom || switch (type) {
                 case EXT_SUPPORTED_GROUPS, EXT_SIGNATURE_ALGORITHMS -> true;
                 case EXT_USE_SRTP -> !config.srtpProfiles().isEmpty();
                 case EXT_EC_POINT_FORMATS, EXT_EXTENDED_MASTER_SECRET, EXT_RENEGOTIATION_INFO -> offer12;
@@ -524,16 +603,16 @@ final class ClientHandshake extends Handshake {
             if (!offered) {
                 throw new DtlsException(DtlsAlert.UNSUPPORTED_EXTENSION, "the server sent unoffered extension " + type);
             }
-            if (!allowed.contains(type)) {
+            if (custom ? !customAllowed : !allowed.contains(type)) {
                 throw new DtlsException(DtlsAlert.ILLEGAL_PARAMETER, "extension " + type + " in the wrong message");
             }
         }
     }
 
     /// Handles a DTLS 1.2 `ServerHello`.
-    private void serverHello12(Attempt attempt, HandshakeMessage message, byte[] random, CipherSuite chosenSuite,
+    private void serverHello12(Attempt attempt, HandshakeMessage message, byte[] random, DtlsCipherSuite chosenSuite,
                                Map<Integer, byte[]> extensions) throws IOException {
-        checkExtensions(extensions, SERVER_HELLO_12_EXTENSIONS);
+        checkExtensions(extensions, SERVER_HELLO_12_EXTENSIONS, true);
         var useSrtp = extensions.get(EXT_USE_SRTP);
         var chosenProfile = useSrtp == null ? null : chosenProfile(readUseSrtp(useSrtp));
         var renegotiation = extensions.get(EXT_RENEGOTIATION_INFO);
@@ -543,6 +622,7 @@ final class ClientHandshake extends Handshake {
         if (chosenProfile == null && requireSrtp) {
             throw new DtlsException(DtlsAlert.HANDSHAKE_FAILURE, "no SRTP profile was agreed");
         }
+        decodeCustomAnswers(DtlsVersion.DTLS_1_2, extensions);
         acceptAttempt(attempt);
         profile = chosenProfile;
         extendedMasterSecret = extensions.containsKey(EXT_EXTENDED_MASTER_SECRET);
@@ -583,7 +663,8 @@ final class ClientHandshake extends Handshake {
                 if (reader.u8() != 3) {
                     throw new DtlsException(DtlsAlert.ILLEGAL_PARAMETER, "server key exchange is not a named curve");
                 }
-                var chosen = NamedGroup.ofId(reader.u16())
+                var chosen = DtlsNamedGroup.ofId(reader.u16())
+                        .filter(config.namedGroups()::contains)
                         .orElseThrow(() -> new DtlsException(DtlsAlert.ILLEGAL_PARAMETER, "server chose an unoffered group"));
                 var point = reader.vector8();
                 var params = Arrays.copyOfRange(body, 0, reader.position());
@@ -681,12 +762,13 @@ final class ClientHandshake extends Handshake {
                 requireState13(message, Expect13.ENCRYPTED_EXTENSIONS);
                 var reader = new TlsReader(body);
                 var extensions = readExtensions(reader);
-                checkExtensions(extensions, ENCRYPTED_EXTENSIONS_EXTENSIONS);
+                checkExtensions(extensions, ENCRYPTED_EXTENSIONS_EXTENSIONS, true);
                 var useSrtp = extensions.get(EXT_USE_SRTP);
                 if (useSrtp != null) {
                     profile = chosenProfile(readUseSrtp(useSrtp));
                 }
                 checkSrtp();
+                decodeCustomAnswers(DtlsVersion.DTLS_1_3, extensions);
                 transcript.add(message);
                 expect13 = Expect13.CERTIFICATE_OR_REQUEST;
             }
@@ -807,10 +889,10 @@ final class ClientHandshake extends Handshake {
         private final byte[] legacyCookie;
 
         /// The suite of the `HelloRetryRequest` it answers, or `null` when it answers none.
-        private final CipherSuite retrySuite;
+        private final DtlsCipherSuite retrySuite;
 
         /// The DTLS 1.3 key shares it carried, by group.
-        private final Map<NamedGroup, KeyPair> keyShares;
+        private final Map<DtlsNamedGroup, KeyPair> keyShares;
 
         /// The transcript up to and including the hello.
         private final Transcript transcript;
@@ -827,8 +909,8 @@ final class ClientHandshake extends Handshake {
         private DigestSet latest;
 
         /// Creates an attempt.
-        private Attempt(HandshakeMessage hello, byte[] legacyCookie, CipherSuite retrySuite,
-                        Map<NamedGroup, KeyPair> keyShares, Transcript transcript) {
+        private Attempt(HandshakeMessage hello, byte[] legacyCookie, DtlsCipherSuite retrySuite,
+                        Map<DtlsNamedGroup, KeyPair> keyShares, Transcript transcript) {
             this.hello = hello;
             this.legacyCookie = legacyCookie;
             this.retrySuite = retrySuite;

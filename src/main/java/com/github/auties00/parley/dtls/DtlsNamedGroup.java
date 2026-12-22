@@ -20,15 +20,21 @@ import java.security.spec.XECPublicKeySpec;
 import java.util.Arrays;
 import java.util.Optional;
 
-/// The ECDHE groups this library negotiates, in its order of preference, with the encoding of their public keys.
+/// The ECDHE groups this library negotiates, in its default order of preference.
 ///
 /// X25519 keys travel as the 32-byte little-endian u-coordinate; the NIST curves as uncompressed points
-/// (`0x04 || x || y`), the only format RFC 8422 and RFC 8446 allow.
+/// (`0x04 || x || y`), the only format RFC 8422 and RFC 8446 allow. Every received point is checked to lie on its
+/// curve before it is used.
+///
+/// [DtlsConfig#withNamedGroups(java.util.List)] restricts and orders the groups a transport lists in
+/// `supported_groups`, shares a key for and accepts; by default it uses every constant, in declaration order, so a
+/// DTLS 1.3 client shares an X25519 key first. In DTLS 1.2 the list also bounds the curves a peer's ECDSA certificate
+/// may be on (RFC 8422 section 5.1).
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc8422.html RFC 8422: Elliptic Curve Cryptography (ECC) Cipher Suites for Transport Layer Security (TLS) Versions 1.2 and Earlier
 /// @spec https://www.rfc-editor.org/rfc/rfc7748.html RFC 7748: Elliptic Curves for Security
 /// @spec https://www.rfc-editor.org/rfc/rfc8446.html RFC 8446: The Transport Layer Security (TLS) Protocol Version 1.3
-enum NamedGroup {
+public enum DtlsNamedGroup {
     /// `x25519` (29).
     X25519(29, "X25519", 32),
 
@@ -55,7 +61,7 @@ enum NamedGroup {
     private final int coordinateLength;
 
     /// Creates a group constant.
-    NamedGroup(int id, String curve, int coordinateLength) {
+    DtlsNamedGroup(int id, String curve, int coordinateLength) {
         this.id = id;
         this.curve = curve;
         this.coordinateLength = coordinateLength;
@@ -64,7 +70,7 @@ enum NamedGroup {
     /// {@return the group with an IANA code, or an empty optional for one this library does not implement}
     ///
     /// @param id the code
-    static Optional<NamedGroup> ofId(int id) {
+    static Optional<DtlsNamedGroup> ofId(int id) {
         for (var group : values()) {
             if (group.id == id) {
                 return Optional.of(group);
@@ -73,8 +79,8 @@ enum NamedGroup {
         return Optional.empty();
     }
 
-    /// {@return the IANA code}
-    int id() {
+    /// {@return the IANA code of the group, the 16-bit value of `supported_groups` and `key_share`}
+    public int id() {
         return id;
     }
 

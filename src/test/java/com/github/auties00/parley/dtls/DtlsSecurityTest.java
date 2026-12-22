@@ -11,6 +11,7 @@ import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -31,11 +32,12 @@ class DtlsSecurityTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(20);
 
     /// Connects a client offering only `suites` to a server of `version`.
-    static DtlsTransportTest.Pair connect(DtlsVersion version, Set<CipherSuite> suites) throws Exception {
+    static DtlsTransportTest.Pair connect(DtlsVersion version, Set<DtlsCipherSuite> suites) throws Exception {
         var link = new MemoryLink();
-        var clientConfig = DtlsConfig.of(CLIENT).withVersions(Set.of(version));
+        var clientConfig = DtlsConfig.of(CLIENT).withVersions(Set.of(version))
+                .withCipherSuites(java.util.Arrays.stream(DtlsCipherSuite.values()).filter(suites::contains).toList());
         var serverConfig = DtlsConfig.of(SERVER).withVersions(Set.of(version));
-        var client = new DtlsConnection(link.left, clientConfig, suites);
+        var client = new DtlsConnection(link.left, clientConfig);
         var server = DtlsTransport.over(link.right, serverConfig);
         var serverKeys = new AtomicReference<DtlsSrtpKeys>();
         var serverError = new AtomicReference<Throwable>();
@@ -59,10 +61,10 @@ class DtlsSecurityTest {
     }
 
     @ParameterizedTest(name = "{0}")
-    @EnumSource(value = CipherSuite.class, names = {"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384",
+    @EnumSource(value = DtlsCipherSuite.class, names = {"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384",
             "TLS_CHACHA20_POLY1305_SHA256"})
     @DisplayName("negotiates each DTLS 1.3 suite, encrypting record numbers with its cipher, across key updates")
-    void suites13(CipherSuite suite) throws Exception {
+    void suites13(DtlsCipherSuite suite) throws Exception {
         try (var pair = connect(DtlsVersion.DTLS_1_3, Set.of(suite))) {
             assertEquals(suite.name(), pair.client().statistics().cipherSuite().orElseThrow());
             assertEquals(suite.name(), pair.server().statistics().cipherSuite().orElseThrow());
@@ -78,10 +80,10 @@ class DtlsSecurityTest {
     }
 
     @ParameterizedTest(name = "{0}")
-    @EnumSource(value = CipherSuite.class, names = {"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+    @EnumSource(value = DtlsCipherSuite.class, names = {"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
             "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"})
     @DisplayName("negotiates each DTLS 1.2 suite of an ECDSA certificate")
-    void suites12(CipherSuite suite) throws Exception {
+    void suites12(DtlsCipherSuite suite) throws Exception {
         try (var pair = connect(DtlsVersion.DTLS_1_2, Set.of(suite))) {
             assertEquals(suite.name(), pair.server().statistics().cipherSuite().orElseThrow());
             exchange(pair, 50);
@@ -91,7 +93,7 @@ class DtlsSecurityTest {
     @Test
     @DisplayName("answers a DTLS 1.2 renegotiation, even one restarting the message sequence, with no_renegotiation")
     void refusesRenegotiation() throws Exception {
-        try (var pair = connect(DtlsVersion.DTLS_1_2, Set.of(CipherSuite.values()))) {
+        try (var pair = connect(DtlsVersion.DTLS_1_2, Set.of(DtlsCipherSuite.values()))) {
             var client = (DtlsConnection) pair.client();
             var hello = new byte[12 + 40];
             hello[0] = HandshakeMessage.CLIENT_HELLO;
@@ -121,7 +123,7 @@ class DtlsSecurityTest {
         @Test
         @DisplayName("updates DTLS 1.3 keys on its own before an epoch protects too many records")
         void automaticKeyUpdate() throws Exception {
-            try (var pair = connect(DtlsVersion.DTLS_1_3, Set.of(CipherSuite.values()))) {
+            try (var pair = connect(DtlsVersion.DTLS_1_3, Set.of(DtlsCipherSuite.values()))) {
                 var client = (DtlsConnection) pair.client();
                 client.records().limitsForTesting(40, 1_000_000, RecordLayer.INTEGRITY_LIMIT);
                 for (var round = 0; round < 10; round++) {
@@ -139,7 +141,7 @@ class DtlsSecurityTest {
         @Test
         @DisplayName("refuses to protect past an epoch's last record when its keys could not be updated")
         void hardLimit() throws Exception {
-            try (var pair = connect(DtlsVersion.DTLS_1_3, Set.of(CipherSuite.values()))) {
+            try (var pair = connect(DtlsVersion.DTLS_1_3, Set.of(DtlsCipherSuite.values()))) {
                 var client = (DtlsConnection) pair.client();
                 // the peer never acknowledges, so no key update completes
                 pair.link().left.dropFilter = _ -> true;
@@ -163,7 +165,7 @@ class DtlsSecurityTest {
         @Test
         @DisplayName("never ends a DTLS 1.2 association over records that fail authentication")
         void noIntegrityLimit12() throws Exception {
-            try (var pair = connect(DtlsVersion.DTLS_1_2, Set.of(CipherSuite.values()))) {
+            try (var pair = connect(DtlsVersion.DTLS_1_2, Set.of(DtlsCipherSuite.values()))) {
                 var server = (DtlsConnection) pair.server();
                 server.records().limitsForTesting(RecordLayer.KEY_UPDATE_RECORDS, RecordLayer.MAX_RECORDS_13, 5);
                 // seed: the forged records fail authentication whatever their content; the count is the contract
@@ -180,7 +182,7 @@ class DtlsSecurityTest {
         @Test
         @DisplayName("ends a DTLS 1.3 association once the current key reached the integrity limit")
         void integrityLimit13() throws Exception {
-            try (var pair = connect(DtlsVersion.DTLS_1_3, Set.of(CipherSuite.values()))) {
+            try (var pair = connect(DtlsVersion.DTLS_1_3, Set.of(DtlsCipherSuite.values()))) {
                 var server = (DtlsConnection) pair.server();
                 // the client's answers are lost, so the key update the server asks for never completes
                 pair.link().left.dropFilter = _ -> true;
@@ -200,7 +202,7 @@ class DtlsSecurityTest {
         @Test
         @DisplayName("asks the peer for new DTLS 1.3 keys before the integrity limit and forgets an exhausted old key")
         void integrityKeyUpdate13() throws Exception {
-            try (var pair = connect(DtlsVersion.DTLS_1_3, Set.of(CipherSuite.values()))) {
+            try (var pair = connect(DtlsVersion.DTLS_1_3, Set.of(DtlsCipherSuite.values()))) {
                 var server = (DtlsConnection) pair.server();
                 server.records().limitsForTesting(RecordLayer.KEY_UPDATE_RECORDS, RecordLayer.MAX_RECORDS_13, 20);
                 var random = FuzzInputs.random(5);
@@ -230,7 +232,7 @@ class DtlsSecurityTest {
         @Test
         @DisplayName("tolerates forged DTLS 1.3 records below the integrity limit")
         void belowIntegrityLimit() throws Exception {
-            try (var pair = connect(DtlsVersion.DTLS_1_3, Set.of(CipherSuite.values()))) {
+            try (var pair = connect(DtlsVersion.DTLS_1_3, Set.of(DtlsCipherSuite.values()))) {
                 var server = (DtlsConnection) pair.server();
                 server.records().limitsForTesting(RecordLayer.KEY_UPDATE_RECORDS, RecordLayer.MAX_RECORDS_13, 50);
                 var random = FuzzInputs.random(3);
@@ -337,8 +339,8 @@ class DtlsSecurityTest {
     @DisplayName("as a client, refuses a server that picks a suite the client did not offer")
     void unofferedSuite() throws Exception {
         var link = new MemoryLink();
-        var client = new DtlsConnection(link.left, DtlsConfig.of(CLIENT).withVersions(Set.of(DtlsVersion.DTLS_1_3)),
-                Set.of(CipherSuite.TLS_CHACHA20_POLY1305_SHA256));
+        var client = new DtlsConnection(link.left, DtlsConfig.of(CLIENT).withVersions(Set.of(DtlsVersion.DTLS_1_3))
+                .withCipherSuites(List.of(DtlsCipherSuite.TLS_CHACHA20_POLY1305_SHA256)));
         // a server that prefers AES-128-GCM sees only ChaCha20 in the hello and picks it, so the refusal is driven
         // by rewriting the ServerHello's suite on the wire
         var server = DtlsTransport.over(link.right, DtlsConfig.of(SERVER).withVersions(Set.of(DtlsVersion.DTLS_1_3)));
