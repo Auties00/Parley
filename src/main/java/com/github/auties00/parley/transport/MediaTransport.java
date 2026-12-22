@@ -516,7 +516,8 @@ public final class MediaTransport implements AutoCloseable {
     /// before establishment}
     public int protectionOverhead() {
         var current = rtp;
-        return current == null ? 20 : current.protectionOverhead();
+        return current == null ? 20 + settings.srtpOptions().packetHook().extraTailroom()
+                : current.protectionOverhead();
     }
 
     /// {@return a snapshot of the counters}
@@ -586,10 +587,14 @@ public final class MediaTransport implements AutoCloseable {
 
     /// Creates the DTLS transport over a path and the SRTP transport over it.
     private DtlsTransport createDtls(DatagramTransport path) {
-        var config = new DtlsConfig(List.of(certificate), settings.srtpProfiles(), settings.dtlsVersions(),
-                settings.initialRetransmit(), settings.clock(), settings.runtime().threads(ParleyThreadRole.TIMER),
-                settings.cookieExchange(),
-                PacketClassifier.RFC7983);
+        var config = DtlsConfig.of(certificate)
+                .withSrtpProfiles(settings.srtpProfiles())
+                .withVersions(settings.dtlsVersions())
+                .withInitialRetransmit(settings.initialRetransmit())
+                .withClock(settings.clock())
+                .withThreadFactory(settings.runtime().threads(ParleyThreadRole.TIMER))
+                .withCookieExchange(settings.cookieExchange())
+                .withClassifier(PacketClassifier.RFC7983);
         var transport = DtlsTransport.over(path, config);
         transport.setStateListener(state -> onDtlsState(transport, state));
         synchronized (layerLock) {

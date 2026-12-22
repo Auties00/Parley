@@ -3,6 +3,7 @@ package com.github.auties00.parley.transport;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Arrays;
+import java.util.function.LongConsumer;
 
 /// A growing set of SSRCs whose lookups take no lock and allocate nothing, for the per-packet checks of the
 /// [SrtpKeying.Symmetric] guard.
@@ -70,6 +71,18 @@ final class SsrcSet {
     /// {@return the SSRCs held}
     int size() {
         return size;
+    }
+
+    /// Calls `action` with every SSRC held, in no particular order; the caller holds the owner's lock or owns the set
+    /// alone.
+    ///
+    /// @param action the action
+    void forEach(LongConsumer action) {
+        for (var value : table) {
+            if (value != FREE) {
+                action.accept(value);
+            }
+        }
     }
 
     /// Writes `ssrc` into the first free slot of its probe sequence in `slots`, with release semantics.

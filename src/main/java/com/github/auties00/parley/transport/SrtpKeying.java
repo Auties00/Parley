@@ -13,6 +13,8 @@ import java.util.Set;
 ///   DTLS-SRTP and SDES and the only one RFC 3711 considers safe for two parties.
 /// - [Symmetric]: one master key for both directions, as a group key or a middlebox that shares one key with every
 ///   participant uses. It is a weaker form, chosen explicitly: see its documentation.
+/// - [PerSource]: one master key for what this side sends and one per remote sender, chosen by an [SrtpKeyResolver],
+///   as multi-party SRTP and end-to-end keys carried through a relay use.
 /// - [Split]: one keying for RTP and another for RTCP, as a setup that keys media end to end and terminates RTCP at a
 ///   relay uses.
 ///
@@ -29,7 +31,7 @@ import java.util.Set;
 /// @spec https://www.rfc-editor.org/rfc/rfc3711.html RFC 3711: The Secure Real-time Transport Protocol (SRTP)
 public sealed interface SrtpKeying permits SrtpKeying.Single, SrtpKeying.Split {
     /// A keying of one kind of traffic, RTP or RTCP, in both directions: the forms a [Split] combines.
-    sealed interface Single extends SrtpKeying permits Directional, Symmetric {
+    sealed interface Single extends SrtpKeying permits Directional, Symmetric, PerSource {
     }
 
     /// One master key for what this side sends and another for what the peer sends.
@@ -130,6 +132,44 @@ public sealed interface SrtpKeying permits SrtpKeying.Single, SrtpKeying.Split {
         }
     }
 
+    /// One master key for what this side sends and one per remote source for what the peers send, each chosen by an
+    /// [SrtpKeyResolver] when the source's first packet arrives.
+    ///
+    /// The resolver is consulted once per new SSRC, never per packet, under the rules [SrtpKeyResolver] states; a
+    /// source it leaves unkeyed has its packets dropped and counted as authentication failures until it keys the
+    /// source. Each source keeps its own rollover counter and replay window under its own key, and
+    /// [SrtpTransport#rekey(SrtpKeying, java.time.Duration)] moves every source the transport keyed to the key a new
+    /// resolver returns for it, keeping both.
+    ///
+    /// A source whose key the resolver returns has the protection of [Directional], provided the key is the source's
+    /// own: a key shared by several senders gives every holder the power to forge the others' packets, and two senders
+    /// that share a key and an SSRC reuse its keystream, as [Symmetric] describes. The transport refuses a resolved key
+    /// equal to the local one, so that this side's packets reflected back never authenticate as a peer's.
+    ///
+    /// Each SSRC the resolver keys is remembered until a rekey finds it has no state left, so that the rekey can move
+    /// it; the transport remembers at most as many as it can hold state for, and refuses to key new sources past that
+    /// until the next rekey. A resolver that keys any SSRC it is asked about, rather than the senders it expects, lets
+    /// a flood of packets with invented SSRCs fill that table and lock out new senders: such a key belongs in
+    /// [Directional] or [Symmetric] instead.
+    ///
+    /// In a [Split] it keys either kind of traffic, beside a part of another form; the guard of a [Symmetric] part
+    /// applies as that form describes, and tracks the RTP SSRCs of the per-source part.
+    ///
+    /// @apiNote Experimental in 0.x.
+    /// @param local  the master key of the packets this side sends
+    /// @param remote the resolver of the master key of each remote source
+    /// @spec https://www.rfc-editor.org/rfc/rfc3711.html RFC 3711: The Secure Real-time Transport Protocol (SRTP)
+    record PerSource(SrtpMasterKey local, SrtpKeyResolver remote) implements Single {
+        /// Checks the arguments.
+        ///
+        /// @param local  the master key of the packets this side sends
+        /// @param remote the resolver of the master key of each remote source
+        public PerSource {
+            Objects.requireNonNull(local, "local cannot be null");
+            Objects.requireNonNull(remote, "remote cannot be null");
+        }
+    }
+
     /// One keying for RTP and another for RTCP.
     ///
     /// The transport protects and unprotects each kind with the contexts of its own keying, and guards whichever part
@@ -175,6 +215,15 @@ public sealed interface SrtpKeying permits SrtpKeying.Single, SrtpKeying.Split {
     /// @see Symmetric
     static Symmetric symmetric(SrtpMasterKey key, Set<Long> sharedSsrcs) {
         return new Symmetric(key, sharedSsrcs);
+    }
+
+    /// {@return a keying with one master key for what this side sends and one per remote source}
+    ///
+    /// @param local  the master key of what this side sends
+    /// @param remote the resolver of each remote source's master key
+    /// @see PerSource
+    static PerSource perSource(SrtpMasterKey local, SrtpKeyResolver remote) {
+        return new PerSource(local, remote);
     }
 
     /// {@return a keying of RTP and RTCP apart}

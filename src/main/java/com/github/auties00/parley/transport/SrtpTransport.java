@@ -14,6 +14,7 @@ import com.github.auties00.srtp.SrtpContextFactory;
 import com.github.auties00.srtp.SrtpCryptoSuite;
 import com.github.auties00.srtp.SrtpErrorStatus;
 import com.github.auties00.srtp.SrtpException;
+import com.github.auties00.srtp.SrtpIndexListener;
 import com.github.auties00.srtp.SrtpPacket;
 import com.github.auties00.srtp.SrtpPolicy;
 import com.github.auties00.srtp.SrtpTransformer;
@@ -23,6 +24,7 @@ import java.lang.System.Logger.Level;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -74,6 +76,17 @@ import java.util.stream.LongStream;
 /// A received packet longer than [SrtpOptions#maxReceivedPacketLength()] bytes is dropped before it is unprotected
 /// and counted as malformed.
 ///
+/// # Keys over time
+///
+/// [#rekey(SrtpKeying, Duration)] moves a keyed transport to new master keys without rebuilding a context: every
+/// stream keeps its rollover counter, SRTCP index and replay window, and the replaced remote keys are still tried for
+/// a grace period. Under [SrtpKeying.PerSource] each remote source is keyed by a resolver the first time it sends, and
+/// [#refreshSource(long)] asks the resolver again for a source it left unkeyed. [#seedRollover(long, long)] and
+/// [#seedSendRollover(long, long)] start a stream from a rollover counter learned elsewhere (RFC 4771), and
+/// [#rtpIndex(long, boolean)], [#rtcpIndex(long, boolean)] and the [index listener][SrtpOptions#indexListener()] report
+/// how far each stream got. A [packet hook][SrtpOptions#packetHook()] carries data after the authentication tag of
+/// each datagram, within tailroom the transport adds to its [protection overhead][#protectionOverhead()].
+///
 /// # Threading
 ///
 /// Every method may be called from any thread. Protection is serialized under one lock. An RTCP packet is handed to
@@ -92,6 +105,7 @@ import java.util.stream.LongStream;
 /// @spec https://www.rfc-editor.org/rfc/rfc4568.html RFC 4568: Session Description Protocol (SDP) Security Descriptions for Media Streams
 /// @spec https://www.rfc-editor.org/rfc/rfc9335.html RFC 9335: Completely Encrypting RTP Header Extensions and Contributing Sources
 /// @spec https://www.rfc-editor.org/rfc/rfc5761.html RFC 5761: Multiplexing RTP Data and Control Packets on a Single Port
+/// @spec https://www.rfc-editor.org/rfc/rfc4771.html RFC 4771: Integrity Transform Carrying Roll-Over Counter for the Secure Real-time Transport Protocol (SRTP)
 public final class SrtpTransport implements RtpTransport {
     private static final System.Logger LOGGER = ContextLogger.of(SrtpTransport.class);
 
@@ -143,6 +157,22 @@ public final class SrtpTransport implements RtpTransport {
     /// The receiver of received datagrams that are not RTP or RTCP, or `null` to count them as malformed.
     private volatile PacketReceiver otherReceiver;
 
+    /// The hook on sent and received datagrams, [SrtpOptions#packetHook()].
+    private final SrtpPacketHook hook;
+
+    /// Whether [#hook] is not [SrtpPacketHook#NONE], tested before every call so the default costs one branch.
+    private final boolean hooked;
+
+    /// The bytes [#hook] may append to a protected packet, read once.
+    private final int extraTailroom;
+
+    /// The listener told the index of every packet transformed, or `null` for [SrtpOptions#NO_INDEX_LISTENER].
+    private final SrtpIndexListener indexListener;
+
+    /// Copies of the master keys the transport is keyed with, which a rekey checks the new ones against; `null`
+    /// before keying, and wiped on close and when a rekey replaces them. Guarded by [#keyLock].
+    private SrtpKeying keyedWith;
+
     /// The number of locks the unprotection of received packets is striped over, by SSRC.
     private static final int UNPROTECT_STRIPES = 16;
 
@@ -177,6 +207,10 @@ public final class SrtpTransport implements RtpTransport {
     /// The guard that admits a repeated RTP index only for the bytes first protected under it, for the suites whose
     /// send replay protection is off; `null` for the others and before keying. Guarded by [#protectLock].
     private SrtpSendIndexGuard indexGuard;
+
+    /// The authentication tag length of sent RTP, which a rekey builds a fresh [#indexGuard] with; guarded by
+    /// [#protectLock].
+    private int indexGuardTagLength;
 
     /// The SSRCs [#retireSendSource(long)] retired, sorted; guarded by [#protectLock].
     private long[] retiredSources = new long[0];
@@ -244,8 +278,8 @@ public final class SrtpTransport implements RtpTransport {
     /// The suite, `null` before keying.
     private volatile SrtpCryptoSuite suite;
 
-    /// The protection overhead of the keyed suite.
-    private volatile int overhead = Math.max(MAX_RTP_OVERHEAD, MAX_RTCP_OVERHEAD);
+    /// The protection overhead of the keyed suite plus the hook's tailroom, or the largest one before keying.
+    private volatile int overhead;
 
     /// Whether the transport is closed.
     private volatile boolean closed;
@@ -279,6 +313,12 @@ public final class SrtpTransport implements RtpTransport {
         this.options = options;
         this.maxReceivedPacketLength = options.maxReceivedPacketLength();
         this.classifier = options.classifier();
+        this.hook = options.packetHook();
+        this.hooked = hook != SrtpPacketHook.NONE;
+        this.extraTailroom = hook.extraTailroom();
+        this.indexListener = options.indexListener() == SrtpOptions.NO_INDEX_LISTENER ? null
+                : new ContainedIndexListener(options.indexListener());
+        this.overhead = Math.max(MAX_RTP_OVERHEAD, MAX_RTCP_OVERHEAD) + extraTailroom;
         this.maxInboundSources = maxInboundSources;
         for (var index = 0; index < UNPROTECT_STRIPES; index++) {
             unprotectLocks[index] = new ReentrantLock();
@@ -691,6 +731,10 @@ public final class SrtpTransport implements RtpTransport {
                 if (keys != null) {
                     keys.close();
                 }
+                if (keyedWith != null) {
+                    wipe(keyedWith);
+                    keyedWith = null;
+                }
             }
         } finally {
             protectLock.unlock();
@@ -796,26 +840,42 @@ public final class SrtpTransport implements RtpTransport {
             SrtpTransformer outboundRtcp;
             SrtpTransformer inboundRtp;
             SrtpTransformer inboundRtcp;
+            PerSourceKeys rtpSources = null;
+            PerSourceKeys rtcpSources = null;
             try {
                 // without a split one factory per direction serves both kinds; with one, a factory keys only the
                 // kind of its part, and its other policy, which nothing uses, is its suite's own
-                var outboundRtpFactory = open(opened, rtpLocal, rtpPolicy,
-                        split ? rtcpPolicy(rtpSuite) : rtcpPolicy);
-                var inboundRtpFactory = open(opened, remoteKeyOf(rtpPart), inboundRtpPolicy,
-                        split ? rtcpPolicy(rtpSuite) : rtcpPolicy);
+                var otherRtcpPolicy = split ? rtcpPolicy(rtpSuite) : rtcpPolicy;
+                var outboundRtpFactory = open(opened, rtpLocal, rtpPolicy, otherRtcpPolicy);
+                rtpSources = perSourceKeys(rtpPart, inboundRtpPolicy, otherRtcpPolicy);
                 outboundRtp = new SrtpTransformer(outboundRtpFactory);
-                inboundRtp = new SrtpTransformer(inboundRtpFactory, maxInboundSources);
+                inboundRtp = inbound(opened, rtpPart, rtpSources, inboundRtpPolicy, otherRtcpPolicy);
                 if (split) {
                     outboundRtcp = new SrtpTransformer(open(opened, rtcpLocal, rtcpSuite.policy(), rtcpPolicy));
-                    inboundRtcp = new SrtpTransformer(open(opened, remoteKeyOf(rtcpPart), rtcpSuite.policy(),
-                            rtcpPolicy), maxInboundSources);
+                    rtcpSources = perSourceKeys(rtcpPart, rtcpSuite.policy(), rtcpPolicy);
+                    inboundRtcp = inbound(opened, rtcpPart, rtcpSources, rtcpSuite.policy(), rtcpPolicy);
                 } else {
                     outboundRtcp = outboundRtp;
                     inboundRtcp = inboundRtp;
+                    rtcpSources = rtpSources;
                 }
             } catch (RuntimeException exception) {
                 opened.forEach(SrtpContextFactory::close);
+                if (rtpSources != null) {
+                    rtpSources.close();
+                }
+                if (rtcpSources != null && rtcpSources != rtpSources) {
+                    rtcpSources.close();
+                }
                 throw new IllegalArgumentException("invalid SRTP keys for " + rtpSuite, exception);
+            }
+            if (indexListener != null) {
+                outboundRtp.setIndexListener(indexListener);
+                inboundRtp.setIndexListener(indexListener);
+                if (split) {
+                    outboundRtcp.setIndexListener(indexListener);
+                    inboundRtcp.setIndexListener(indexListener);
+                }
             }
             SymmetricKeyGuard guard = null;
             if (rtpPart instanceof SrtpKeying.Symmetric || rtcpPart instanceof SrtpKeying.Symmetric) {
@@ -825,15 +885,17 @@ public final class SrtpTransport implements RtpTransport {
                                 Integer.MAX_VALUE));
             }
             this.overhead = Math.max(outboundRtp.factory().rtpProtectionOverhead(),
-                    outboundRtcp.factory().rtcpProtectionOverhead());
+                    outboundRtcp.factory().rtcpProtectionOverhead()) + extraTailroom;
             this.suite = rtpSuite;
             // an AEAD policy names no authenticator: its cipher produces the tag
             this.rtpAuthenticated = rtpPolicy.isAead() || (rtpPolicy.authentication() != SrtpPolicy.Authentication.NULL
                     && rtpPolicy.authenticationTagLength() > 0);
             // read under the protect lock only after the volatile read of the keys published below
+            this.indexGuardTagLength = rtpPolicy.authenticationTagLength();
             this.indexGuard = rtpPolicy.encryption() == SrtpPolicy.Encryption.NULL || untagged ? null
-                    : new SrtpSendIndexGuard(rtpPolicy.authenticationTagLength());
-            this.keys = new Keys(outboundRtp, outboundRtcp, inboundRtp, inboundRtcp, guard);
+                    : new SrtpSendIndexGuard(indexGuardTagLength);
+            this.keyedWith = copyOf(keying);
+            this.keys = new Keys(outboundRtp, outboundRtcp, inboundRtp, inboundRtcp, guard, rtpSources, rtcpSources);
         }
     }
 
@@ -850,15 +912,43 @@ public final class SrtpTransport implements RtpTransport {
         return switch (part) {
             case SrtpKeying.Directional directional -> directional.local();
             case SrtpKeying.Symmetric symmetric -> symmetric.key();
+            case SrtpKeying.PerSource perSource -> perSource.local();
         };
     }
 
-    /// {@return the master key of what the peer sends under `part`}
+    /// {@return the master key of what the peer sends under `part`, or `null` for a per-source part, whose remote keys
+    /// a resolver chooses}
     private static SrtpMasterKey remoteKeyOf(SrtpKeying.Single part) {
         return switch (part) {
             case SrtpKeying.Directional directional -> directional.remote();
             case SrtpKeying.Symmetric symmetric -> symmetric.key();
+            case SrtpKeying.PerSource _ -> null;
         };
+    }
+
+    /// {@return the inbound transformer of `part` under the two policies}: one keyed by the part's remote key, or,
+    /// for a per-source part, one keyed through `sources`
+    ///
+    /// @param opened  the factories opened so far, which a later failure closes
+    /// @param sources the per-source keys of `part`, or `null` if `part` is not per-source
+    private SrtpTransformer inbound(List<SrtpContextFactory> opened, SrtpKeying.Single part, PerSourceKeys sources,
+                                    SrtpPolicy rtp, SrtpPolicy rtcp) {
+        if (sources != null) {
+            return new SrtpTransformer(sources, maxInboundSources);
+        }
+        return new SrtpTransformer(open(opened, remoteKeyOf(part), rtp, rtcp), maxInboundSources);
+    }
+
+    /// {@return the per-source keys of `part` under the two policies, or `null` if `part` is not per-source}
+    private PerSourceKeys perSourceKeys(SrtpKeying.Single part, SrtpPolicy rtp, SrtpPolicy rtcp) {
+        if (!(part instanceof SrtpKeying.PerSource perSource)) {
+            return null;
+        }
+        // as many sources as the inbound transformer keeps state for, live or evicted, plus those it is still
+        // authenticating a first packet of
+        var bound = (long) maxInboundSources * (SrtpTransformer.RETIRED_PER_SOURCE + 1)
+                + SrtpTransformer.PENDING_SOURCES;
+        return new PerSourceKeys(perSource, rtp, rtcp, (int) Math.min(bound, Integer.MAX_VALUE));
     }
 
     /// {@return the SSRCs the symmetric parts of a keying exempt from the guard, sorted and without repeats}
@@ -868,6 +958,42 @@ public final class SrtpTransport implements RtpTransport {
         var rtcpShared = rtcpPart instanceof SrtpKeying.Symmetric symmetric ? symmetric.sortedSharedSsrcs()
                 : new long[0];
         return LongStream.concat(Arrays.stream(rtpShared), Arrays.stream(rtcpShared)).distinct().sorted().toArray();
+    }
+
+    /// The application's index listener as the transport installs it on its transformers: a listener that throws
+    /// is logged, and the packet goes on as if it had returned.
+    ///
+    /// The srtp library tells the listener inside the protection and unprotection of a packet, after the packet's index
+    /// is spent and before the transport records it: an exception that left the call there would skip the send index
+    /// guard's record of the index, so other bytes could later be protected under it, and would drop a received
+    /// packet whose index already moved its stream's replay window without counting it.
+    ///
+    /// @param delegate the application's listener
+    private record ContainedIndexListener(SrtpIndexListener delegate) implements SrtpIndexListener {
+        @Override
+        public void onRtp(long ssrc, long index, boolean outbound) {
+            try {
+                delegate.onRtp(ssrc, index, outbound);
+            } catch (RuntimeException exception) {
+                logFailure(exception);
+            }
+        }
+
+        @Override
+        public void onRtcp(long ssrc, int index, boolean outbound) {
+            try {
+                delegate.onRtcp(ssrc, index, outbound);
+            } catch (RuntimeException exception) {
+                logFailure(exception);
+            }
+        }
+
+        /// Logs a failure of the listener.
+        private static void logFailure(RuntimeException exception) {
+            if (LOGGER.isLoggable(Level.WARNING)) {
+                LOGGER.log(Level.WARNING, "the SRTP index listener failed", exception);
+            }
+        }
     }
 
     /// The protection of both directions, published whole once the transport is keyed.
@@ -880,10 +1006,20 @@ public final class SrtpTransport implements RtpTransport {
     /// @param inboundRtp   the protection of received RTP
     /// @param inboundRtcp  the protection of received RTCP
     /// @param guard        the guard of a symmetric keying, or `null` for none
+    /// @param rtpSources   the per-source keys of received RTP, or `null` if RTP is not keyed per source
+    /// @param rtcpSources  the per-source keys of received RTCP, the same object as `rtpSources` without a split, or
+    ///                     `null` if RTCP is not keyed per source
     private record Keys(SrtpTransformer outboundRtp, SrtpTransformer outboundRtcp, SrtpTransformer inboundRtp,
-                        SrtpTransformer inboundRtcp, SymmetricKeyGuard guard) {
-        /// Closes every transformer once, wiping the session keys.
+                        SrtpTransformer inboundRtcp, SymmetricKeyGuard guard, PerSourceKeys rtpSources,
+                        PerSourceKeys rtcpSources) {
+        /// Closes every transformer once, wiping the session keys and the per-source keys' copies.
         void close() {
+            if (rtpSources != null) {
+                rtpSources.close();
+            }
+            if (rtcpSources != null && rtcpSources != rtpSources) {
+                rtcpSources.close();
+            }
             outboundRtp.close();
             inboundRtp.close();
             if (outboundRtcp != outboundRtp) {
@@ -892,6 +1028,413 @@ public final class SrtpTransport implements RtpTransport {
             if (inboundRtcp != inboundRtp) {
                 inboundRtcp.close();
             }
+        }
+    }
+
+    /// {@return a copy of `keying` whose master keys are copies the transport wipes; a per-source part keeps its
+    /// resolver}
+    private static SrtpKeying copyOf(SrtpKeying keying) {
+        return switch (keying) {
+            case SrtpKeying.Single single -> copyOf(single);
+            case SrtpKeying.Split split -> SrtpKeying.split(copyOf(split.rtp()), copyOf(split.rtcp()));
+        };
+    }
+
+    /// {@return a copy of `part` whose master keys are copies}
+    private static SrtpKeying.Single copyOf(SrtpKeying.Single part) {
+        return switch (part) {
+            case SrtpKeying.Directional directional -> SrtpKeying.directional(PerSourceKeys.copyOf(directional.local()),
+                    PerSourceKeys.copyOf(directional.remote()));
+            case SrtpKeying.Symmetric symmetric -> SrtpKeying.symmetric(PerSourceKeys.copyOf(symmetric.key()),
+                    symmetric.sharedSsrcs());
+            case SrtpKeying.PerSource perSource -> SrtpKeying.perSource(PerSourceKeys.copyOf(perSource.local()),
+                    perSource.remote());
+        };
+    }
+
+    /// Wipes the master keys of a copy [#copyOf(SrtpKeying)] made.
+    private static void wipe(SrtpKeying keying) {
+        switch (keying) {
+            case SrtpKeying.Directional directional -> {
+                directional.local().wipe();
+                directional.remote().wipe();
+            }
+            case SrtpKeying.Symmetric symmetric -> symmetric.key().wipe();
+            case SrtpKeying.PerSource perSource -> perSource.local().wipe();
+            case SrtpKeying.Split split -> {
+                wipe(split.rtp());
+                wipe(split.rtcp());
+            }
+        }
+    }
+
+    /// Moves the transport to new master keys, keeping the rollover counter, SRTCP index and replay window of every
+    /// stream in both directions, as RFC 3711 section 3.3.1 requires of a stream that moves to new keys: the rekey of
+    /// an SDES re-offer, of a key management's rollover to its next key, or of a key server's refresh.
+    ///
+    /// Every packet sent after the call returns is protected with the new local keys. Received packets authenticate
+    /// under the new remote keys at once, and, for `oldKeyGrace` after the call, under the replaced remote keys too, so
+    /// that packets the peer protected before it switched keys, or protects until it does, keep arriving. The grace
+    /// covers the remote streams the transport had received from before the call: a stream whose first packet arrives
+    /// after it authenticates under the new keys only, as does one whose state the transport evicted. Under
+    /// [SrtpKeying.PerSource] each source the transport keyed moves to the key the new resolver returns for it, and
+    /// later sources are keyed through the new resolver. A source the new resolver leaves unkeyed, whether it returns
+    /// `null`, a key it may not use or throws, is refused at once, grace or not, while its stream keeps its rollover
+    /// counter and replay window: the transport asks the resolver again as an unkeyed source's packets arrive, a
+    /// quarter of a second apart, at once after [#refreshSource(long)], and at the next rekey, and once it answers the
+    /// stream goes on from where it stopped, so no packet accepted before is accepted again, even under the same key.
+    /// Once the grace is over a packet under a replaced key is refused as an authentication failure, and the replaced
+    /// keys are wiped as their streams carry their next packets.
+    ///
+    /// The call is atomic with respect to protection and unprotection: it waits for the packets being transformed on
+    /// other threads, and every packet transformed after it returns sees the new keys. It moves the keys of every
+    /// stream, so it costs a key derivation per direction (one per source under [SrtpKeying.PerSource]) and never
+    /// rebuilds a context. The lifetimes SDES lines set apply to the keys they carried: a key the rekey repeats keeps
+    /// its lifetime and the packets counted against it, while a new key has no lifetime beyond its suite's own. A key
+    /// management switches the receiving side first: packets the peer protects under its new keys before this side's
+    /// rekey are refused, so when both directions change keys at once, the direction whose receiver rekeys second
+    /// loses what is sent between the two calls, and a loss of `2^15` packets or more in a row loses the stream's
+    /// index estimate (RFC 3711 section 3.3.1) for good. The send
+    /// index guard is reset when this side's RTP key changes, since a resend under the new key produces other bytes
+    /// than the first send under the old one, and kept when the rekey repeats the key, so other bytes under an index
+    /// sent before the rekey are still refused. Resends of packets first sent under the old keys go out under the new
+    /// ones, which the peer accepts once it holds them.
+    ///
+    /// # Security
+    ///
+    /// During the grace the replaced remote keys still authenticate, so a peer that leaked them, or an attacker who
+    /// holds them, keeps a window to inject packets; the grace is as short as the peer's switch needs, and zero once
+    /// the peer is known to have switched. Trying the replaced key costs one extra check of a packet the new key
+    /// refuses, which forged packets can trigger on purpose: each stream rations those second tries, so a flood of
+    /// forged packets costs a bounded amount of work, and a packet the replaced key refuses is always tried with the
+    /// new one, so such a flood never refuses the peer's packets under the new key, though it can make some of its
+    /// packets under the replaced key, sent during the grace, be refused.
+    ///
+    /// The send index guard remembers only the indexes sent under the current local key. A local key that returns
+    /// after a rekey replaced it, an earlier key given again, protects under indexes the guard no longer remembers, so
+    /// other bytes under one of them reuse the keystream (RFC 3711 section 9.1) or, under AES-GCM, the nonce (RFC 7714
+    /// section 14.1): a key management never hands out a replaced key again.
+    ///
+    /// A rekey changes keys, never the form of the keying or the protection: each part of `keying` has the form, suite
+    /// and key derivation rate of the part it replaces, a symmetric part keeps its shared SSRCs, and a directional part
+    /// never takes, as a new remote key, the local key it replaces, or the reverse, which would let packets reflected
+    /// across the rekey authenticate. A keying of another form needs a new transport.
+    ///
+    /// @param keying      the new master keys, which the transport copies, so they stay the caller's to wipe
+    /// @param oldKeyGrace how long the replaced remote keys are still tried, zero to refuse them at once
+    /// @throws IllegalArgumentException if `oldKeyGrace` is negative, or `keying` differs from the current keying in
+    ///                                  its form, a part's form, suite, key derivation rate or shared SSRCs, or a new
+    ///                                  directional key equals the replaced key of the other direction
+    /// @throws IllegalStateException    if the transport is not keyed yet or is closed
+    /// @spec https://www.rfc-editor.org/rfc/rfc3711.html#section-3.3.1 RFC 3711 section 3.3.1: Packet Index Determination, and Sender's and Receiver's Rollover Counter
+    /// @spec https://www.rfc-editor.org/rfc/rfc3711.html#section-9.1 RFC 3711 section 9.1: SSRC collision and two-time pad
+    /// @spec https://www.rfc-editor.org/rfc/rfc4568.html RFC 4568: Session Description Protocol (SDP) Security Descriptions for Media Streams
+    /// @spec https://www.rfc-editor.org/rfc/rfc7714.html RFC 7714: AES-GCM Authenticated Encryption in the Secure Real-time Transport Protocol (SRTP)
+    public void rekey(SrtpKeying keying, Duration oldKeyGrace) {
+        Objects.requireNonNull(keying, "keying cannot be null");
+        Objects.requireNonNull(oldKeyGrace, "oldKeyGrace cannot be null");
+        if (oldKeyGrace.isNegative()) {
+            throw new IllegalArgumentException("oldKeyGrace cannot be negative: " + oldKeyGrace);
+        }
+        for (var lock : unprotectLocks) {
+            lock.lock();
+        }
+        protectLock.lock();
+        try {
+            synchronized (keyLock) {
+                var keyed = closed ? null : keys != null ? keys : tryKeyFromDtls();
+                if (closed || keyed == null) {
+                    throw new IllegalStateException(closed ? "the transport is closed"
+                            : "the transport is not keyed yet");
+                }
+                checkRekey(keyedWith, keying);
+                var rtpPart = rtpPart(keying);
+                var rtcpPart = rtcpPart(keying);
+                // a key a rekey repeats keeps what was counted against it: its send index guard and SDES lifetimes
+                var rtpLocalKept = localKeyOf(rtpPart(keyedWith)).sameMaterialAs(localKeyOf(rtpPart));
+                var rtcpLocalKept = localKeyOf(rtcpPart(keyedWith)).sameMaterialAs(localKeyOf(rtcpPart));
+                var remoteKept = sameRemoteKeys(rtpPart(keyedWith), rtpPart)
+                        & sameRemoteKeys(rtcpPart(keyedWith), rtcpPart);
+                rekeyOutbound(keyed.outboundRtp(), localKeyOf(rtpPart));
+                if (keyed.outboundRtcp() != keyed.outboundRtp()) {
+                    rekeyOutbound(keyed.outboundRtcp(), localKeyOf(rtcpPart));
+                }
+                rekeyInbound(keyed.inboundRtp(), rtpPart, keyed.rtpSources(), oldKeyGrace);
+                if (keyed.inboundRtcp() != keyed.inboundRtp()) {
+                    rekeyInbound(keyed.inboundRtcp(), rtcpPart, keyed.rtcpSources(), oldKeyGrace);
+                }
+                if (indexGuard != null && !rtpLocalKept) {
+                    indexGuard = new SrtpSendIndexGuard(indexGuardTagLength);
+                }
+                if (!(rtpLocalKept & rtcpLocalKept)) {
+                    sendLifetime = Long.MAX_VALUE;
+                    rtpPacketsProtected = 0;
+                    rtcpPacketsProtected = 0;
+                }
+                if (!remoteKept) {
+                    receiveLifetime = Long.MAX_VALUE;
+                    rtpPacketsAuthenticated.set(0);
+                    rtcpPacketsAuthenticated.set(0);
+                }
+                var replaced = keyedWith;
+                keyedWith = copyOf(keying);
+                wipe(replaced);
+            }
+        } finally {
+            protectLock.unlock();
+            for (var index = unprotectLocks.length - 1; index >= 0; index--) {
+                unprotectLocks[index].unlock();
+            }
+        }
+    }
+
+    /// Checks that `next` may replace `current` in a rekey.
+    ///
+    /// @throws IllegalArgumentException as [#rekey(SrtpKeying, Duration)] describes
+    private static void checkRekey(SrtpKeying current, SrtpKeying next) {
+        if ((current instanceof SrtpKeying.Split) != (next instanceof SrtpKeying.Split)) {
+            throw new IllegalArgumentException("a rekey cannot " + (next instanceof SrtpKeying.Split ? "split" : "join")
+                    + " the keying of RTP and RTCP");
+        }
+        checkRekey(rtpPart(current), rtpPart(next), "RTP");
+        checkRekey(rtcpPart(current), rtcpPart(next), "RTCP");
+    }
+
+    /// Checks that the part `next` may replace the part `current`.
+    private static void checkRekey(SrtpKeying.Single current, SrtpKeying.Single next, String kind) {
+        if (current.getClass() != next.getClass()) {
+            throw new IllegalArgumentException("a rekey cannot change the " + kind + " keying from "
+                    + current.getClass().getSimpleName() + " to " + next.getClass().getSimpleName());
+        }
+        var currentLocal = localKeyOf(current);
+        var nextLocal = localKeyOf(next);
+        if (currentLocal.suite() != nextLocal.suite()
+                || currentLocal.keyDerivationRate() != nextLocal.keyDerivationRate()) {
+            throw new IllegalArgumentException("a rekey cannot change the " + kind + " suite or key derivation rate");
+        }
+        switch (current) {
+            case SrtpKeying.Symmetric symmetric -> {
+                if (!symmetric.sharedSsrcs().equals(((SrtpKeying.Symmetric) next).sharedSsrcs())) {
+                    throw new IllegalArgumentException("a rekey cannot change the shared " + kind + " SSRCs");
+                }
+            }
+            case SrtpKeying.Directional directional -> {
+                var nextDirectional = (SrtpKeying.Directional) next;
+                // both compared in full before failing, so the time taken does not tell which key matched
+                var reflectsLocal = nextDirectional.remote().sameMaterialAs(directional.local());
+                var reflectsRemote = nextDirectional.local().sameMaterialAs(directional.remote());
+                if (reflectsLocal | reflectsRemote) {
+                    throw new IllegalArgumentException("a new " + kind + " key equals the replaced key of the "
+                            + "other direction, so packets reflected across the rekey would authenticate");
+                }
+            }
+            case SrtpKeying.PerSource _ -> {
+            }
+        }
+    }
+
+    /// {@return whether the part `next` names the remote key of the part `current`, compared in constant time}; `false`
+    /// for per-source parts, whose remote keys a resolver chooses, and which carry no lifetime
+    private static boolean sameRemoteKeys(SrtpKeying.Single current, SrtpKeying.Single next) {
+        var currentRemote = remoteKeyOf(current);
+        var nextRemote = remoteKeyOf(next);
+        return currentRemote != null && nextRemote != null && currentRemote.sameMaterialAs(nextRemote);
+    }
+
+    /// Moves an outbound transformer to `key`: its contexts move at their next packet, which the protection lock the
+    /// caller holds orders after this call.
+    private static void rekeyOutbound(SrtpTransformer transformer, SrtpMasterKey key) {
+        transformer.rekey(key.keyBytes(), key.saltBytes(), Duration.ZERO);
+    }
+
+    /// Moves an inbound transformer to the remote keys of `part`, trying the replaced ones for `grace`.
+    ///
+    /// @param sources the per-source keys of the transformer, or `null` if `part` is not per-source
+    private static void rekeyInbound(SrtpTransformer transformer, SrtpKeying.Single part, PerSourceKeys sources,
+                                     Duration grace) {
+        if (part instanceof SrtpKeying.PerSource perSource) {
+            sources.rekey(perSource, transformer, grace);
+            return;
+        }
+        var remote = remoteKeyOf(part);
+        transformer.rekey(remote.keyBytes(), remote.saltBytes(), grace);
+    }
+
+    /// Sets the rollover counter of a remote RTP stream that has not delivered a packet yet: for a receiver that joins
+    /// a stream already past its first `2^16` packets and learns the counter from signaling or from an RFC 4771 tag,
+    /// or for a stream an SFU switches onto this transport mid-flight.
+    ///
+    /// The stream's first packet then authenticates under the index the counter and its sequence number make, and the
+    /// counter advances from there; a stream never seeded starts from `0`. The seed is kept until the stream's first
+    /// packet authenticates, and seeding again before that replaces it. Seeding a counter the sender does not use makes
+    /// every packet of the stream fail authentication, so a wrong seed costs the stream, never the protection.
+    ///
+    /// @param ssrc     the SSRC of the remote stream, from `0` to `2^32 - 1`
+    /// @param rollover the rollover counter, from `0` to `2^32 - 1`
+    /// @throws IllegalArgumentException if `ssrc` or `rollover` is out of range
+    /// @throws IllegalStateException    if the transport is not keyed yet or is closed, or a packet of the stream
+    ///                                  already authenticated
+    /// @see #seedSendRollover(long, long)
+    /// @spec https://www.rfc-editor.org/rfc/rfc4771.html RFC 4771: Integrity Transform Carrying Roll-Over Counter for the Secure Real-time Transport Protocol (SRTP)
+    /// @spec https://www.rfc-editor.org/rfc/rfc3711.html#section-3.3.1 RFC 3711 section 3.3.1: Packet Index Determination, and Sender's and Receiver's Rollover Counter
+    public void seedRollover(long ssrc, long rollover) {
+        checkSsrc(ssrc);
+        checkRollover(rollover);
+        var lock = unprotectLocks[(int) ssrc & (UNPROTECT_STRIPES - 1)];
+        lock.lock();
+        try {
+            requireKeysForSeed().inboundRtp().seedRollover(ssrc, rollover);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /// Sets the rollover counter a local RTP stream starts from, before it sends its first packet: for an SFU or a
+    /// relay that moves a stream from another transport onto this one and must continue its index, or a sender that
+    /// resumes a stream whose counter it kept.
+    ///
+    /// # Security
+    ///
+    /// The counter, with the sequence numbers, makes the index every packet is encrypted under, and an index used twice
+    /// under one key reuses its keystream (RFC 3711 section 9.1): a seed below the counter the stream had reached under
+    /// the same key, on this or another transport, exposes the XOR of the packets sent under the repeated indexes.
+    /// Seed only a stream whose indexes under the current key are known not to have been used.
+    ///
+    /// @param ssrc     the SSRC of the local stream, from `0` to `2^32 - 1`
+    /// @param rollover the rollover counter, from `0` to `2^32 - 1`
+    /// @throws IllegalArgumentException if `ssrc` or `rollover` is out of range
+    /// @throws IllegalStateException    if the transport is not keyed yet or is closed, or the stream already sent a
+    ///                                  packet
+    /// @see #seedRollover(long, long)
+    /// @spec https://www.rfc-editor.org/rfc/rfc3711.html#section-9.1 RFC 3711 section 9.1: SSRC collision and two-time pad
+    public void seedSendRollover(long ssrc, long rollover) {
+        checkSsrc(ssrc);
+        checkRollover(rollover);
+        protectLock.lock();
+        try {
+            requireKeysForSeed().outboundRtp().seedRollover(ssrc, rollover);
+        } finally {
+            protectLock.unlock();
+        }
+    }
+
+    /// {@return the highest 48-bit extended index of an RTP stream, its rollover counter in the high 32 bits and its
+    /// sequence number in the low 16, or `-1` if the transport protected or authenticated no packet of it}
+    ///
+    /// The read takes no lock and allocates nothing; on a thread other than the one transforming the stream's packets
+    /// it is the index of a recent packet. A stream whose state the transport evicted keeps its index.
+    ///
+    /// @param ssrc     the SSRC, from `0` to `2^32 - 1`
+    /// @param outbound `true` for a stream this side sends, `false` for one it receives
+    /// @throws IllegalArgumentException if `ssrc` is out of range
+    public long rtpIndex(long ssrc, boolean outbound) {
+        checkSsrc(ssrc);
+        var keyed = keys;
+        if (keyed == null || closed) {
+            return -1;
+        }
+        return (outbound ? keyed.outboundRtp() : keyed.inboundRtp()).rtpIndex(ssrc);
+    }
+
+    /// {@return the highest 31-bit SRTCP index of the RTCP packets sent from an SSRC, or `-1` if the transport
+    /// protected or authenticated none}
+    ///
+    /// The read behaves as [#rtpIndex(long, boolean)]'s does.
+    ///
+    /// @param ssrc     the sender SSRC, from `0` to `2^32 - 1`
+    /// @param outbound `true` for RTCP this side sends, `false` for RTCP it receives
+    /// @throws IllegalArgumentException if `ssrc` is out of range
+    public long rtcpIndex(long ssrc, boolean outbound) {
+        checkSsrc(ssrc);
+        var keyed = keys;
+        if (keyed == null || closed) {
+            return -1;
+        }
+        return (outbound ? keyed.outboundRtcp() : keyed.inboundRtcp()).rtcpIndex(ssrc);
+    }
+
+    /// Makes the transport consult the [SrtpKeyResolver] of its [SrtpKeying.PerSource] keying again at the next
+    /// packet of a source it has not keyed: for a source whose key became known after the resolver left it unkeyed,
+    /// at its first packet or at a [rekey][#rekey(SrtpKeying, Duration)], rather than waiting for the transport to ask
+    /// again. A source a rekey left unkeyed goes on from the rollover counter and replay window it had. A source
+    /// already keyed keeps its key; a rekey moves it.
+    ///
+    /// A call made while a [rekey][#rekey(SrtpKeying, Duration)] runs on another thread waits for it, and then applies
+    /// to the sources the rekey left unkeyed, so a key that became known while the rekey was asking the resolver is
+    /// asked for at the source's next packet.
+    ///
+    /// @param ssrc the SSRC of the remote source, from `0` to `2^32 - 1`
+    /// @return whether the transport remembered an answer for the source
+    /// @throws IllegalArgumentException if `ssrc` is out of range
+    /// @throws IllegalStateException    if the transport is not keyed yet, is closed, no part of its keying is
+    ///                                  per-source, or the call comes from inside the key resolver
+    public boolean refreshSource(long ssrc) {
+        checkSsrc(ssrc);
+        var keyed = requireKeysForSeed();
+        if (keyed.rtpSources() == null && keyed.rtcpSources() == null) {
+            throw new IllegalStateException("the transport is not keyed per source");
+        }
+        // the resolver runs under the transformer's admission lock, which a refresh takes after the key lock: called
+        // from the resolver, a refresh would invert that order against a concurrent rekey
+        if (keyed.rtpSources() != null && keyed.rtpSources().resolvingOnCurrentThread()
+                || keyed.rtcpSources() != null && keyed.rtcpSources().resolvingOnCurrentThread()) {
+            throw new IllegalStateException("refreshSource cannot be called from the key resolver");
+        }
+        // a rekey holds the key lock while it asks the resolver and publishes the sources it left unkeyed: a refresh
+        // taken in between would be overwritten by that publication, so it waits for the rekey and applies to the
+        // sources the rekey left unkeyed
+        synchronized (keyLock) {
+            if (closed) {
+                throw new IllegalStateException("the transport is closed");
+            }
+            var refreshed = false;
+            if (keyed.rtpSources() != null) {
+                refreshed = keyed.inboundRtp().refreshSource(ssrc);
+                refreshed |= keyed.rtpSources().refresh(ssrc);
+            }
+            if (keyed.rtcpSources() != null && keyed.inboundRtcp() != keyed.inboundRtp()) {
+                refreshed |= keyed.inboundRtcp().refreshSource(ssrc);
+                refreshed |= keyed.rtcpSources().refresh(ssrc);
+            }
+            return refreshed;
+        }
+    }
+
+    /// {@return the SSRCs the per-source keys of received RTP keyed since the last rekey, `0` without them}; for tests
+    int keyedSourceCount() {
+        var keyed = keys;
+        return keyed == null || keyed.rtpSources() == null ? 0 : keyed.rtpSources().keyedSourceCount();
+    }
+
+    /// {@return the protection of both directions, keying from DTLS first if needed}
+    ///
+    /// @throws IllegalStateException if the transport is closed or not keyed yet
+    private Keys requireKeysForSeed() {
+        var keyed = keys;
+        if (keyed == null && !closed) {
+            keyed = tryKeyFromDtls();
+        }
+        if (closed || keyed == null) {
+            throw new IllegalStateException(closed ? "the transport is closed" : "the transport is not keyed yet");
+        }
+        return keyed;
+    }
+
+    /// Checks that `ssrc` is an SSRC.
+    ///
+    /// @throws IllegalArgumentException if it is not
+    private static void checkSsrc(long ssrc) {
+        if (ssrc < 0 || ssrc > 0xFFFFFFFFL) {
+            throw new IllegalArgumentException("not an SSRC: " + ssrc);
+        }
+    }
+
+    /// Checks that `rollover` is a rollover counter.
+    ///
+    /// @throws IllegalArgumentException if it is not
+    private static void checkRollover(long rollover) {
+        if (rollover < 0 || rollover > 0xFFFFFFFFL) {
+            throw new IllegalArgumentException("not a rollover counter: " + rollover);
         }
     }
 
@@ -1037,12 +1580,18 @@ public final class SrtpTransport implements RtpTransport {
                 }
                 protectedLength = srtp.length();
                 if (rtcp) {
+                    if (hooked) {
+                        runSendHook(datagram, protectedLength, true);
+                    }
                     sendPath.send(datagram);
                 }
             } finally {
                 protectLock.unlock();
             }
             if (!rtcp) {
+                if (hooked) {
+                    runSendHook(datagram, protectedLength, false);
+                }
                 sendPath.send(datagram);
             }
             if (rtcp) {
@@ -1057,6 +1606,31 @@ public final class SrtpTransport implements RtpTransport {
                 releaseScratch(scratch);
             }
         }
+    }
+
+    /// Runs [SrtpPacketHook#afterProtect(ByteBuffer, int, int, boolean)] on a protected packet, with the limit of
+    /// `datagram` past the packet's tailroom during the call, and moves the limit to the end of what the hook
+    /// appended.
+    ///
+    /// @param datagram        the protected packet, from its position to its limit, with the tailroom after it
+    /// @param protectedLength the length of the protected packet
+    /// @throws IOException if the hook threw, or returned a length outside the protected length and its tailroom
+    private void runSendHook(ByteBuffer datagram, int protectedLength, boolean rtcp) throws IOException {
+        var offset = datagram.position();
+        // the absolute accessors stop at the limit, so the tailroom is opened to the hook for the call
+        datagram.limit(Math.min(datagram.capacity(), offset + protectedLength + extraTailroom));
+        int length;
+        try {
+            length = hook.afterProtect(datagram, offset, protectedLength, rtcp);
+        } catch (RuntimeException exception) {
+            throw new IOException("the packet hook failed on a protected packet", exception);
+        }
+        if (length < protectedLength || length > protectedLength + extraTailroom
+                || length > datagram.capacity() - offset) {
+            throw new IOException("the packet hook returned a length of " + length + " bytes for a protected packet of "
+                    + protectedLength + " with " + extraTailroom + " bytes of tailroom");
+        }
+        datagram.limit(offset + length).position(offset);
     }
 
     /// {@return a cleared scratch buffer that holds a packet of `length` bytes once protected: a pooled one when one
@@ -1099,7 +1673,17 @@ public final class SrtpTransport implements RtpTransport {
             return;
         }
         var rtcp = length >= 2 && isRtcp(packet.get(packet.position() + 1) & 0xFF);
-        if (length < (rtcp ? MIN_RTCP_LENGTH : MIN_RTP_LENGTH) || length > maxReceivedPacketLength) {
+        if (length > maxReceivedPacketLength) {
+            malformedPackets.increment();
+            return;
+        }
+        if (hooked) {
+            length = runReceiveHook(packet, length, rtcp);
+            if (length <= 0) {
+                return;
+            }
+        }
+        if (length < (rtcp ? MIN_RTCP_LENGTH : MIN_RTP_LENGTH)) {
             malformedPackets.increment();
             return;
         }
@@ -1108,9 +1692,9 @@ public final class SrtpTransport implements RtpTransport {
             keyed = tryKeyFromDtls();
         }
         // in place in the reader's buffer, heap or direct, unless the reader handed out a read-only view; the view
-        // starts at index 0, so the receiver gets it as it is
+        // starts at index 0 and ends where the hook said the packet does, so the receiver gets it as it is
         var view = packet.isReadOnly() ? ByteBuffer.allocate(length).put(0, packet, packet.position(), length)
-                : packet.slice();
+                : packet.slice(packet.position(), length);
         var lock = unprotectLocks[view.get(rtcp ? 7 : 11) & (UNPROTECT_STRIPES - 1)];
         var bounded = receiveLifetime != Long.MAX_VALUE;
         var authenticatedPackets = rtcp ? rtcpPacketsAuthenticated : rtpPacketsAuthenticated;
@@ -1132,6 +1716,11 @@ public final class SrtpTransport implements RtpTransport {
             if (keyed == null || (bounded && authenticatedPackets.get() >= receiveLifetime - 1)) {
                 unkeyedPackets.increment();
                 return;
+            }
+            var sources = rtcp ? keyed.rtcpSources() : keyed.rtpSources();
+            if (sources != null && sources.hasUnkeyed()) {
+                sources.retry(Integer.toUnsignedLong(view.getInt(rtcp ? 4 : 8)),
+                        rtcp ? keyed.inboundRtcp() : keyed.inboundRtp());
             }
             status = rtcp ? keyed.inboundRtcp().unprotectRtcp(srtp) : keyed.inboundRtp().unprotectRtp(srtp);
         } finally {
@@ -1192,6 +1781,33 @@ public final class SrtpTransport implements RtpTransport {
                 failuresSinceAuthenticated.incrementAndGet();
             }
         }
+    }
+
+    /// Runs [SrtpPacketHook#beforeUnprotect(ByteBuffer, int, int, boolean)] on a received datagram.
+    ///
+    /// @return the length of the SRTP or SRTCP packet at the datagram's start, or `0` or less when the datagram is
+    ///         dropped: counted as malformed when the hook refused it, failed, or returned a length past the datagram,
+    ///         and not counted when it consumed it
+    private int runReceiveHook(ByteBuffer packet, int length, boolean rtcp) {
+        var position = packet.position();
+        var limit = packet.limit();
+        int srtpLength;
+        try {
+            srtpLength = hook.beforeUnprotect(packet, position, length, rtcp);
+        } catch (RuntimeException exception) {
+            if (LOGGER.isLoggable(Level.WARNING)) {
+                LOGGER.log(Level.WARNING, "the packet hook failed on a received datagram", exception);
+            }
+            srtpLength = -1;
+        } finally {
+            // a hook leaves the bounds alone; restored so one that does not cannot move the packet under the transport
+            packet.limit(limit).position(position);
+        }
+        if (srtpLength < 0 || srtpLength > length) {
+            malformedPackets.increment();
+            return -1;
+        }
+        return srtpLength;
     }
 
     /// Hands a received datagram that is not RTP or RTCP to the [other receiver][#setOtherReceiver(PacketReceiver)],
