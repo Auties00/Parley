@@ -40,7 +40,7 @@
 
     <properties>
         <!-- The version of the library; a -SNAPSHOT between releases. -->
-        <revision>0.6.0-SNAPSHOT</revision>
+        <revision>0.7.0-SNAPSHOT</revision>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <java.version>26</java.version>
         <srtp.version>1.1.0</srtp.version>
@@ -161,6 +161,18 @@
                     -->
                     <argLine>@{jacoco.agent.argLine} --add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dsun.net.useExclusiveBind=false</argLine>
                 </configuration>
+                <executions>
+                    <!--
+                        The tests tagged interop check the payload formats against external programs (FFmpeg,
+                        OpenH264's decoder) and run only in the interop profile.
+                    -->
+                    <execution>
+                        <id>default-test</id>
+                        <configuration>
+                            <excludedGroups>interop</excludedGroups>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
             <!--
                 Configured outside the release profile so a plain javadoc:javadoc run lints the comments the same way:
@@ -296,7 +308,7 @@
                             <execution>
                                 <id>default-test</id>
                                 <configuration>
-                                    <excludedGroups>heap</excludedGroups>
+                                    <excludedGroups>heap,interop</excludedGroups>
                                 </configuration>
                             </execution>
                             <execution>
@@ -308,6 +320,56 @@
                                     <groups>heap</groups>
                                     <reuseForks>false</reuseForks>
                                     <reportNameSuffix>heap</reportNameSuffix>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!--
+            Runs only the tests tagged interop, which check the video payload formats against programs written
+            independently of Parley: FFmpeg's RTP muxer and demuxer and its decoders for VP8, VP9, AV1 and H.264, and
+            OpenH264's h264dec for H.264. The programs come from the system properties parley.test.ffmpeg and
+            parley.test.h264dec, the environment variables PARLEY_TEST_FFMPEG and PARLEY_TEST_H264DEC, or the PATH; a
+            test whose program, encoder or payload format is missing skips itself, unless parley.interop.required is
+            true. Declared after isolated-heap-tests and windows-exclusive-bind, whose executions it turns off:
+            mvn test -Pinterop
+        -->
+        <profile>
+            <id>interop</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>default-test</id>
+                                <configuration>
+                                    <skipTests>true</skipTests>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>heap</id>
+                                <configuration>
+                                    <skipTests>true</skipTests>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>exclusive-bind</id>
+                                <configuration>
+                                    <skipTests>true</skipTests>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>interop</id>
+                                <goals>
+                                    <goal>test</goal>
+                                </goals>
+                                <configuration>
+                                    <groups>interop</groups>
+                                    <reportNameSuffix>interop</reportNameSuffix>
                                 </configuration>
                             </execution>
                         </executions>
@@ -636,6 +698,8 @@
                                             <element>PACKAGE</element>
                                             <includes>
                                                 <include>com.github.auties00.parley.diagnostics</include>
+                                                <include>com.github.auties00.parley.jfr</include>
+                                                <include>com.github.auties00.parley.threads</include>
                                             </includes>
                                             <limits>
                                                 <limit>
