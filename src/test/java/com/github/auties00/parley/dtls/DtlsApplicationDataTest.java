@@ -1,6 +1,6 @@
 package com.github.auties00.parley.dtls;
 
-import com.github.auties00.parley.bytes.OwnedPacketReceiver;
+import com.github.auties00.parley.net.OwnedPacketReceiver;
 import com.github.auties00.parley.net.DatagramTransport;
 import com.github.auties00.parley.net.PacketReceiver;
 import org.junit.jupiter.api.DisplayName;

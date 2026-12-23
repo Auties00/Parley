@@ -4,6 +4,7 @@ import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.PacketClassifier;
 import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.net.ParleyThreadRole;
+import com.github.auties00.parley.net.Scheduler;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.time.Duration;
@@ -11,6 +12,7 @@ import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ThreadFactory;
 
@@ -66,13 +68,17 @@ import java.util.concurrent.ThreadFactory;
 ///                          the rest. Unmodifiable, empty by default, which keeps no exporter secret
 /// @param extensions        the hello extensions of the application's own, no type twice and none
 ///                          [reserved][DtlsExtension#isReserved(int)]. Unmodifiable, empty by default
+/// @param scheduler         the scheduler the retransmission, acknowledgement and handshake timers run on instead
+///                          of the timed waits of the handshaking thread and the timer thread of `threadFactory`,
+///                          which is then never started; the handshake timeout elapses on real time as well. Empty
+///                          by default
 /// @spec https://www.rfc-editor.org/rfc/rfc6347.html RFC 6347: Datagram Transport Layer Security Version 1.2
 /// @spec https://www.rfc-editor.org/rfc/rfc9147.html RFC 9147: The Datagram Transport Layer Security (DTLS) Protocol Version 1.3
 public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> srtpProfiles, Set<DtlsVersion> versions,
                          Duration initialRetransmit, MonotonicClock clock, ThreadFactory threadFactory,
                          boolean cookieExchange, PacketClassifier classifier, List<DtlsCipherSuite> cipherSuites,
                          List<DtlsNamedGroup> namedGroups, List<DtlsSignatureScheme> signatureSchemes,
-                         Set<String> exporterLabels, List<DtlsExtension> extensions) {
+                         Set<String> exporterLabels, List<DtlsExtension> extensions, Optional<Scheduler> scheduler) {
     /// The default first retransmission timeout, the 400 ms RFC 9147 recommends for DTLS-SRTP.
     public static final Duration DEFAULT_INITIAL_RETRANSMIT = Duration.ofMillis(400);
 
@@ -104,6 +110,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @param signatureSchemes  the signature schemes
     /// @param exporterLabels    the exporter labels
     /// @param extensions        the hello extensions
+    /// @param scheduler         the scheduler of the timers, or empty for the handshaking thread and a timer thread
     /// @throws IllegalArgumentException if `certificates`, `versions`, `namedGroups` or `signatureSchemes` is empty,
     ///                                  `cipherSuites` holds no suite of the `versions`, a list repeats a value,
     ///                                  `initialRetransmit` is not positive, an exporter label is not printable ASCII
@@ -124,6 +131,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
         Objects.requireNonNull(clock, "clock cannot be null");
         Objects.requireNonNull(threadFactory, "threadFactory cannot be null");
         Objects.requireNonNull(classifier, "classifier cannot be null");
+        Objects.requireNonNull(scheduler, "scheduler cannot be null");
         if (certificates.isEmpty()) {
             throw new IllegalArgumentException("certificates cannot be empty");
         }
@@ -177,7 +185,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
                       Duration initialRetransmit, MonotonicClock clock) {
         this(certificates, srtpProfiles, versions, initialRetransmit, clock, DEFAULT_THREAD_FACTORY, true,
                 PacketClassifier.RFC7983, DEFAULT_CIPHER_SUITES, DEFAULT_NAMED_GROUPS, DEFAULT_SIGNATURE_SCHEMES,
-                Set.of(), List.of());
+                Set.of(), List.of(), Optional.empty());
     }
 
     /// {@return the WebRTC defaults for one certificate}
@@ -197,7 +205,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @param certificates the certificates
     public DtlsConfig withCertificates(List<DtlsCertificate> certificates) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return a copy with other SRTP profiles}
@@ -205,7 +213,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @param srtpProfiles the profiles, in preference order
     public DtlsConfig withSrtpProfiles(List<SrtpProfile> srtpProfiles) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return a copy with other versions}
@@ -214,7 +222,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @throws IllegalArgumentException if the cipher suites hold no suite of `versions`
     public DtlsConfig withVersions(Set<DtlsVersion> versions) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return a copy with another first retransmission timeout}
@@ -222,7 +230,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @param initialRetransmit the timeout, positive; 1.5 times an RTT known from ICE is a good value
     public DtlsConfig withInitialRetransmit(Duration initialRetransmit) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return a copy with another clock}
@@ -230,7 +238,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @param clock the clock
     public DtlsConfig withClock(MonotonicClock clock) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return a copy with another timer thread factory}
@@ -238,12 +246,12 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @param threadFactory the factory
     public DtlsConfig withThreadFactory(ThreadFactory threadFactory) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return a copy taking from `runtime` the settings still at their defaults: the clock when it is
-    /// [MonotonicClock#system()], and the timer thread factory, from the runtime's [ParleyThreadRole#TIMER] role, when
-    /// it is the default one}
+    /// [MonotonicClock#system()], the timer thread factory, from the runtime's [ParleyThreadRole#TIMER] role, when
+    /// it is the default one, and the runtime's [scheduler][ParleyRuntime#scheduler()] when none is set}
     ///
     /// A clock or a factory set with [#withClock(MonotonicClock)] or [#withThreadFactory(ThreadFactory)], before or
     /// after this call, wins over the runtime's. A record cannot tell a component set to its default from one left
@@ -255,7 +263,17 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit,
                 clock == MonotonicClock.system() ? runtime.clock() : clock,
                 threadFactory == DEFAULT_THREAD_FACTORY ? runtime.threads(ParleyThreadRole.TIMER) : threadFactory,
-                cookieExchange, classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                cookieExchange, classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions,
+                scheduler.isPresent() ? scheduler : runtime.scheduler());
+    }
+
+    /// {@return a copy running the retransmission timers on `scheduler` instead of a timer thread}
+    ///
+    /// @param scheduler the scheduler, which should read [#clock()]
+    public DtlsConfig withScheduler(Scheduler scheduler) {
+        return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions,
+                Optional.of(scheduler));
     }
 
     /// {@return a copy that demands, or not, a cookie exchange as a server}
@@ -266,7 +284,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @param cookieExchange whether a server demands a cookie exchange
     public DtlsConfig withCookieExchange(boolean cookieExchange) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return a copy that tells the lower transport's datagrams apart with `classifier`}
@@ -279,7 +297,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @spec https://www.rfc-editor.org/rfc/rfc7983.html RFC 7983: Multiplexing Scheme Updates for Secure Real-time Transport Protocol (SRTP) Extension for Datagram Transport Layer Security (DTLS)
     public DtlsConfig withClassifier(PacketClassifier classifier) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return a copy that offers and accepts only `cipherSuites`, in that order of preference}
@@ -292,7 +310,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @throws IllegalArgumentException if a suite repeats or none belongs to the configured versions
     public DtlsConfig withCipherSuites(List<DtlsCipherSuite> cipherSuites) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return a copy that offers and accepts only `namedGroups`, in that order of preference}
@@ -306,7 +324,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @spec https://www.rfc-editor.org/rfc/rfc8422.html RFC 8422: Elliptic Curve Cryptography (ECC) Cipher Suites for Transport Layer Security (TLS) Versions 1.2 and Earlier
     public DtlsConfig withNamedGroups(List<DtlsNamedGroup> namedGroups) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return a copy that offers, signs with and accepts only `signatureSchemes`, in that order of preference}
@@ -319,7 +337,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @throws IllegalArgumentException if `signatureSchemes` is empty or a scheme repeats
     public DtlsConfig withSignatureSchemes(List<DtlsSignatureScheme> signatureSchemes) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return a copy that keeps the secrets to export keying material under `exporterLabels`}
@@ -339,7 +357,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     /// @spec https://www.rfc-editor.org/rfc/rfc5705.html RFC 5705: Keying Material Exporters for Transport Layer Security (TLS)
     public DtlsConfig withExporterLabels(Set<String> exporterLabels) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return a copy that carries `extensions` in its hellos}
@@ -349,7 +367,7 @@ public record DtlsConfig(List<DtlsCertificate> certificates, List<SrtpProfile> s
     ///                                  [reserved][DtlsExtension#isReserved(int)]
     public DtlsConfig withExtensions(List<DtlsExtension> extensions) {
         return new DtlsConfig(certificates, srtpProfiles, versions, initialRetransmit, clock, threadFactory, cookieExchange,
-                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions);
+                classifier, cipherSuites, namedGroups, signatureSchemes, exporterLabels, extensions, scheduler);
     }
 
     /// {@return an unmodifiable copy of `values`}

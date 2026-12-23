@@ -1,14 +1,17 @@
 package com.github.auties00.parley.dtls;
 
-import com.github.auties00.parley.bytes.OwnedPacketReceiver;
+import com.github.auties00.parley.net.OwnedPacketReceiver;
 import com.github.auties00.parley.diagnostics.ContextLogger;
-import com.github.auties00.parley.diagnostics.Diagnostics;
+import com.github.auties00.parley.jfr.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.DatagramTransport;
 import com.github.auties00.parley.net.PacketClassifier;
 import com.github.auties00.parley.net.PacketReceiver;
 import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.net.ParleyThreadRole;
+import com.github.auties00.parley.threads.ContextThreads;
+import com.github.auties00.parley.timeout.ScheduledTimer;
+import com.github.auties00.parley.timeout.TaskScope;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.io.ByteArrayOutputStream;
@@ -286,6 +289,16 @@ final class DtlsConnection implements DtlsTransport {
     /// The post-handshake timer thread, or `null`; guarded by [#lock].
     private Thread timerThread;
 
+    /// The transport's tasks on the configured scheduler, `null` without one.
+    private final TaskScope timerScope;
+
+    /// The post-handshake timer on [#timerScope], `null` without a scheduler.
+    private final ScheduledTimer scheduledTimer;
+
+    /// Whether [#scheduledTimer] runs the post-handshake timer, the scheduled counterpart of a non-null
+    /// [#timerThread]; guarded by [#lock].
+    private boolean timerActive;
+
     /// Whether an acknowledgement of a partially received DTLS 1.3 handshake flight is scheduled; guarded by [#lock].
     private boolean ackScheduled;
 
@@ -340,6 +353,14 @@ final class DtlsConnection implements DtlsTransport {
         this.lower = Objects.requireNonNull(lower, "lower cannot be null");
         this.config = Objects.requireNonNull(config, "config cannot be null");
         this.classifier = config.classifier();
+        var scheduler = config.scheduler().orElse(null);
+        if (scheduler != null) {
+            this.timerScope = logContext.call(() -> new TaskScope(scheduler));
+            this.scheduledTimer = new ScheduledTimer(timerScope, config.clock(), this::runScheduledTimer);
+        } else {
+            this.timerScope = null;
+            this.scheduledTimer = null;
+        }
         lower.setReceiver(this::onLowerPacket);
     }
 
@@ -556,7 +577,7 @@ final class DtlsConnection implements DtlsTransport {
             parkedUpdate = null;
             queuedUpdate = false;
             queuedAnswer = false;
-            timerSignal.signalAll();
+            signalTimer();
             inbound.clear();
             inbound.offer(WAKE_UP);
             detach();
@@ -565,6 +586,9 @@ final class DtlsConnection implements DtlsTransport {
             deliveries.clear();
         } finally {
             unlock();
+            if (timerScope != null) {
+                timerScope.close();
+            }
         }
     }
 
@@ -769,6 +793,7 @@ final class DtlsConnection implements DtlsTransport {
     private void handshakeLoop(Duration timeout) throws DtlsException, InterruptedException {
         var clock = config.clock();
         var deadline = Timeouts.deadline(clock.nanos(), timeout);
+        var realDeadline = Timeouts.deadline(System.nanoTime(), timeout);
         try {
             lock.lock();
             try {
@@ -777,7 +802,7 @@ final class DtlsConnection implements DtlsTransport {
                 unlock();
             }
             while (true) {
-                long wait;
+                long due;
                 lock.lock();
                 try {
                     if (established) {
@@ -787,7 +812,7 @@ final class DtlsConnection implements DtlsTransport {
                         throw new DtlsException("the transport was closed during the handshake");
                     }
                     var now = clock.nanos();
-                    if (now - deadline >= 0) {
+                    if (now - deadline >= 0 || timerScope != null && System.nanoTime() - realDeadline >= 0) {
                         var message = "the DTLS handshake did not complete within "
                                 + Timeouts.nanos(timeout) / 1_000_000 + " ms";
                         if (unverifiedAlert != null) {
@@ -801,20 +826,21 @@ final class DtlsConnection implements DtlsTransport {
                         }
                         throw new DtlsException(message);
                     }
-                    wait = deadline - now;
+                    var wait = deadline - now;
                     if (flight != null && flight.retransmitOnTimer) {
                         wait = Math.min(wait, flight.deadline - now);
                     }
                     if (ackScheduled) {
                         wait = Math.min(wait, ackDeadline - now);
                     }
+                    due = now + wait;
                 } finally {
                     unlock();
                 }
-                var datagram = inbound.poll(Math.max(1, wait), TimeUnit.NANOSECONDS);
+                var datagram = awaitInbound(due, realDeadline);
                 lock.lock();
                 try {
-                    if (datagram == null) {
+                    if (datagram == null || datagram == WAKE_UP) {
                         if (ackScheduled && clock.nanos() - ackDeadline >= 0) {
                             ackScheduled = false;
                             sendAck();
@@ -826,7 +852,7 @@ final class DtlsConnection implements DtlsTransport {
                             }
                             retransmit(flight);
                         }
-                    } else if (datagram != WAKE_UP) {
+                    } else {
                         processDatagram(datagram, 0, datagram.length);
                     }
                 } finally {
@@ -970,7 +996,7 @@ final class DtlsConnection implements DtlsTransport {
                 closed = true;
                 transition(DtlsState.FAILED);
                 flight = null;
-                timerSignal.signalAll();
+                signalTimer();
                 detach();
             }
         } finally {
@@ -1041,7 +1067,7 @@ final class DtlsConnection implements DtlsTransport {
         closed = true;
         transition(DtlsState.FAILED);
         flight = null;
-        timerSignal.signalAll();
+        signalTimer();
         if (LOGGER.isLoggable(Level.DEBUG)) {
             LOGGER.log(Level.DEBUG, "DTLS association failed", exception);
         }
@@ -1523,7 +1549,7 @@ final class DtlsConnection implements DtlsTransport {
             }
             closed = true;
             flight = null;
-            timerSignal.signalAll();
+            signalTimer();
             transition(DtlsState.CLOSED);
             return;
         }
@@ -1541,7 +1567,7 @@ final class DtlsConnection implements DtlsTransport {
         }
         closed = true;
         flight = null;
-        timerSignal.signalAll();
+        signalTimer();
         transition(DtlsState.FAILED);
     }
 
@@ -1603,7 +1629,7 @@ final class DtlsConnection implements DtlsTransport {
             } else {
                 parkedUpdate = null;
             }
-            timerSignal.signalAll();
+            signalTimer();
             if (done.onAcknowledged != null) {
                 done.onAcknowledged.run();
             }
@@ -1804,10 +1830,96 @@ final class DtlsConnection implements DtlsTransport {
         }
     }
 
-    /// Starts the post-handshake timer thread when a flight awaits acknowledgement; the caller holds the lock.
+    /// Waits until `dueNanos` of the configured clock for a datagram of the handshake: on the handshaking thread's
+    /// timed wait, or, with a scheduler, until a task of the scheduler wakes it at that time.
+    ///
+    /// With a scheduler the thread blocks until the task, a datagram or a state change wakes it, and at the latest
+    /// until `realDeadline`, the handshake's timeout counted on real time from its start. The configured clock is the
+    /// scheduler's, which may not follow real time, so the wait never polls on it: a deterministic clock standing
+    /// just short of a deadline leaves the thread blocked, with one task queued, until the clock moves. The real
+    /// bound is what ends a handshake whose scheduler runs nothing (closed, or never advanced by the application):
+    /// the caller fails the handshake once it passed.
+    ///
+    /// The task is queued at `dueNanos` itself, not after a delay, and the clock is read again once it is queued: a
+    /// clock another thread advances while the caller computed the deadline then either reaches it after the task is
+    /// queued, and runs it, or had passed it already, and the wait returns at once. A delay counted from the
+    /// scheduler's reading would put the task as far past the deadline as the clock moved, and a deterministic clock
+    /// advanced in that window would leave the thread blocked with its flight overdue.
+    ///
+    /// @param dueNanos     the time on the configured clock the wait ends at
+    /// @param realDeadline the reading of [System#nanoTime()] the handshake times out at
+    /// @return the datagram, [#WAKE_UP], or `null` when the wait ended without one
+    private byte[] awaitInbound(long dueNanos, long realDeadline) throws InterruptedException {
+        var clock = config.clock();
+        if (timerScope == null) {
+            return inbound.poll(Math.max(1, dueNanos - clock.nanos()), TimeUnit.NANOSECONDS);
+        }
+        var wakeUp = timerScope.scheduleAt(clock, dueNanos, () -> inbound.offer(WAKE_UP));
+        try {
+            if (clock.nanos() - dueNanos >= 0) {
+                var datagram = inbound.poll();
+                return datagram != null ? datagram : WAKE_UP;
+            }
+            return inbound.poll(Math.max(1, realDeadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        } finally {
+            wakeUp.cancel();
+        }
+    }
+
+    /// Tells the post-handshake timer, and with a scheduler a handshake waiting for its wake-up task, that the flight
+    /// or the state changed; the caller holds the lock.
+    private void signalTimer() {
+        timerSignal.signalAll();
+        if (timerScope != null) {
+            if (timerActive) {
+                scheduledTimer.wake();
+            }
+            if (!established && !inbound.contains(WAKE_UP)) {
+                inbound.offer(WAKE_UP);
+            }
+        }
+    }
+
+    /// Runs the post-handshake timer as a task of the scheduler, the scheduled counterpart of [#timerLoop()]: it
+    /// retransmits what is due, abandons what retransmitted too often, and arms itself for the next deadline.
+    private void runScheduledTimer() {
+        lock.lock();
+        try {
+            while (!closed && flight != null && flight.retransmitOnTimer) {
+                if (flight.deadline - config.clock().nanos() > 0) {
+                    scheduledTimer.wakeAt(flight.deadline);
+                    return;
+                }
+                if (flight.retransmissions >= MAX_POST_HANDSHAKE_RETRANSMISSIONS) {
+                    abandonFlight();
+                    continue;
+                }
+                try {
+                    retransmit(flight);
+                } catch (IOException exception) {
+                    if (LOGGER.isLoggable(Level.DEBUG)) {
+                        LOGGER.log(Level.DEBUG, "DTLS retransmission failed, trying again on the timer", exception);
+                    }
+                }
+            }
+            timerActive = false;
+        } finally {
+            unlock();
+        }
+    }
+
+    /// Starts the post-handshake timer thread, or arms the timer on the scheduler, when a flight awaits
+    /// acknowledgement; the caller holds the lock.
     private void ensureTimer() {
+        if (scheduledTimer != null) {
+            if (!closed && flight != null && flight.retransmitOnTimer) {
+                timerActive = true;
+                scheduledTimer.wakeAt(flight.deadline);
+            }
+            return;
+        }
         if (timerThread == null && !closed && flight != null && flight.retransmitOnTimer) {
-            timerThread = logContext.newThread(
+            timerThread = ContextThreads.newThread(logContext,
                     ParleyRuntime.roleThreads(config.threadFactory(), ParleyThreadRole.TIMER), this::timerLoop);
             timerThread.start();
         } else {

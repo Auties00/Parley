@@ -68,8 +68,10 @@ import java.util.function.Consumer;
 /// [#handshake(DtlsRole,List,Duration)] blocks the calling thread and runs the handshake's timers on it. Received
 /// records are processed on the lower transport's reader thread, which also calls the application data and non-DTLS
 /// receivers; a slow receiver delays every datagram behind it. After the handshake a transport may start one timer
-/// thread, from [DtlsConfig#threadFactory()], to retransmit a flight the peer has not acknowledged. Every method may
-/// be called from any thread.
+/// thread, from [DtlsConfig#threadFactory()], to retransmit a flight the peer has not acknowledged. With a
+/// [scheduler][DtlsConfig#scheduler()], the timers run as tasks on it instead: the handshaking thread blocks until a
+/// datagram arrives or a task wakes it at its next deadline, at the latest until the handshake timeout passes on real
+/// time, and no timer thread is started. Every method may be called from any thread.
 ///
 /// @spec https://www.rfc-editor.org/rfc/rfc6347.html RFC 6347: Datagram Transport Layer Security Version 1.2
 /// @spec https://www.rfc-editor.org/rfc/rfc9147.html RFC 9147: The Datagram Transport Layer Security (DTLS) Protocol Version 1.3
@@ -94,8 +96,10 @@ public sealed interface DtlsTransport extends AutoCloseable permits DtlsConnecti
 
     /// Runs the handshake and returns the SRTP keys.
     ///
-    /// Blocks until the handshake completes. The current flight is sent again whenever the peer is silent for the
-    /// retransmission timeout, which starts at [DtlsConfig#initialRetransmit()] and doubles up to 60 seconds, or
+    /// Blocks until the handshake completes. The timeout is read on the clock of the configuration; with a scheduler
+    /// it elapses on real time as well, so a scheduler that runs no task (closed, or a deterministic one never
+    /// advanced) cannot hold the handshake past it. The current flight is sent again whenever the peer is silent for
+    /// the retransmission timeout, which starts at [DtlsConfig#initialRetransmit()] and doubles up to 60 seconds, or
     /// shows that it missed the flight. When this side rejects the handshake it sends the peer a fatal alert first,
     /// except for a message that arrived unprotected: anyone who can reach this side's address could have forged it,
     /// so one the handshake refuses (in DTLS 1.2 any message before the peer's `ChangeCipherSpec`, the peer's
