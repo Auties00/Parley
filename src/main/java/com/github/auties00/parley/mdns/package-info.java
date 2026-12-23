@@ -2,8 +2,10 @@
 /// `<uuid>.local` names hiding local host addresses, and the [MdnsResolver] that resolves the names of remote
 /// candidates with one-shot queries.
 ///
-/// The package is not exported: the ICE agent uses it when its host candidate policy is
-/// `HostCandidatePolicy.MDNS` and when a remote candidate carries a `.local` address.
+/// The ICE agent uses them when its host candidate policy is `HostCandidatePolicy.MDNS` and when a remote candidate
+/// carries a `.local` address. An application uses them on their own to answer for, or resolve, `.local` names
+/// outside an ICE agent, such as a signaling server on a local network or a test that resolves the candidates a
+/// browser gathered; [MdnsChannel] lets it run them over sockets of its own.
 ///
 /// Unless otherwise noted, passing `null` to a method or constructor of a type in this package throws
 /// [NullPointerException].

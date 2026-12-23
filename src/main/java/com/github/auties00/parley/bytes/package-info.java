@@ -1,8 +1,6 @@
 /// Provides the byte kernels of the packet paths: XOR of forward error correction parity and the search for H.264
 /// and H.265 start codes, each with a vectorized implementation on the incubating Vector API and a scalar one;
-/// [OwnedPacketReceiver], through which one of Parley's layers hands a packet buffer to the next without a copy;
-/// [PacketArrivalSink], through which an RTP session reports the arrival of every packet to a peer connection's
-/// receive-side congestion control as primitive values; [UsvString], the UTF-8 form of the WebIDL `USVString` a
+/// [UsvString], the UTF-8 form of the WebIDL `USVString` a
 /// data channel sends; and [CharScans], the allocation-free character checks of the SDP and media models.
 ///
 /// [Kernels#get()] chooses once per process. The vectorized kernels run when the `jdk.incubator.vector` module

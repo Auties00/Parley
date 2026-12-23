@@ -3,6 +3,7 @@ package com.github.auties00.parley.event;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.net.ParleyThreadRole;
+import com.github.auties00.parley.threads.ContextThreads;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -229,7 +230,7 @@ public final class EventSource<E> {
         try {
             var subscription = new ListenerSubscription(stream, true);
             var thread = ParleyRuntime.roleThreads(threads, ParleyThreadRole.LISTENER)
-                    .newThread(LogContext.inherit(() -> subscription.run(listener)));
+                    .newThread(ContextThreads.inherit(() -> subscription.run(listener)));
             if (thread == null) {
                 throw new IllegalStateException("the thread factory refused to create a listener thread");
             }

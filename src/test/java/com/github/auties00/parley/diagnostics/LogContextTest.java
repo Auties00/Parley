@@ -1,5 +1,6 @@
 package com.github.auties00.parley.diagnostics;
 
+import com.github.auties00.parley.threads.ContextThreads;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -95,7 +96,7 @@ class LogContextTest {
             var bound = new AtomicReference<LogContext>();
             context.run(() -> {
                 var thread = Thread.ofVirtual()
-                        .unstarted(LogContext.inherit(() -> inherited.set(LogContext.current())));
+                        .unstarted(ContextThreads.inherit(() -> inherited.set(LogContext.current())));
                 thread.start();
                 try {
                     thread.join();
@@ -103,7 +104,7 @@ class LogContextTest {
                     throw new AssertionError(exception);
                 }
             });
-            context.start(Thread.ofPlatform().factory(), () -> bound.set(LogContext.current())).join();
+            ContextThreads.start(context, Thread.ofPlatform().factory(), () -> bound.set(LogContext.current())).join();
             assertSame(context, inherited.get());
             assertSame(context, bound.get());
             assertSame(LogContext.EMPTY, LogContext.current());
@@ -111,9 +112,20 @@ class LogContextTest {
         }
 
         @Test
-        @DisplayName("hands out distinct connection identifiers")
-        void connectionIds() {
-            assertFalse(LogContext.nextConnectionId().equals(LogContext.nextConnectionId()));
+        @DisplayName("exposes only the context an application reads, narrows and binds, none of Parley's own plumbing")
+        void publicSurface() {
+            var methods = java.util.Arrays.stream(LogContext.class.getDeclaredMethods())
+                    .filter(method -> java.lang.reflect.Modifier.isPublic(method.getModifiers()))
+                    .map(java.lang.reflect.Method::getName)
+                    .collect(java.util.stream.Collectors.toCollection(java.util.TreeSet::new));
+            assertEquals(new java.util.TreeSet<>(java.util.List.of("bind", "call", "component", "connection", "current",
+                    "mid", "run", "ssrc", "toString", "transport", "withComponent", "withConnection", "withMid",
+                    "withSsrc", "withTransport")), methods);
+            var fields = java.util.Arrays.stream(LogContext.class.getDeclaredFields())
+                    .filter(field -> java.lang.reflect.Modifier.isPublic(field.getModifiers()))
+                    .map(java.lang.reflect.Field::getName)
+                    .toList();
+            assertEquals(java.util.List.of("EMPTY"), fields);
         }
     }
 

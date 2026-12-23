@@ -1,6 +1,7 @@
 package com.github.auties00.parley.net;
 
 import com.github.auties00.parley.diagnostics.LogContext;
+import com.github.auties00.parley.threads.ContextThreads;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import javax.net.ssl.SNIHostName;
@@ -101,7 +102,7 @@ final class TlsStreamConnection implements StreamConnection {
         var deadline = Timeouts.deadline(System.nanoTime(), timeout);
         Thread watchdog;
         try {
-            watchdog = LogContext.current().start(threadFactory, () -> {
+            watchdog = ContextThreads.start(LogContext.current(), threadFactory, () -> {
                 while (!done.get()) {
                     var left = deadline - System.nanoTime();
                     if (left <= 0) {
@@ -344,7 +345,7 @@ final class TlsStreamConnection implements StreamConnection {
                     var done = new AtomicBoolean();
                     var deadline = System.nanoTime() + CLOSE_NOTIFY_TIMEOUT.toNanos();
                     // A refused watchdog skips the alert, which the lower stream's close below makes unnecessary
-                    var watchdog = LogContext.current().start(threadFactory, () -> {
+                    var watchdog = ContextThreads.start(LogContext.current(), threadFactory, () -> {
                         while (!done.get()) {
                             var left = deadline - System.nanoTime();
                             if (left <= 0) {

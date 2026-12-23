@@ -1,6 +1,7 @@
 package com.github.auties00.parley.net;
 
 import com.github.auties00.parley.diagnostics.LogContext;
+import com.github.auties00.parley.threads.ContextThreads;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.io.IOException;
@@ -40,7 +41,7 @@ final class BoundedResolution {
         }
         var lookup = new FutureTask<>(() -> stack.resolve(hostName));
         var thread = ParleyRuntime.roleThreads(stack.threadFactory(), ParleyThreadRole.SHORT_LIVED)
-                .newThread(LogContext.inherit(lookup));
+                .newThread(ContextThreads.inherit(lookup));
         if (thread == null) {
             throw new IOException("the thread factory refused the thread resolving " + hostName);
         }

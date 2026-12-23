@@ -1,4 +1,6 @@
-package com.github.auties00.parley.diagnostics;
+package com.github.auties00.parley.jfr;
+
+import com.github.auties00.parley.diagnostics.ContextEvent;
 
 import jdk.jfr.Category;
 import jdk.jfr.DataAmount;

@@ -1,4 +1,6 @@
-package com.github.auties00.parley.diagnostics;
+package com.github.auties00.parley.jfr;
+
+import com.github.auties00.parley.diagnostics.LogContext;
 
 import jdk.jfr.Event;
 import jdk.jfr.FlightRecorder;

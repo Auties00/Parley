@@ -6,7 +6,8 @@ import java.util.Optional;
 import java.util.concurrent.ThreadFactory;
 
 /// The time and threads the layers of a composed stack share: a monotonic clock, a wall clock, a thread factory for
-/// each [ParleyThreadRole], and optionally the [NetworkStack] sockets are opened through.
+/// each [ParleyThreadRole], and optionally the [NetworkStack] sockets are opened through and the [Scheduler] timers
+/// run on.
 ///
 /// Every layer takes a runtime: [com.github.auties00.parley.ice.IceAgent.Builder#runtime(ParleyRuntime)],
 /// [com.github.auties00.parley.rtp.session.RtpSession.Builder#runtime(ParleyRuntime)],
@@ -57,6 +58,23 @@ import java.util.concurrent.ThreadFactory;
 /// [NetworkStack#threadFactory()] for socket I/O ([#readerThreads(NetworkStack)]). Every other role still comes
 /// from the runtime.
 ///
+/// # Scheduler
+///
+/// Without a [scheduler][#scheduler()] every layer runs its timers on threads of its own, from the runtime's
+/// [ParleyThreadRole#TIMER] and [ParleyThreadRole#PACER] roles. With one, the layers that honour it run their timers
+/// as tasks on it instead and start none of those threads; `net`'s package documentation lists which layers do. A
+/// runtime given a scheduler and no clock takes the scheduler's [clock][Scheduler#clock()], so a
+/// [DeterministicScheduler] drives the timers and timestamps of those layers; a DTLS handshake still times out on
+/// real time as well, as [DeterministicScheduler] says:
+///
+/// {@snippet lang = java :
+/// var scheduler = Scheduler.deterministic();
+/// var runtime = ParleyRuntime.builder()
+///         .scheduler(scheduler)
+///         .build();
+/// // runtime.clock() is scheduler.clock(); scheduler.advance(...) fires the timers
+/// }
+///
 /// # Threading
 ///
 /// A runtime is immutable and safe to share among any number of layers and threads. It starts no thread itself:
@@ -85,6 +103,9 @@ public final class ParleyRuntime {
     /// The network stack set on the builder, or `null`.
     private final NetworkStack networkStack;
 
+    /// The scheduler set on the builder, or `null`.
+    private final Scheduler scheduler;
+
     /// The system stack [#networkStackOrSystem()] built, or `null` before the first call; guarded by [#stackLock].
     private NetworkStack systemStack;
 
@@ -93,9 +114,11 @@ public final class ParleyRuntime {
 
     /// Creates a runtime from a builder.
     private ParleyRuntime(Builder builder) {
-        this.clock = builder.clock;
+        this.clock = builder.clock != null ? builder.clock
+                : builder.scheduler != null ? builder.scheduler.clock() : MonotonicClock.system();
         this.wallClock = builder.wallClock;
         this.networkStack = builder.networkStack;
+        this.scheduler = builder.scheduler;
         var roles = ParleyThreadRole.values();
         this.threads = new ThreadFactory[roles.length];
         this.singleFactories = new RoleThreadFactory[roles.length];
@@ -118,6 +141,9 @@ public final class ParleyRuntime {
     }
 
     /// {@return a builder holding this runtime's settings}
+    ///
+    /// The clock is copied as a clock set on purpose, so a scheduler set on the builder afterwards does not replace
+    /// it.
     public Builder toBuilder() {
         var builder = new Builder()
                 .clock(clock)
@@ -126,6 +152,7 @@ public final class ParleyRuntime {
             builder.threads[role.ordinal()] = threads[role.ordinal()];
         }
         builder.networkStack = networkStack;
+        builder.scheduler = scheduler;
         return builder;
     }
 
@@ -168,6 +195,12 @@ public final class ParleyRuntime {
     /// {@return the network stack set on the builder, or empty when layers open their sockets through a system stack}
     public Optional<NetworkStack> networkStack() {
         return Optional.ofNullable(networkStack);
+    }
+
+    /// {@return the scheduler the layers given this runtime run their timers on, or empty when each runs them on
+    /// threads of its own}
+    public Optional<Scheduler> scheduler() {
+        return Optional.ofNullable(scheduler);
     }
 
     /// {@return the network stack set on the builder or, when none was, a system stack whose own threads come from
@@ -269,11 +302,12 @@ public final class ParleyRuntime {
 
     /// Configures and builds a [ParleyRuntime].
     ///
-    /// Every setting has a default: [MonotonicClock#system()], [InstantSource#system()], virtual threads named by
-    /// each role's hint, and no network stack.
+    /// Every setting has a default: [MonotonicClock#system()], or the clock of the [scheduler][#scheduler(Scheduler)]
+    /// when one is set, [InstantSource#system()], virtual threads named by each role's hint, no network stack and no
+    /// scheduler.
     public static final class Builder {
-        /// The monotonic clock.
-        private MonotonicClock clock = MonotonicClock.system();
+        /// The monotonic clock, or `null` for the scheduler's or the system clock.
+        private MonotonicClock clock;
 
         /// The wall clock.
         private InstantSource wallClock = InstantSource.system();
@@ -284,11 +318,15 @@ public final class ParleyRuntime {
         /// The network stack, or `null`.
         private NetworkStack networkStack;
 
+        /// The scheduler, or `null`.
+        private Scheduler scheduler;
+
         /// Creates a builder with the defaults.
         private Builder() {
         }
 
-        /// Sets the clock of every timer and timestamp.
+        /// Sets the clock of every timer and timestamp; it wins over the clock of a
+        /// [scheduler][#scheduler(Scheduler)], whatever the order of the calls.
         ///
         /// @param clock the clock
         /// @return this builder
@@ -342,6 +380,19 @@ public final class ParleyRuntime {
         /// @return this builder
         public Builder networkStack(NetworkStack stack) {
             this.networkStack = Objects.requireNonNull(stack, "stack cannot be null");
+            return this;
+        }
+
+        /// Sets the scheduler the layers run their timers on instead of threads of their own.
+        ///
+        /// Without a [clock][#clock(MonotonicClock)] set on this builder, the runtime takes the scheduler's
+        /// [clock][Scheduler#clock()]. A clock set on purpose wins; it should then be the time base the scheduler
+        /// reads, or timers fire early or late by the difference.
+        ///
+        /// @param scheduler the scheduler, which the application owns and closes after the layers that use it
+        /// @return this builder
+        public Builder scheduler(Scheduler scheduler) {
+            this.scheduler = Objects.requireNonNull(scheduler, "scheduler cannot be null");
             return this;
         }
 

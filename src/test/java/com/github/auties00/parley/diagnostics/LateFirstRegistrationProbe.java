@@ -1,5 +1,6 @@
 package com.github.auties00.parley.diagnostics;
 
+import com.github.auties00.parley.jfr.Diagnostics;
 import jdk.jfr.consumer.RecordingStream;
 
 import java.time.Duration;

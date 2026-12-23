@@ -135,6 +135,43 @@ class MdnsTest {
     }
 
     @Test
+    @DisplayName("resolves through a responder and a resolver an application builds over its own sockets and runtime")
+    void publicConstruction() throws Exception {
+        var hub = new MemoryMdnsLink();
+        var created = new java.util.concurrent.atomic.AtomicInteger();
+        var runtime = com.github.auties00.parley.net.ParleyRuntime.builder().threads(task -> {
+            created.incrementAndGet();
+            return THREADS.newThread(task);
+        }).build();
+        java.util.function.Predicate<InetAddress> onLink = InetAddress::isSiteLocalAddress;
+        try (var responder = new MdnsResponder(java.util.List.of(hub.channel("10.0.0.2", 5353)), onLink, runtime);
+             var resolver = new MdnsResolver(java.util.List.of(hub.channel("10.0.0.3", 50000)), java.util.List.of(),
+                     onLink, runtime)) {
+            var address = InetAddress.ofLiteral("192.168.1.45");
+            var name = responder.register(address);
+            assertEquals(Optional.of(address), resolver.resolve(name, Duration.ofSeconds(3)));
+            assertTrue(created.get() >= 2, "the sockets were not read on the runtime's threads");
+        }
+        // the constructors over raw thread factories and the protocol constants stay inside the package
+        for (var type : java.util.List.of(MdnsResponder.class, MdnsResolver.class)) {
+            assertEquals(1, type.getConstructors().length, type + " has more than one public constructor");
+            assertEquals(com.github.auties00.parley.net.ParleyRuntime.class,
+                    type.getConstructors()[0].getParameterTypes()[type.getConstructors()[0].getParameterCount() - 1]);
+            for (var method : type.getMethods()) {
+                for (var parameter : method.getParameterTypes()) {
+                    assertTrue(parameter != ThreadFactory.class
+                                    && parameter != com.github.auties00.parley.net.MonotonicClock.class,
+                            method + " takes a raw thread factory or clock");
+                }
+            }
+        }
+        for (var field : MdnsResponder.class.getFields()) {
+            assertTrue(!field.getName().equals("TTL") && !field.getName().startsWith("ANNOUNCE"),
+                    "the constant " + field.getName() + " is public");
+        }
+    }
+
+    @Test
     @DisplayName("resolves an IPv6 registration with an AAAA record")
     void resolvesIpv6() throws Exception {
         var hub = new MemoryMdnsLink();

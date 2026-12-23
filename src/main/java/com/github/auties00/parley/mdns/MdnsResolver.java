@@ -3,6 +3,9 @@ package com.github.auties00.parley.mdns;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.NetworkStack;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.ParleyThreadRole;
+import com.github.auties00.parley.threads.ContextThreads;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.io.IOException;
@@ -96,7 +99,7 @@ public final class MdnsResolver implements AutoCloseable {
     ///
     /// @param channel       the socket
     /// @param threadFactory the factory of the reading thread
-    public MdnsResolver(MdnsChannel channel, ThreadFactory threadFactory) {
+    MdnsResolver(MdnsChannel channel, ThreadFactory threadFactory) {
         this(List.of(Objects.requireNonNull(channel, "channel cannot be null")), threadFactory, OnLink.PRIVATE_SCOPE);
     }
 
@@ -106,7 +109,7 @@ public final class MdnsResolver implements AutoCloseable {
     /// @param threadFactory the factory of the reading threads
     /// @param onLink        whether an answer's source address is on a local link
     /// @throws IllegalArgumentException if `channels` is empty
-    public MdnsResolver(List<MdnsChannel> channels, ThreadFactory threadFactory, Predicate<? super InetAddress> onLink) {
+    MdnsResolver(List<MdnsChannel> channels, ThreadFactory threadFactory, Predicate<? super InetAddress> onLink) {
         this(channels, List.of(), threadFactory, onLink);
     }
 
@@ -122,9 +125,29 @@ public final class MdnsResolver implements AutoCloseable {
     /// @param onLink        whether an answer's source address is on a local link
     /// @throws IllegalArgumentException if `channels` is empty
     /// @throws IllegalStateException    if `threadFactory` refuses a reading thread; the sockets are then closed
-    public MdnsResolver(List<MdnsChannel> channels, List<MdnsChannel> listeners, ThreadFactory threadFactory,
-                        Predicate<? super InetAddress> onLink) {
+    MdnsResolver(List<MdnsChannel> channels, List<MdnsChannel> listeners, ThreadFactory threadFactory,
+                 Predicate<? super InetAddress> onLink) {
         this(channels, listeners, threadFactory, onLink, MonotonicClock.system());
+    }
+
+    /// Creates a resolver over sockets of the application's own, such as an in-memory link of a test, that sends its
+    /// queries from `channels` and also reads the answers that reach `listeners`, and starts one reading thread for
+    /// each socket.
+    ///
+    /// A listener is a member of a multicast DNS group: it receives the answers a responder sends to the group
+    /// rather than to the querier's port, and never sends.
+    ///
+    /// @param channels  the sockets, not empty; each sends queries to its [MdnsChannel#group()]
+    /// @param listeners the sockets that only receive, possibly empty
+    /// @param onLink    whether an answer's source address is on a local link
+    /// @param runtime   the runtime whose [ParleyThreadRole#READER] threads read the sockets and whose clock measures
+    ///                  the lifetime of cached answers and the timeout of lookups
+    /// @throws IllegalArgumentException if `channels` is empty
+    /// @throws IllegalStateException    if the runtime refuses a reading thread; the sockets are then closed
+    public MdnsResolver(List<MdnsChannel> channels, List<MdnsChannel> listeners, Predicate<? super InetAddress> onLink,
+                        ParleyRuntime runtime) {
+        this(channels, listeners, Objects.requireNonNull(runtime, "runtime cannot be null")
+                .asSingleFactory(ParleyThreadRole.READER), onLink, runtime.clock());
     }
 
     /// Creates a resolver as [#MdnsResolver(List,List,ThreadFactory,Predicate)] does, measuring the lifetime of
@@ -137,8 +160,8 @@ public final class MdnsResolver implements AutoCloseable {
     /// @param clock         the clock of cache lifetimes and lookup timeouts
     /// @throws IllegalArgumentException if `channels` is empty
     /// @throws IllegalStateException    if `threadFactory` refuses a reading thread; the sockets are then closed
-    public MdnsResolver(List<MdnsChannel> channels, List<MdnsChannel> listeners, ThreadFactory threadFactory,
-                        Predicate<? super InetAddress> onLink, MonotonicClock clock) {
+    MdnsResolver(List<MdnsChannel> channels, List<MdnsChannel> listeners, ThreadFactory threadFactory,
+                 Predicate<? super InetAddress> onLink, MonotonicClock clock) {
         this.clock = Objects.requireNonNull(clock, "clock cannot be null");
         this.channels = List.copyOf(channels);
         this.listeners = List.copyOf(listeners);
@@ -148,10 +171,10 @@ public final class MdnsResolver implements AutoCloseable {
         }
         try {
             for (var channel : this.listeners) {
-                logContext.start(threadFactory, () -> readLoop(channel));
+                ContextThreads.start(logContext, threadFactory, () -> readLoop(channel));
             }
             for (var channel : this.channels) {
-                logContext.start(threadFactory, () -> readLoop(channel));
+                ContextThreads.start(logContext, threadFactory, () -> readLoop(channel));
             }
         } catch (IllegalStateException refused) {
             // Closing the sockets ends the readers already started
@@ -176,6 +199,19 @@ public final class MdnsResolver implements AutoCloseable {
         return open(stack, stack.threadFactory(), MonotonicClock.system());
     }
 
+    /// {@return a resolver opened as [#open(NetworkStack)] opens it, whose sockets are read on the
+    /// [readers][ParleyRuntime#readerThreads(NetworkStack)] of `stack` and which measures time on the runtime's
+    /// clock}
+    ///
+    /// @param stack   the network stack
+    /// @param runtime the runtime
+    /// @throws IOException if the IPv4 query socket cannot be bound
+    public static MdnsResolver open(NetworkStack stack, ParleyRuntime runtime) throws IOException {
+        Objects.requireNonNull(stack, "stack cannot be null");
+        Objects.requireNonNull(runtime, "runtime cannot be null");
+        return open(stack, MdnsThreads.readers(stack, runtime), runtime.clock());
+    }
+
     /// {@return a resolver opened as [#open(NetworkStack)] opens it, whose reading threads come from `readers` and
     /// which measures time on `clock`}
     ///
@@ -183,8 +219,7 @@ public final class MdnsResolver implements AutoCloseable {
     /// @param readers the factory of the reading threads
     /// @param clock   the clock of cache lifetimes and lookup timeouts
     /// @throws IOException if the IPv4 query socket cannot be bound
-    public static MdnsResolver open(NetworkStack stack, ThreadFactory readers, MonotonicClock clock)
-            throws IOException {
+    static MdnsResolver open(NetworkStack stack, ThreadFactory readers, MonotonicClock clock) throws IOException {
         Objects.requireNonNull(readers, "readers cannot be null");
         Objects.requireNonNull(clock, "clock cannot be null");
         var channels = new ArrayList<MdnsChannel>(2);

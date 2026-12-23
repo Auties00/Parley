@@ -6,6 +6,7 @@ import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.NetworkStack;
 import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.net.ParleyThreadRole;
+import com.github.auties00.parley.threads.ContextThreads;
 
 import java.io.IOException;
 import java.lang.System.Logger.Level;
@@ -37,7 +38,7 @@ import java.util.function.Predicate;
 ///
 /// [#register(InetAddress)] generates a fresh name for an address (one name per address, reused when the same
 /// address is registered again), answers `A`, `AAAA` and `ANY` queries for it at once, and announces it twice one
-/// second apart (RFC 6762 section 8.3), starting [#ANNOUNCE_DELAY] after registration; it answers queries for it:
+/// second apart (RFC 6762 section 8.3), starting one second after registration; it answers queries for it:
 /// with a multicast response to a query from port 5353, and a legacy unicast response (the query id echoed, the
 /// question repeated, a ten-second time to live) to a query from any other port. Names are not probed, as the mDNS
 /// ICE draft allows for UUID names. The first announcement waits the second probing would have taken, because the
@@ -63,7 +64,7 @@ public final class MdnsResponder implements AutoCloseable {
     /// The diagnostic context of the responder, captured when it is created.
     private final LogContext logContext = LogContext.current().withComponent("mdns");
 
-    /// The time to live of a multicast answer, the 120 seconds RFC 6762 section 10 recommends for host records.
+    /// The time to live of a multicast answer, in seconds: the 120 RFC 6762 section 10 recommends for host records.
     static final long TTL = 120;
 
     /// The time to live of a legacy unicast answer, at most ten seconds per RFC 6762 section 6.7.
@@ -124,7 +125,7 @@ public final class MdnsResponder implements AutoCloseable {
     ///
     /// @param channel       the socket
     /// @param threadFactory the factory of the reading thread
-    public MdnsResponder(MdnsChannel channel, ThreadFactory threadFactory) {
+    MdnsResponder(MdnsChannel channel, ThreadFactory threadFactory) {
         this(List.of(Objects.requireNonNull(channel, "channel cannot be null")), threadFactory, OnLink.PRIVATE_SCOPE);
     }
 
@@ -137,8 +138,24 @@ public final class MdnsResponder implements AutoCloseable {
     ///                      ignored, so a host elsewhere cannot learn the address behind a name (RFC 6762 section 11)
     /// @throws IllegalArgumentException if `channels` is empty
     /// @throws IllegalStateException    if `threadFactory` refuses a reading thread; the sockets are then closed
-    public MdnsResponder(List<MdnsChannel> channels, ThreadFactory threadFactory, Predicate<? super InetAddress> onLink) {
+    MdnsResponder(List<MdnsChannel> channels, ThreadFactory threadFactory, Predicate<? super InetAddress> onLink) {
         this(channels, threadFactory, onLink, MonotonicClock.system());
+    }
+
+    /// Creates a responder over sockets of the application's own, such as ones bound to port 5353 on its interfaces
+    /// or an in-memory link of a test, one per address family, and starts one reading thread for each.
+    ///
+    /// @param channels the sockets, not empty; the responder owns them from now on and closes them when it closes
+    /// @param onLink   whether a query's source address is on a local link; a query from any other source is
+    ///                 ignored, so a host elsewhere cannot learn the address behind a name (RFC 6762 section 11)
+    /// @param runtime  the runtime whose [ParleyThreadRole#READER] threads read the sockets, whose
+    ///                 [ParleyThreadRole#TIMER] threads announce names and multicast records later, and whose clock
+    ///                 measures the multicast intervals and announcement delays
+    /// @throws IllegalArgumentException if `channels` is empty
+    /// @throws IllegalStateException    if the runtime refuses a reading thread; the sockets are then closed
+    public MdnsResponder(List<MdnsChannel> channels, Predicate<? super InetAddress> onLink, ParleyRuntime runtime) {
+        this(channels, Objects.requireNonNull(runtime, "runtime cannot be null")
+                .asSingleFactory(ParleyThreadRole.READER), onLink, runtime.clock());
     }
 
     /// Creates a responder that measures the multicast interval of its records on `clock`.
@@ -154,7 +171,7 @@ public final class MdnsResponder implements AutoCloseable {
         this.readers = new AtomicInteger(this.channels.size());
         try {
             for (var channel : this.channels) {
-                logContext.start(threadFactory, () -> readLoop(channel));
+                ContextThreads.start(logContext, threadFactory, () -> readLoop(channel));
             }
         } catch (IllegalStateException refused) {
             // Closing the sockets ends the readers already started
@@ -180,6 +197,22 @@ public final class MdnsResponder implements AutoCloseable {
     }
 
     /// {@return a responder on the multicast DNS groups of both families, as [#open(NetworkStack)] opens it, whose
+    /// threads come from `runtime` and which measures time on its clock}
+    ///
+    /// The sockets are read on the [readers][ParleyRuntime#readerThreads(NetworkStack)] of `stack`, and names are
+    /// announced and records multicast later on the runtime's [ParleyThreadRole#TIMER] threads.
+    ///
+    /// @param stack   the network stack
+    /// @param runtime the runtime
+    /// @throws IOException if neither socket can be opened
+    /// @spec https://www.rfc-editor.org/rfc/rfc6762.html RFC 6762: Multicast DNS
+    public static MdnsResponder open(NetworkStack stack, ParleyRuntime runtime) throws IOException {
+        Objects.requireNonNull(stack, "stack cannot be null");
+        Objects.requireNonNull(runtime, "runtime cannot be null");
+        return open(stack, MdnsThreads.readers(stack, runtime), runtime.clock());
+    }
+
+    /// {@return a responder on the multicast DNS groups of both families, as [#open(NetworkStack)] opens it, whose
     /// reading threads come from `readers` and which measures time on `clock`}
     ///
     /// The threads that announce names and multicast records later come from `readers` too, or, when
@@ -190,9 +223,7 @@ public final class MdnsResponder implements AutoCloseable {
     /// @param readers the factory of the reading threads
     /// @param clock   the clock of the multicast intervals and announcement delays
     /// @throws IOException if neither socket can be opened
-    /// @spec https://www.rfc-editor.org/rfc/rfc6762.html RFC 6762: Multicast DNS
-    public static MdnsResponder open(NetworkStack stack, ThreadFactory readers, MonotonicClock clock)
-            throws IOException {
+    static MdnsResponder open(NetworkStack stack, ThreadFactory readers, MonotonicClock clock) throws IOException {
         Objects.requireNonNull(stack, "stack cannot be null");
         Objects.requireNonNull(readers, "readers cannot be null");
         Objects.requireNonNull(clock, "clock cannot be null");
@@ -217,9 +248,9 @@ public final class MdnsResponder implements AutoCloseable {
 
     /// Registers an address under a fresh `<uuid>.local` name, or returns the name it already has.
     ///
-    /// A new name is answered for at once and announced [#ANNOUNCE_DELAY] later and again [#ANNOUNCE_INTERVAL] after
-    /// that, from a thread of the responder's factory, unless the responder is closed meanwhile; the call does not wait
-    /// for the announcements.
+    /// A new name is answered for at once and announced one second later and again one second after that, from a
+    /// thread of the responder's, unless the responder is closed meanwhile; the call does not wait for the
+    /// announcements.
     ///
     /// @param address the address to hide
     /// @return the name
@@ -242,7 +273,7 @@ public final class MdnsResponder implements AutoCloseable {
         }
         addresses.put(name, address);
         try {
-            logContext.start(ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.TIMER),
+            ContextThreads.start(logContext, ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.TIMER),
                     () -> runTimer(() -> announceTwice(name, address)));
         } catch (IllegalStateException refused) {
             addresses.remove(name, address);
@@ -350,7 +381,7 @@ public final class MdnsResponder implements AutoCloseable {
         }
         for (var key : deferred) {
             try {
-                logContext.start(ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.TIMER),
+                ContextThreads.start(logContext, ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.TIMER),
                         () -> runTimer(() -> multicastLater(key)));
             } catch (IllegalStateException refused) {
                 // The records are multicast again the next time they are asked for once the interval is over
@@ -544,8 +575,8 @@ public final class MdnsResponder implements AutoCloseable {
     ///
     /// Before the sockets close, each registered name's address and `NSEC` records are multicast once on every
     /// socket with a time to live of zero, the goodbye of RFC 6762 section 10.1, so hosts on the link drop them from
-    /// their caches at once instead of keeping a dead name for the [#TTL] its announcements gave; a failure to send
-    /// is ignored.
+    /// their caches at once instead of keeping a dead name for the 120 seconds its announcements gave; a failure to
+    /// send is ignored.
     ///
     /// @spec https://www.rfc-editor.org/rfc/rfc6762.html RFC 6762: Multicast DNS
     @Override

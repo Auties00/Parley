@@ -1,15 +1,18 @@
-package com.github.auties00.parley.bytes;
-
+package com.github.auties00.parley.net;
 import java.net.URI;
 import java.nio.ByteBuffer;
 
 /// Receives the arrival of every incoming RTP packet as primitive values, so the per-packet receive path builds no
 /// arrival record and no optional values for it.
 ///
-/// An RTP session whose arrival observer also implements this interface calls [#onArrival] instead of building the
-/// public arrival record for the observer; an observer that does not implement it is given the record, as its
-/// public contract says. The interface is internal to Parley, because its absent values are the sentinel [#ABSENT],
-/// which the public API never uses.
+/// An RTP session whose arrival observer also implements this interface calls [#onArrival] instead of building its
+/// arrival record for the observer; an observer that does not implement it is given the record. It is the form a
+/// receive-side congestion control or bandwidth estimator of the application's own takes when it must allocate
+/// nothing per packet: an absent extension is the sentinel [#ABSENT] rather than an empty optional, and the
+/// extension the sink names is handed over as an offset and a length into the packet's buffer.
+///
+/// @implSpec An implementation runs on the transport's reader thread for every packet, before the packet is routed,
+/// so it must not block and should not allocate; it reads `buffer` only during the call.
 @FunctionalInterface
 public interface PacketArrivalSink {
     /// The value of an extension the packet did not carry.

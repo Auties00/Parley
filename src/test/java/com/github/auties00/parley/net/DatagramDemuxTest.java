@@ -1,6 +1,6 @@
 package com.github.auties00.parley.net;
 
-import com.github.auties00.parley.bytes.OwnedPacketReceiver;
+import com.github.auties00.parley.net.OwnedPacketReceiver;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 

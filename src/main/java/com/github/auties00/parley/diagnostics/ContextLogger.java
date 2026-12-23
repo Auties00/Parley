@@ -34,7 +34,7 @@ public final class ContextLogger implements System.Logger {
     /// {@return a logger that prefixes the messages it passes to `delegate`}
     ///
     /// @param delegate the logger the messages go to
-    public static System.Logger wrap(System.Logger delegate) {
+    static System.Logger wrap(System.Logger delegate) {
         return new ContextLogger(Objects.requireNonNull(delegate, "delegate cannot be null"));
     }
 

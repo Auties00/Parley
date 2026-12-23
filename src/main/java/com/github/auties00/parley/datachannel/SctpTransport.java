@@ -2,7 +2,7 @@ package com.github.auties00.parley.datachannel;
 
 import com.github.auties00.parley.bytes.UsvString;
 import com.github.auties00.parley.diagnostics.ContextLogger;
-import com.github.auties00.parley.diagnostics.Diagnostics;
+import com.github.auties00.parley.jfr.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.dtls.DtlsRole;
 import com.github.auties00.parley.dtls.DtlsTransport;
@@ -13,6 +13,7 @@ import com.github.auties00.parley.net.DatagramTransport;
 import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.net.ParleyThreadRole;
+import com.github.auties00.parley.threads.ContextThreads;
 import com.github.auties00.parley.timeout.Timeouts;
 import com.github.auties00.sctp.Message;
 import com.github.auties00.sctp.MessageHandler;
@@ -1508,7 +1509,8 @@ public final class SctpTransport implements AutoCloseable {
     ///
     /// @throws IllegalStateException if the factory refuses to create the thread
     private void startThread(Runnable task) {
-        logContext.start(ParleyRuntime.roleThreads(config.threadFactory(), ParleyThreadRole.SHORT_LIVED), task);
+        ContextThreads.start(logContext,
+                ParleyRuntime.roleThreads(config.threadFactory(), ParleyThreadRole.SHORT_LIVED), task);
     }
 
     /// A reset of one outgoing stream waiting for the reset worker.

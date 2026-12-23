@@ -2,7 +2,7 @@ package com.github.auties00.parley.datachannel;
 
 import com.github.auties00.parley.bytes.UsvString;
 import com.github.auties00.parley.diagnostics.ContextLogger;
-import com.github.auties00.parley.diagnostics.Diagnostics;
+import com.github.auties00.parley.jfr.Diagnostics;
 import com.github.auties00.parley.event.EventSource;
 import com.github.auties00.parley.event.EventStream;
 import com.github.auties00.parley.event.Subscription;

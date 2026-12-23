@@ -3,8 +3,6 @@ package com.github.auties00.parley.diagnostics;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.atomic.AtomicLong;
 
 /// The diagnostic context of the work a thread runs: the peer connection, transport, component, media section and
 /// synchronization source it serves.
@@ -12,8 +10,26 @@ import java.util.concurrent.atomic.AtomicLong;
 /// The context of the current thread is a [ScopedValue], [#current()]. Every component captures it, narrowed to its
 /// own name, when it is created, and binds that context on every thread it starts and around the callbacks it runs,
 /// so a component created inside a peer connection's scope carries the connection's identity into every thread
-/// below it without being told. [ContextLogger] prefixes each message with the current context, and the JFR events
-/// of [Diagnostics] carry the context of the component that raised them.
+/// below it without being told. [ContextLogger] prefixes each message with the current context, and the JFR events,
+/// subclasses of [ContextEvent], carry the context of the component that raised them.
+///
+/// An application that plugs code into a stack, such as a congestion controller, an RTP transport or a scheduler of
+/// its own, uses the same context: it reads [#current()] where the layer calls it, narrows it with
+/// [#withComponent(String)], binds it on the threads it starts with [#bind(Runnable)], and logs through
+/// [ContextLogger#of(Class)], so its messages and events carry the connection they belong to:
+///
+/// {@snippet lang = java :
+/// private final System.Logger logger = ContextLogger.of(getClass());
+/// private final LogContext context = LogContext.current().withComponent("my-cc");
+///
+/// void start(ThreadFactory threads) {
+///     threads.newThread(context.bind(this::loop)).start();
+/// }
+///
+/// void loop() {
+///     logger.log(System.Logger.Level.DEBUG, "estimating"); // logged as "[pc-1 transport=0 my-cc] estimating"
+/// }
+/// }
 ///
 /// A context is immutable; the `with` methods return a narrowed copy. Its rendered prefix is computed once, when it
 /// is created, so logging under a context costs a scoped-value lookup and nothing more.
@@ -23,9 +39,6 @@ public final class LogContext {
 
     /// The context bound to the current thread.
     private static final ScopedValue<LogContext> CURRENT = ScopedValue.newInstance();
-
-    /// The source of connection identifiers.
-    private static final AtomicLong CONNECTIONS = new AtomicLong();
 
     /// The peer connection, or `null`.
     private final String connection;
@@ -52,11 +65,6 @@ public final class LogContext {
     /// {@return the context bound to the current thread, or [#EMPTY] when none is}
     public static LogContext current() {
         return CURRENT.orElse(EMPTY);
-    }
-
-    /// {@return a new, process-unique peer connection identifier: `pc-1` for the first}
-    public static String nextConnectionId() {
-        return "pc-" + CONNECTIONS.incrementAndGet();
     }
 
     /// {@return a context naming the peer connection `connection` alone}
@@ -129,7 +137,7 @@ public final class LogContext {
     /// string for a context that names nothing}
     ///
     /// The prefix holds no apostrophe or brace, so it can precede a `java.text.MessageFormat` pattern unchanged.
-    public String prefix() {
+    String prefix() {
         return prefix;
     }
 
@@ -157,42 +165,6 @@ public final class LogContext {
     public Runnable bind(Runnable operation) {
         Objects.requireNonNull(operation, "operation cannot be null");
         return () -> ScopedValue.where(CURRENT, this).run(operation);
-    }
-
-    /// {@return `operation` wrapped to run with the context current when this method is called, or `operation`
-    /// itself when no context is}
-    ///
-    /// @param operation the operation, typically the body of a thread
-    public static Runnable inherit(Runnable operation) {
-        var captured = current();
-        return captured == EMPTY ? Objects.requireNonNull(operation, "operation cannot be null")
-                : captured.bind(operation);
-    }
-
-    /// Creates a thread of `factory` that runs `operation` with this context bound, without starting it.
-    ///
-    /// @param factory   the factory
-    /// @param operation the body of the thread
-    /// @return the thread
-    /// @throws IllegalStateException if the factory refused to create a thread
-    public Thread newThread(ThreadFactory factory, Runnable operation) {
-        var thread = factory.newThread(bind(operation));
-        if (thread == null) {
-            throw new IllegalStateException("the thread factory refused to create a thread");
-        }
-        return thread;
-    }
-
-    /// Starts a thread of `factory` that runs `operation` with this context bound.
-    ///
-    /// @param factory   the factory
-    /// @param operation the body of the thread
-    /// @return the started thread
-    /// @throws IllegalStateException if the factory refused to create a thread
-    public Thread start(ThreadFactory factory, Runnable operation) {
-        var thread = newThread(factory, operation);
-        thread.start();
-        return thread;
     }
 
     /// {@return the bracketed rendering of the context followed by a space, or an empty string}
