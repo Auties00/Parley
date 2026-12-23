@@ -21,6 +21,8 @@ import com.github.auties00.parley.ice.IceParameters;
 import com.github.auties00.parley.ice.IceRole;
 import com.github.auties00.parley.ice.IceServer;
 import com.github.auties00.parley.ice.IceTcpMux;
+import com.github.auties00.parley.ice.IceTransport;
+import com.github.auties00.parley.ice.CustomIceTransport;
 import com.github.auties00.parley.ice.IceTransportPolicy;
 import com.github.auties00.parley.ice.IceTransportState;
 import com.github.auties00.parley.ice.IceUdpMux;
@@ -56,6 +58,8 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -63,12 +67,22 @@ import java.util.function.Predicate;
 /// controlled) or a fixed UDP address, DTLS-SRTP or SDES keying or no protection at all, RTP and RTCP multiplexed on
 /// one port, and failure reporting.
 ///
-/// A transport is built in one of two modes, then established once:
+/// A transport is built in one of three modes, then established once:
 ///
 /// | Mode | Built with | Established with |
 /// |---|---|---|
 /// | ICE | [Builder#build()] | [#establishDtlsSrtp(IceParameters,List,DtlsRole,List,Duration)] (`UDP/TLS/RTP/SAVPF`), [#establishSdes(IceParameters,List,SdesCrypto,SdesCrypto,Duration)], [#establishPlain(IceParameters,List,Duration)] |
 /// | UDP | [Builder#buildUdp(InetSocketAddress)] | [#establishDtlsSrtp(InetSocketAddress,DtlsRole,List,Duration)], [#establishSdes(InetSocketAddress,SdesCrypto,SdesCrypto)] (`RTP/SAVP`), [#establishPlain(InetSocketAddress)] (`RTP/AVP`) |
+/// | Over a given path | [Builder#buildOver(DatagramTransport)] | [#establishDtlsSrtp(DtlsRole,List,Duration)], [#establishSdes(SdesCrypto,SdesCrypto,Duration)], [#establishKeyed(SrtpKeying,Duration)], [#establishPlain(Duration)] |
+///
+/// The third mode runs over any [DatagramTransport] the application opened: a [UdpPath] to a relay, a route of a
+/// [com.github.auties00.parley.net.DatagramDemux], a
+/// [SwitchableDatagramTransport][com.github.auties00.parley.net.SwitchableDatagramTransport] that
+/// [PathMigration][com.github.auties00.parley.net.PathMigration] moves to another network path without the layers
+/// above noticing, or an [IceTransport] it set up itself: an [IceAgent] it configured, such as one checking the
+/// servers of a pool each with its own credentials, or a [CustomIceTransport] whose connectivity is established
+/// elsewhere. Over an ICE transport the establishment first waits for it to connect and the transport fails when it
+/// fails; any other path is ready at once.
 ///
 /// The plain establishments carry RTP and RTCP unprotected, for peers that offer no SRTP, such as many SIP trunks;
 /// nothing authenticates their packets, so every well-formed packet counts as media and none moves the remote
@@ -140,6 +154,9 @@ public final class MediaTransport implements AutoCloseable {
     /// The marker that stops the event thread.
     private static final Object STOP = new Object();
 
+    /// The longest an establishment over a custom ICE transport waits before reading its state again.
+    private static final long MAX_ICE_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
+
     /// A receiver that drops everything.
     private static final PacketReceiver DISCARD = (packet, arrivalNanos) -> {
     };
@@ -151,11 +168,29 @@ public final class MediaTransport implements AutoCloseable {
     /// The certificate.
     private final DtlsCertificate certificate;
 
-    /// The ICE agent in ICE mode, or `null`.
+    /// The ICE agent the builder made in ICE mode, which the establishments hand the peer's parameters and
+    /// candidates to, or `null` in the other modes.
     private final IceAgent iceAgent;
+
+    /// The ICE transport the media runs over: the agent in ICE mode, the given path when it is an ICE transport, or
+    /// `null`.
+    private final IceTransport ice;
+
+    /// Guards nothing but [#iceChanged], which wakes an establishment waiting for a given ICE transport to connect.
+    private final ReentrantLock iceLock = new ReentrantLock();
+
+    /// Signalled when a given ICE transport reports a state change.
+    private final Condition iceChanged = iceLock.newCondition();
 
     /// The UDP path in UDP mode, or `null`.
     private final UdpPath udpPath;
+
+    /// The path given to [Builder#buildOver(DatagramTransport)], or `null` in the other modes.
+    private final DatagramTransport givenPath;
+
+    /// The path whose source an authenticated packet confirms: the UDP path, or a given path that is a [UdpPath];
+    /// `null` otherwise.
+    private final UdpPath latchingPath;
 
     /// The events waiting for the event thread.
     private final LinkedBlockingQueue<Object> events = new LinkedBlockingQueue<>();
@@ -196,11 +231,19 @@ public final class MediaTransport implements AutoCloseable {
     private volatile long establishedNanos;
 
     /// Creates a transport; the path is already open.
-    private MediaTransport(Settings settings, DtlsCertificate certificate, IceAgent iceAgent, UdpPath udpPath) {
+    ///
+    /// @param iceAgent  the agent the builder made in ICE mode, or `null`
+    /// @param udpPath   the socket the builder bound in UDP mode, or `null`
+    /// @param givenPath the path given to [Builder#buildOver(DatagramTransport)], or `null`
+    private MediaTransport(Settings settings, DtlsCertificate certificate, IceAgent iceAgent, UdpPath udpPath,
+                           DatagramTransport givenPath) {
         this.settings = settings;
         this.certificate = certificate;
         this.iceAgent = iceAgent;
+        this.ice = iceAgent != null ? iceAgent : givenPath instanceof IceTransport given ? given : null;
         this.udpPath = udpPath;
+        this.givenPath = givenPath;
+        this.latchingPath = udpPath != null ? udpPath : givenPath instanceof UdpPath given ? given : null;
         this.rtpReceiver = settings.rtpReceiver();
         this.rtcpReceiver = settings.rtcpReceiver();
         var eventThread = settings.runtime().threads(ParleyThreadRole.DISPATCHER).newThread(logContext.bind(this::eventLoop));
@@ -243,9 +286,15 @@ public final class MediaTransport implements AutoCloseable {
     }
 
     /// {@return the ICE agent of an ICE-mode transport, for its local parameters and candidates and for trickling
-    /// remote candidates; empty in UDP mode}
+    /// remote candidates, or the agent a transport was built over; empty otherwise}
     public Optional<IceAgent> iceAgent() {
-        return Optional.ofNullable(iceAgent);
+        return ice instanceof IceAgent agent ? Optional.of(agent) : Optional.empty();
+    }
+
+    /// {@return the ICE transport the media runs over: the agent of an ICE-mode transport, or the transport given to
+    /// [Builder#buildOver(DatagramTransport)] when it is one; empty otherwise}
+    public Optional<IceTransport> iceTransport() {
+        return Optional.ofNullable(ice);
     }
 
     /// {@return the local address of a UDP-mode transport, for the `c=` and `m=` lines; empty in ICE mode}
@@ -256,7 +305,7 @@ public final class MediaTransport implements AutoCloseable {
     /// {@return the remote media address of a UDP-mode transport, which follows the peer under symmetric RTP; empty
     /// before establishment and in ICE mode, where the agent's selected pair names it}
     public Optional<InetSocketAddress> remoteAddress() {
-        return udpPath == null ? Optional.empty() : Optional.ofNullable(udpPath.remoteAddress());
+        return udpPath == null ? Optional.empty() : udpPath.remoteAddress();
     }
 
     /// {@return the DTLS certificate this side presents}
@@ -311,7 +360,7 @@ public final class MediaTransport implements AutoCloseable {
         var fingerprints = requireFingerprints(remoteFingerprints);
         Objects.requireNonNull(timeout, "timeout cannot be null");
         var deadline = Timeouts.deadline(System.nanoTime(), timeout);
-        startEstablishing(true);
+        startEstablishing(Mode.ICE);
         try {
             var dtlsTransport = createDtls(iceAgent);
             iceAgent.setRemoteParameters(remoteParameters);
@@ -350,7 +399,7 @@ public final class MediaTransport implements AutoCloseable {
         Objects.requireNonNull(role, "role cannot be null");
         var fingerprints = requireFingerprints(remoteFingerprints);
         Objects.requireNonNull(timeout, "timeout cannot be null");
-        startEstablishing(false);
+        startEstablishing(Mode.UDP);
         try {
             udpPath.connect(remote, false, true);
             var dtlsTransport = createDtls(udpPath);
@@ -385,7 +434,7 @@ public final class MediaTransport implements AutoCloseable {
         Objects.requireNonNull(local, "local cannot be null");
         Objects.requireNonNull(remoteCrypto, "remoteCrypto cannot be null");
         SrtpTransport.checkSdes(local, remoteCrypto, settings.srtpOptions());
-        startEstablishing(false);
+        startEstablishing(Mode.UDP);
         udpPath.connect(remote, true, false);
         installSrtp(SrtpTransport.sdes(udpPath, local, remoteCrypto, settings.srtpOptions()));
         markEstablished(MediaTransportProtection.Sdes.of(local));
@@ -407,7 +456,7 @@ public final class MediaTransport implements AutoCloseable {
     /// @spec https://www.rfc-editor.org/rfc/rfc3551.html RFC 3551: RTP Profile for Audio and Video Conferences with Minimal Control
     public void establishPlain(InetSocketAddress remote) {
         requireResolved(remote);
-        startEstablishing(false);
+        startEstablishing(Mode.UDP);
         udpPath.connect(remote, false, true);
         installPlain(PlainRtpTransport.over(udpPath));
         markEstablished(new MediaTransportProtection.Plain());
@@ -431,7 +480,7 @@ public final class MediaTransport implements AutoCloseable {
         Objects.requireNonNull(remoteParameters, "remoteParameters cannot be null");
         var candidates = List.copyOf(Objects.requireNonNull(remoteCandidates, "remoteCandidates cannot be null"));
         Objects.requireNonNull(timeout, "timeout cannot be null");
-        startEstablishing(true);
+        startEstablishing(Mode.ICE);
         try {
             installPlain(PlainRtpTransport.over(iceAgent));
             iceAgent.setRemoteParameters(remoteParameters);
@@ -473,7 +522,7 @@ public final class MediaTransport implements AutoCloseable {
         Objects.requireNonNull(remoteCrypto, "remoteCrypto cannot be null");
         SrtpTransport.checkSdes(local, remoteCrypto, settings.srtpOptions());
         Objects.requireNonNull(timeout, "timeout cannot be null");
-        startEstablishing(true);
+        startEstablishing(Mode.ICE);
         try {
             installSrtp(SrtpTransport.sdes(iceAgent, local, remoteCrypto, settings.srtpOptions()));
             iceAgent.setRemoteParameters(remoteParameters);
@@ -483,6 +532,143 @@ public final class MediaTransport implements AutoCloseable {
             iceAgent.endOfRemoteCandidates();
             awaitIce(timeout, timeout);
             markEstablished(MediaTransportProtection.Sdes.of(local));
+        } catch (Throwable failure) {
+            close();
+            throw failure;
+        }
+    }
+
+    /// Establishes the media path with a DTLS-SRTP handshake over the path the transport was built over; over a given
+    /// path only.
+    ///
+    /// When the path is an [IceTransport], this method waits until it connects (its state is
+    /// [IceTransportState#CONNECTED] or [IceTransportState#COMPLETED]) before the handshake; the DTLS transport is
+    /// created before the wait, so a peer that starts its handshake first is not lost. The ICE transport's connectivity
+    /// is the application's: this method neither gives it remote candidates nor tells it they are complete.
+    ///
+    /// @param role               the DTLS role
+    /// @param remoteFingerprints the fingerprints of the peer's certificate
+    /// @param timeout            the longest time the wait for ICE and the handshake may take together
+    /// @return the negotiated SRTP profile
+    /// @throws IceException             if the path is an ICE transport that fails, closes or does not connect in
+    ///                                  time; the transport is then closed
+    /// @throws DtlsException            if the handshake fails or does not complete in time; the transport is then
+    ///                                  closed
+    /// @throws InterruptedException     if the calling thread is interrupted; the transport is then closed
+    /// @throws IllegalStateException    if the transport was not built over a given path, is closed, or is already
+    ///                                  established or establishing
+    /// @throws IllegalArgumentException if `remoteFingerprints` is empty, checked before anything else happens
+    public SrtpProfile establishDtlsSrtp(DtlsRole role, List<DtlsFingerprint> remoteFingerprints, Duration timeout)
+            throws IceException, DtlsException, InterruptedException {
+        Objects.requireNonNull(role, "role cannot be null");
+        var fingerprints = requireFingerprints(remoteFingerprints);
+        Objects.requireNonNull(timeout, "timeout cannot be null");
+        var deadline = Timeouts.deadline(System.nanoTime(), timeout);
+        startEstablishing(Mode.OVER);
+        try {
+            var dtlsTransport = createDtls(givenPath);
+            awaitGivenIce(remaining(deadline), timeout);
+            var profile = profileOf(dtlsTransport.handshake(role, fingerprints, remaining(deadline)));
+            markEstablished(new MediaTransportProtection.DtlsSrtp(profile));
+            return profile;
+        } catch (Throwable failure) {
+            close();
+            throw failure;
+        }
+    }
+
+    /// Establishes the media path with SDES keys over the path the transport was built over, without DTLS; over a
+    /// given path only.
+    ///
+    /// SRTP is keyed at once; when the path is an [IceTransport], this method then waits until it connects, so media
+    /// the peer sends as soon as it connects is not lost. When the path is a latching [UdpPath], an authenticated packet
+    /// from another source moves its remote address, as in UDP mode. Under `UNAUTHENTICATED_SRTP` no RTP packet
+    /// authenticates, so only SRTCP defers the media timeout.
+    ///
+    /// @param local        this side's `a=crypto` line, whose key protects the media this side sends
+    /// @param remoteCrypto the peer's `a=crypto` line, whose key protects the media the peer sends
+    /// @param timeout      the longest time the wait for an ICE transport to connect may take; unused over any other
+    ///                     path
+    /// @throws IceException             if the path is an ICE transport that fails, closes or does not connect in
+    ///                                  time; the transport is then closed
+    /// @throws InterruptedException     if the calling thread is interrupted; the transport is then closed
+    /// @throws IllegalArgumentException if the lines cannot key an SRTP transport together, as
+    ///                                  [SrtpTransport#sdes(DatagramTransport,SdesCrypto,SdesCrypto,SrtpOptions)]
+    ///                                  defines it
+    /// @throws IllegalStateException    if the transport was not built over a given path, is closed, or is already
+    ///                                  established or establishing
+    /// @spec https://www.rfc-editor.org/rfc/rfc4568.html RFC 4568: Session Description Protocol (SDP) Security Descriptions for Media Streams
+    public void establishSdes(SdesCrypto local, SdesCrypto remoteCrypto, Duration timeout)
+            throws IceException, InterruptedException {
+        Objects.requireNonNull(local, "local cannot be null");
+        Objects.requireNonNull(remoteCrypto, "remoteCrypto cannot be null");
+        SrtpTransport.checkSdes(local, remoteCrypto, settings.srtpOptions());
+        Objects.requireNonNull(timeout, "timeout cannot be null");
+        startEstablishing(Mode.OVER);
+        try {
+            installSrtp(SrtpTransport.sdes(givenPath, local, remoteCrypto, settings.srtpOptions()));
+            awaitGivenIce(timeout, timeout);
+            markEstablished(MediaTransportProtection.Sdes.of(local));
+        } catch (Throwable failure) {
+            close();
+            throw failure;
+        }
+    }
+
+    /// Establishes the media path with master keys the application brings, over the path the transport was built
+    /// over; over a given path only.
+    ///
+    /// The keys are those of [SrtpTransport#keyed(DatagramTransport,SrtpKeying,SrtpOptions)], copied into the
+    /// transport's contexts, so `keying` stays the caller's to wipe. SRTP is keyed at once; when the path is an
+    /// [IceTransport], this method then waits until it connects. When the path is a latching [UdpPath], an
+    /// authenticated packet from another source moves its remote address.
+    ///
+    /// @param keying  the master keys and how they are used
+    /// @param timeout the longest time the wait for an ICE transport to connect may take; unused over any other path
+    /// @throws IceException             if the path is an ICE transport that fails, closes or does not connect in
+    ///                                  time; the transport is then closed
+    /// @throws InterruptedException     if the calling thread is interrupted; the transport is then closed
+    /// @throws IllegalArgumentException if the builder's SRTP options cannot run with `keying`, as
+    ///                                  [SrtpTransport#keyed(DatagramTransport,SrtpKeying,SrtpOptions)] defines it;
+    ///                                  the transport is then closed
+    /// @throws IllegalStateException    if the transport was not built over a given path, is closed, or is already
+    ///                                  established or establishing
+    public void establishKeyed(SrtpKeying keying, Duration timeout) throws IceException, InterruptedException {
+        Objects.requireNonNull(keying, "keying cannot be null");
+        Objects.requireNonNull(timeout, "timeout cannot be null");
+        startEstablishing(Mode.OVER);
+        try {
+            installSrtp(SrtpTransport.keyed(givenPath, keying, settings.srtpOptions()));
+            awaitGivenIce(timeout, timeout);
+            markEstablished(MediaTransportProtection.Keyed.of(keying));
+        } catch (Throwable failure) {
+            close();
+            throw failure;
+        }
+    }
+
+    /// Establishes an unprotected media path over the path the transport was built over, without keys (`RTP/AVP`);
+    /// over a given path only.
+    ///
+    /// RTP and RTCP cross the path as they are, through a [PlainRtpTransport]: nothing encrypts or authenticates them,
+    /// so use this only for a peer that offers no SRTP, or under a layer that protects the path itself. Every
+    /// well-formed RTP or RTCP packet defers the media timeout and none moves the remote address of a latching path.
+    /// When the path is an [IceTransport], this method waits until it connects.
+    ///
+    /// @param timeout the longest time the wait for an ICE transport to connect may take; unused over any other path
+    /// @throws IceException          if the path is an ICE transport that fails, closes or does not connect in time;
+    ///                               the transport is then closed
+    /// @throws InterruptedException  if the calling thread is interrupted; the transport is then closed
+    /// @throws IllegalStateException if the transport was not built over a given path, is closed, or is already
+    ///                               established or establishing
+    /// @spec https://www.rfc-editor.org/rfc/rfc3551.html RFC 3551: RTP Profile for Audio and Video Conferences with Minimal Control
+    public void establishPlain(Duration timeout) throws IceException, InterruptedException {
+        Objects.requireNonNull(timeout, "timeout cannot be null");
+        startEstablishing(Mode.OVER);
+        try {
+            installPlain(PlainRtpTransport.over(givenPath));
+            awaitGivenIce(timeout, timeout);
+            markEstablished(new MediaTransportProtection.Plain());
         } catch (Throwable failure) {
             close();
             throw failure;
@@ -570,12 +756,41 @@ public final class MediaTransport implements AutoCloseable {
         if (udpPath != null) {
             udpPath.close();
         }
+        if (givenPath != null) {
+            try {
+                givenPath.close();
+            } catch (RuntimeException exception) {
+                if (LOGGER.isLoggable(Level.DEBUG)) {
+                    LOGGER.log(Level.DEBUG, "closing the media path failed", exception);
+                }
+            }
+        }
+    }
+
+    /// The way a transport was built, which decides the establishing methods it takes.
+    private enum Mode {
+        /// [Builder#build()]: an agent of the transport's own, given the peer's parameters and candidates.
+        ICE,
+        /// [Builder#buildUdp(InetSocketAddress)]: a UDP socket to a fixed address.
+        UDP,
+        /// [Builder#buildOver(DatagramTransport)]: a path the application opened, possibly an ICE transport.
+        OVER
+    }
+
+    /// {@return the mode the transport was built in}
+    private Mode mode() {
+        return iceAgent != null ? Mode.ICE : udpPath != null ? Mode.UDP : Mode.OVER;
     }
 
     /// Claims the one establishment, checking the mode.
-    private void startEstablishing(boolean ice) {
-        if (ice != (iceAgent != null)) {
-            throw new IllegalStateException(ice ? "the transport was built in UDP mode" : "the transport was built in ICE mode");
+    private void startEstablishing(Mode wanted) {
+        var built = mode();
+        if (wanted != built) {
+            throw new IllegalStateException(switch (built) {
+                case ICE -> "the transport was built in ICE mode";
+                case UDP -> "the transport was built in UDP mode";
+                case OVER -> "the transport was built over a given path";
+            });
         }
         if (closed.get()) {
             throw new IllegalStateException("the transport is closed");
@@ -594,7 +809,8 @@ public final class MediaTransport implements AutoCloseable {
                 .withClock(settings.clock())
                 .withThreadFactory(settings.runtime().threads(ParleyThreadRole.TIMER))
                 .withCookieExchange(settings.cookieExchange())
-                .withClassifier(PacketClassifier.RFC7983);
+                .withClassifier(PacketClassifier.RFC7983)
+                .withRuntime(settings.runtime());
         var transport = DtlsTransport.over(path, config);
         transport.setStateListener(state -> onDtlsState(transport, state));
         synchronized (layerLock) {
@@ -664,9 +880,56 @@ public final class MediaTransport implements AutoCloseable {
     /// @param wait       how long to wait, what is left of `configured`
     /// @param configured the timeout the caller passed, which the failure names
     private void awaitIce(Duration wait, Duration configured) throws IceException, InterruptedException {
-        if (!iceAgent.awaitConnected(wait)) {
+        var connected = switch (ice) {
+            case IceAgent agent -> agent.awaitConnected(wait);
+            case CustomIceTransport custom -> awaitConnected(custom, wait);
+        };
+        if (!connected) {
             throw new IceException("no ICE candidate pair succeeded within the " + Timeouts.nanos(configured) / 1_000_000
                     + " ms timeout");
+        }
+    }
+
+    /// Waits until the given path connects when it is an ICE transport; any other path is ready at once.
+    ///
+    /// @param wait       how long to wait
+    /// @param configured the timeout the caller passed, which the failure names
+    private void awaitGivenIce(Duration wait, Duration configured) throws IceException, InterruptedException {
+        if (ice != null) {
+            awaitIce(wait, configured);
+        }
+    }
+
+    /// Waits until a custom ICE transport connects, woken by its state events and reading its state at least every
+    /// [#MAX_ICE_POLL_NANOS], so a transport that misses an event is still followed.
+    ///
+    /// @return `true` once it is connected, `false` when `wait` elapsed first
+    /// @throws IceException if it fails or closes first
+    private boolean awaitConnected(CustomIceTransport custom, Duration wait) throws IceException, InterruptedException {
+        var nanos = Timeouts.nanos(wait);
+        iceLock.lock();
+        try {
+            while (true) {
+                switch (custom.state()) {
+                    case CONNECTED, COMPLETED -> {
+                        return true;
+                    }
+                    case FAILED -> throw new IceException("the ICE transport failed");
+                    case CLOSED -> throw new IceException("the ICE transport is closed");
+                    default -> {
+                    }
+                }
+                if (closed.get()) {
+                    throw new IceException("the media transport is closed");
+                }
+                if (nanos <= 0) {
+                    return false;
+                }
+                var slice = Math.min(nanos, MAX_ICE_POLL_NANOS);
+                nanos -= slice - iceChanged.awaitNanos(slice);
+            }
+        } finally {
+            iceLock.unlock();
         }
     }
 
@@ -699,8 +962,8 @@ public final class MediaTransport implements AutoCloseable {
     /// latching path; called on the delivering thread before the packet's receiver.
     private void onAuthenticated(long arrival) {
         lastMediaNanos = arrival;
-        if (udpPath != null) {
-            udpPath.confirmSource();
+        if (latchingPath != null) {
+            latchingPath.confirmSource();
         }
     }
 
@@ -727,11 +990,24 @@ public final class MediaTransport implements AutoCloseable {
         }
     }
 
-    /// Forwards an ICE event and fails on ICE failure after establishment.
+    /// Forwards an ICE event and fails on ICE failure after establishment; over a given ICE transport, a close of
+    /// that transport the media transport did not make fails it too.
     private void onIceEvent(IceEvent event) {
         events.add(new MediaTransportEvent.Ice(event));
-        if (event instanceof IceEvent.StateChanged(var state) && state == IceTransportState.FAILED && established) {
-            fail(new MediaTransportFailure.ConsentExpired());
+        if (event instanceof IceEvent.StateChanged(var state)) {
+            if (iceAgent == null) {
+                iceLock.lock();
+                try {
+                    iceChanged.signalAll();
+                } finally {
+                    iceLock.unlock();
+                }
+            }
+            if (state == IceTransportState.FAILED && established) {
+                fail(new MediaTransportFailure.ConsentExpired());
+            } else if (state == IceTransportState.CLOSED && established && iceAgent == null) {
+                fail(new MediaTransportFailure.PathFailed(new IceException("the ICE transport closed")));
+            }
         }
     }
 
@@ -1323,7 +1599,7 @@ public final class MediaTransport implements AutoCloseable {
             var agent = agentBuilder.build();
             MediaTransport transport;
             try {
-                transport = new MediaTransport(settings, certificate, agent, null);
+                transport = new MediaTransport(settings, certificate, agent, null, null);
             } catch (Throwable failure) {
                 agent.close();
                 throw failure;
@@ -1368,17 +1644,59 @@ public final class MediaTransport implements AutoCloseable {
                 throw failure;
             }
             try {
-                var transport = new MediaTransport(settings, certificate, null, path);
+                var transport = new MediaTransport(settings, certificate, null, path, null);
                 holder.set(transport);
-                var failure = path.failure();
-                if (failure != null) {
-                    transport.failPath(failure);
-                }
+                path.failure().ifPresent(transport::failPath);
                 return transport;
             } catch (Throwable failure) {
                 path.close();
                 throw failure;
             }
+        }
+
+        /// Builds a transport over `path`, a datagram path the application opened: a [UdpPath], a TURN allocation's
+        /// channel, a [com.github.auties00.parley.net.DatagramDemux] route, a data channel's datagram view, a
+        /// [SwitchableDatagramTransport][com.github.auties00.parley.net.SwitchableDatagramTransport] that
+        /// [PathMigration][com.github.auties00.parley.net.PathMigration] moves, an [IceTransport] whose connectivity
+        /// the application owns (an [IceAgent] it configured itself, or a [CustomIceTransport]), or a transport of its
+        /// own.
+        ///
+        /// The transport takes the path over: it becomes the path's receiver once an establishment starts, keys it with
+        /// [MediaTransport#establishDtlsSrtp(DtlsRole,List,Duration)],
+        /// [MediaTransport#establishSdes(SdesCrypto,SdesCrypto,Duration)],
+        /// [MediaTransport#establishKeyed(SrtpKeying,Duration)] or [MediaTransport#establishPlain(Duration)], and closes
+        /// it when it closes or fails, so `path` belongs to the transport from now on. Only the settings of the keying,
+        /// the media and the threads apply: the ICE and UDP settings of this builder are the path's business and are
+        /// ignored.
+        ///
+        /// A [UdpPath] whose socket can no longer be read fails the transport with [MediaTransportFailure.PathFailed],
+        /// as in UDP mode: the transport adds a failure listener of its own to the path, beside those of other layers
+        /// that follow it, such as a [TransportAssembly] that opened it. The transport adds its own listener to an
+        /// [IceTransport]; once the transport is established, the ICE transport turning [IceTransportState#FAILED], or
+        /// closing without the transport closing it, fails it as ICE failure does in ICE mode.
+        ///
+        /// @param path the path, not closed
+        /// @return the transport
+        /// @throws IllegalStateException if `path` is an ICE transport that is closed; it is left as it was
+        public MediaTransport buildOver(DatagramTransport path) {
+            Objects.requireNonNull(path, "path cannot be null");
+            var transport = new MediaTransport(settings(), certificate(), null, null, path);
+            try {
+                switch (path) {
+                    case IceTransport ice -> ice.addEventListener(transport::onIceEvent);
+                    // a socket that can no longer be read fails the transport, as in UDP mode
+                    case UdpPath udp -> udp.addFailureListener(transport::failPath);
+                    default -> {
+                    }
+                }
+            } catch (Throwable failure) {
+                // the transport never took the path: it stops its own threads and leaves the path to its owner
+                transport.closed.set(true);
+                transport.events.add(STOP);
+                transport.watcherWakeups.release();
+                throw failure;
+            }
+            return transport;
         }
 
         /// {@return a snapshot of the settings a transport keeps}

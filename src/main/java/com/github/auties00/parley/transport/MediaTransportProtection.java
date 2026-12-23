@@ -70,6 +70,41 @@ public sealed interface MediaTransportProtection {
         }
     }
 
+    /// SRTP keyed by master keys the application brought, as
+    /// [SrtpTransport#keyed(com.github.auties00.parley.net.DatagramTransport,SrtpKeying,SrtpOptions)] keys it: keys
+    /// from signaling, a key server or a derivation of the application's own.
+    ///
+    /// @param suite the crypto suite of the master key that protects the RTP this side sends
+    /// @spec https://www.rfc-editor.org/rfc/rfc3711.html RFC 3711: The Secure Real-time Transport Protocol (SRTP)
+    record Keyed(SrtpCryptoSuite suite) implements MediaTransportProtection {
+        /// Checks the components.
+        public Keyed {
+            Objects.requireNonNull(suite, "suite cannot be null");
+        }
+
+        /// {@return the protection of `keying`, read from the key of the RTP this side sends}
+        static Keyed of(SrtpKeying keying) {
+            var rtp = switch (keying) {
+                case SrtpKeying.Split split -> split.rtp();
+                case SrtpKeying.Single single -> single;
+            };
+            var local = switch (rtp) {
+                case SrtpKeying.Directional directional -> directional.local();
+                case SrtpKeying.Symmetric symmetric -> symmetric.key();
+                case SrtpKeying.PerSource perSource -> perSource.local();
+            };
+            return new Keyed(local.suite());
+        }
+
+        /// {@return whether the suite encrypts or authenticates RTP}
+        @Override
+        public boolean isProtected() {
+            var policy = suite.policy();
+            return policy.isAead() || policy.encryption() != SrtpPolicy.Encryption.NULL
+                    || policy.authentication() != SrtpPolicy.Authentication.NULL;
+        }
+    }
+
     /// No protection (`RTP/AVP`): RTP and RTCP cross the path as they are, so anyone on the path can read, alter or
     /// inject them.
     ///

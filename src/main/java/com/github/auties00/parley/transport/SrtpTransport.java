@@ -1,7 +1,7 @@
 package com.github.auties00.parley.transport;
 
 import com.github.auties00.parley.diagnostics.ContextLogger;
-import com.github.auties00.parley.diagnostics.Diagnostics;
+import com.github.auties00.parley.jfr.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.dtls.DtlsSrtpKeys;
 import com.github.auties00.parley.dtls.DtlsTransport;
@@ -614,12 +614,28 @@ public final class SrtpTransport implements RtpTransport {
     }
 
     /// Sets the observer of authenticated packets, which [#setRtpReceiver(PacketReceiver)] and
-    /// [#setRtcpReceiver(PacketReceiver)] do not replace.
+    /// [#setRtcpReceiver(PacketReceiver)] do not replace, replacing the previous one.
+    ///
+    /// It is where a composition learns that the peer is alive and where its packets come from: a latching
+    /// [UdpPath] moves its remote address to the source of the packet being delivered when the observer calls
+    /// [UdpPath#confirmSource()], and an ICE agent without consent checks can take its liveness from the last time
+    /// the observer was told.
+    ///
+    /// {@snippet lang = java :
+    /// var path = UdpPath.open(stack, new InetSocketAddress(0), true);
+    /// path.connect(signalledAddress);
+    /// var srtp = SrtpTransport.keyed(path, keying, SrtpOptions.DEFAULT);
+    /// srtp.setAuthenticatedObserver(arrivalNanos -> path.confirmSource());
+    /// }
+    ///
+    /// A transport built by a [MediaTransport] already has its observer; replacing it stops the media timeout and the
+    /// latching that transport runs.
     ///
     /// @param observer told each authenticated packet's arrival time, on the delivering thread, before the receiver;
     ///                 every SRTCP packet that unprotects is authenticated, an SRTP packet only when the RTP policy
-    ///                 carries a tag, so never under `UNAUTHENTICATED_SRTP`
-    void setAuthenticatedObserver(LongConsumer observer) {
+    ///                 carries a tag, so never under `UNAUTHENTICATED_SRTP`. It runs on the receive path, so it must
+    ///                 not block
+    public void setAuthenticatedObserver(LongConsumer observer) {
         this.authenticatedObserver = Objects.requireNonNull(observer, "observer cannot be null");
     }
 
