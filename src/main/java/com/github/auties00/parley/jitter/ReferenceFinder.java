@@ -1,5 +1,6 @@
 package com.github.auties00.parley.jitter;
 
+import com.github.auties00.parley.collect.SortedLongMap;
 import com.github.auties00.parley.media.EncodedFrame;
 import com.github.auties00.parley.media.Vp8FrameMetadata;
 import com.github.auties00.parley.media.Vp9FrameMetadata;
@@ -437,6 +438,48 @@ final class ReferenceFinder {
                 yield true;
             }
         };
+    }
+
+    /// {@return whether every reference of a frame can be named and is in `released` or `pending`: a frame that
+    /// still waits only for references held for release, which an older frame holds back, may become decodable}
+    ///
+    /// @param released the frame ids released
+    /// @param pending  the frames held for release, by id
+    boolean awaitable(Identity identity, BoundedLongSet released, SortedLongMap<?> pending) {
+        if (identity.keyFrame()) {
+            return true;
+        }
+        return switch (identity.rule()) {
+            case Rule.Fixed(var references) -> {
+                for (var index = 0; index < references.size(); index++) {
+                    if (!held(references.get(index), released, pending)) {
+                        yield false;
+                    }
+                }
+                yield true;
+            }
+            case Rule.Previous(var sequence, var direct) -> {
+                var previous = previousWithMedia(sequence);
+                yield held(previous == sequence ? direct.getFirst() : previous, released, pending);
+            }
+            case Rule.Layered layered -> {
+                var count = layeredReferences(identity.id(), layered);
+                if (count < 0) {
+                    yield false;
+                }
+                for (var index = 0; index < count; index++) {
+                    if (!held(scratch[index], released, pending)) {
+                        yield false;
+                    }
+                }
+                yield true;
+            }
+        };
+    }
+
+    /// {@return whether a frame id was released or is held for release}
+    private static boolean held(long id, BoundedLongSet released, SortedLongMap<?> pending) {
+        return released.contains(id) || pending.containsKey(id);
     }
 
     /// {@return the last unwrapped sequence number at or before `sequence` that was not reported empty}

@@ -1,16 +1,20 @@
 package com.github.auties00.parley.rtp.session;
 
-import com.github.auties00.parley.bytes.PacketArrivalSink;
+import com.github.auties00.parley.net.PacketArrivalSink;
 import com.github.auties00.parley.cc.CongestionConfig;
 import com.github.auties00.parley.cc.CongestionController;
 import com.github.auties00.parley.cc.CongestionControllerFactory;
 import com.github.auties00.parley.diagnostics.ContextLogger;
-import com.github.auties00.parley.diagnostics.Diagnostics;
+import com.github.auties00.parley.jfr.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.PacketReceiver;
 import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.net.ParleyThreadRole;
+import com.github.auties00.parley.net.Scheduler;
+import com.github.auties00.parley.threads.ContextThreads;
+import com.github.auties00.parley.timeout.ScheduledTimer;
+import com.github.auties00.parley.timeout.TaskScope;
 import com.github.auties00.parley.rtp.ExtensionLayout;
 import com.github.auties00.parley.rtp.NtpTime;
 import com.github.auties00.parley.rtp.RtpFormatException;
@@ -173,7 +177,8 @@ import java.util.random.RandomGenerator;
 /// # Threading
 ///
 /// Every method is thread-safe. Incoming packets are processed on the transport's reader threads; RTCP timing, NACK
-/// retries, the reorder delay and delayed BYEs run on one timer thread from the builder's [ThreadFactory]. Listeners
+/// retries, the reorder delay and delayed BYEs run on one timer thread from the builder's [ThreadFactory], or, given a
+/// [scheduler][Builder#timerScheduler(Scheduler)] or a runtime that has one, as tasks on that scheduler. Listeners
 /// are given to the builder, so none can miss an event; they are called on those threads, outside the session's
 /// lock, and must not block. Outgoing packets are stamped in one order under a send lock and handed to the transport
 /// after it is released, so threads sending on different streams overlap their protection and socket sends; a BYE
@@ -393,7 +398,12 @@ public final class RtpSession implements AutoCloseable {
     private boolean transportSequenceUsed;
     private volatile long rttNanos = -1;
     private volatile boolean closed;
+    /// The timer thread, `null` when the timers run on a scheduler or are driven by hand.
     private final Thread timerThread;
+    /// The session's tasks on the runtime's scheduler, `null` when the timers run on [#timerThread] or by hand.
+    private final TaskScope timerScope;
+    /// The timer on [#timerScope], `null` without one.
+    private final ScheduledTimer scheduledTimer;
     /// When the timer next runs: the deadline the last tick returned, or [Long#MAX_VALUE] while a tick runs. A
     /// receive wakes the timer only for an earlier deadline; a stale value only causes an extra wake-up, since the
     /// timer's park returns at once after an unpark that came before it.
@@ -464,6 +474,9 @@ public final class RtpSession implements AutoCloseable {
             if (runtime != null) {
                 config = config.withRuntime(runtime);
             }
+            if (builder.timerScheduler != null && config.scheduler().isEmpty()) {
+                config = config.withScheduler(builder.timerScheduler);
+            }
             controller = Objects.requireNonNull(builder.congestionFactory.create(config),
                     "the congestion controller factory returned null");
         }
@@ -480,8 +493,18 @@ public final class RtpSession implements AutoCloseable {
         var timerThreads = builder.threadFactory != null
                 ? ParleyRuntime.roleThreads(builder.threadFactory, ParleyThreadRole.TIMER)
                 : runtime != null ? runtime.threads(ParleyThreadRole.TIMER) : DEFAULT_THREAD_FACTORY;
+        var timerScheduler = builder.timerScheduler != null ? builder.timerScheduler
+                : runtime != null ? runtime.scheduler().orElse(null) : null;
+        if (builder.manualTimers || timerScheduler == null) {
+            this.timerScope = null;
+            this.scheduledTimer = null;
+        } else {
+            this.timerScope = logContext.call(() -> new TaskScope(timerScheduler));
+            this.scheduledTimer = new ScheduledTimer(timerScope, clock, this::runScheduledTick);
+        }
         try {
-            this.timerThread = builder.manualTimers ? null : logContext.newThread(timerThreads, this::runTimers);
+            this.timerThread = builder.manualTimers || scheduledTimer != null ? null
+                    : ContextThreads.newThread(logContext, timerThreads, this::runTimers);
         } catch (RuntimeException exception) {
             if (ownsCongestionController) {
                 congestionController.close();
@@ -493,6 +516,8 @@ public final class RtpSession implements AutoCloseable {
         scheduler.setPaddingSource(this::sendPadding);
         if (timerThread != null) {
             timerThread.start();
+        } else if (scheduledTimer != null) {
+            scheduledTimer.wake();
         }
         this.diagnostics = Diagnostics.rtcpFeedback(this, logContext, RtpSession::feedbackCounters);
     }
@@ -1316,6 +1341,9 @@ public final class RtpSession implements AutoCloseable {
             congestionController.close();
         }
         wakeTimer();
+        if (timerScope != null) {
+            timerScope.close();
+        }
     }
 
     /// {@return the congestion controller the session sends through, given to its builder or created from the
@@ -3337,6 +3365,8 @@ public final class RtpSession implements AutoCloseable {
         timerWakeUps.increment();
         if (timerThread != null) {
             LockSupport.unpark(timerThread);
+        } else if (scheduledTimer != null) {
+            scheduledTimer.wake();
         }
     }
 
@@ -3382,6 +3412,24 @@ public final class RtpSession implements AutoCloseable {
         }
     }
 
+    /// Runs one tick of the session's timers as a task of the runtime's scheduler and arms the next one, the
+    /// scheduled counterpart of [#runTimers()].
+    private void runScheduledTick() {
+        if (timerDone()) {
+            return;
+        }
+        long next;
+        try {
+            next = tick();
+        } catch (RuntimeException exception) {
+            LOGGER.log(Level.WARNING, "an RTP session timer failed", exception);
+            next = clock.nanos() + 100_000_000L;
+        }
+        if (!timerDone()) {
+            scheduledTimer.wakeAt(next == Long.MIN_VALUE ? clock.nanos() : next);
+        }
+    }
+
     @Override
     public String toString() {
         return "RtpSession[cname=" + cname + ", send=" + sendStreams.size() + ", receive=" + receiveStreams.size()
@@ -3414,6 +3462,7 @@ public final class RtpSession implements AutoCloseable {
         private CollisionPolicy collisionPolicy = CollisionPolicy.rfc3550();
         private HeaderExtensionMap extensions = HeaderExtensionMap.empty();
         private ThreadFactory threadFactory;
+        private Scheduler timerScheduler;
         private ParleyRuntime runtime;
         private RandomGenerator random = new SplittableRandom();
         private boolean manualTimers;
@@ -3644,11 +3693,26 @@ public final class RtpSession implements AutoCloseable {
             return this;
         }
 
-        /// Sets the runtime the session takes its clock, its wall clock and the factory of its timer thread (the
-        /// [ParleyThreadRole#TIMER] role) from.
+        /// Sets the scheduler the session runs its timers on (reports, feedback, retransmission requests, the
+        /// release of packets the reorder delay holds, membership timeouts) instead of a timer thread of its own;
+        /// it wins over the runtime's [scheduler][ParleyRuntime#scheduler()].
         ///
-        /// A [#clock(MonotonicClock)], [#wallClock(InstantSource)] or [#threadFactory(ThreadFactory)] set on this
-        /// builder wins over the runtime's, whatever the order of the calls.
+        /// The scheduler should read the session's [clock][#clock(MonotonicClock)]. The session never closes it, and
+        /// cancels its own tasks when it closes.
+        ///
+        /// @param scheduler the scheduler
+        /// @return this builder
+        public Builder timerScheduler(Scheduler scheduler) {
+            this.timerScheduler = Objects.requireNonNull(scheduler, "scheduler cannot be null");
+            return this;
+        }
+
+        /// Sets the runtime the session takes its clock, its wall clock, its [scheduler][ParleyRuntime#scheduler()]
+        /// and the factory of its timer thread (the [ParleyThreadRole#TIMER] role) from; with a scheduler the session
+        /// starts no timer thread.
+        ///
+        /// A [#clock(MonotonicClock)], [#wallClock(InstantSource)], [#threadFactory(ThreadFactory)] or
+        /// [#timerScheduler(Scheduler)] set on this builder wins over the runtime's, whatever the order of the calls.
         ///
         /// @param runtime the runtime
         /// @return this builder

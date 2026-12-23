@@ -1,6 +1,6 @@
 package com.github.auties00.parley.rtp.session;
 
-import com.github.auties00.parley.bytes.PacketArrivalSink;
+import com.github.auties00.parley.net.PacketArrivalSink;
 import org.openjdk.jmh.annotations.*;
 
 import java.io.IOException;

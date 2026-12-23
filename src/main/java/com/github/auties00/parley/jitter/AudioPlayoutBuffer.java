@@ -1,7 +1,7 @@
 package com.github.auties00.parley.jitter;
 
 import com.github.auties00.parley.collect.SortedLongMap;
-import com.github.auties00.parley.diagnostics.Diagnostics;
+import com.github.auties00.parley.jfr.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.media.AudioFrameMetadata;
 import com.github.auties00.parley.media.EncodedFrame;

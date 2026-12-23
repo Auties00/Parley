@@ -2,7 +2,7 @@ package com.github.auties00.parley.jitter;
 
 import com.github.auties00.parley.collect.LongRing;
 import com.github.auties00.parley.collect.SortedLongMap;
-import com.github.auties00.parley.diagnostics.Diagnostics;
+import com.github.auties00.parley.jfr.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.media.AudioFrameMetadata;
 import com.github.auties00.parley.media.Av1FrameMetadata;
@@ -84,7 +84,9 @@ import java.util.concurrent.locks.ReentrantLock;
 /// When a sequence number is skipped, the missing packets are requested with NACKs through the [FeedbackSink] (when
 /// the configuration enables retransmissions), again every round-trip time, up to the configured limit. The wait
 /// budget is three round-trip times, within the configured bounds; a packet still missing after it is given up, and
-/// a frame that still cannot be decoded after it is dropped. A dropped frame, a malformed one, or too many buffered
+/// a frame that still cannot be decoded after it is dropped, unless every frame it references was released or is
+/// complete and held behind an older frame (the key frame that ends a loss, held while the frames of the loss wait
+/// their budget out), whose release or drop decides it. A dropped frame, a malformed one, or too many buffered
 /// packets trigger a key frame request, at most one per configured interval.
 ///
 /// A sequence number whose packet carries no media (a padding-only packet, or an FEC packet sharing the media
@@ -1704,7 +1706,10 @@ public final class VideoFrameAssembler implements AutoCloseable {
                 iterator.remove();
             } else if (now - frame.completed() <= budget) {
                 break;
-            } else if (!decodable(frame)) {
+            } else if (!decodable(frame) && !references.awaitable(frame.identity(), released, pending)) {
+                // A frame whose references are all released or held is not dropped: an older frame that has not
+                // waited its budget out may hold a reference back, such as the key frame that recovers from a loss,
+                // completed before the frames of the loss whose start was known only once the gap was given up
                 var id = frame.identity().id();
                 pending.remove(id);
                 iterator.remove();
