@@ -45,6 +45,7 @@ STRICT_PREFIXES = ("com.github.auties00.parley.rtp.session.ReceivePathBenchmark.
                    "com.github.auties00.parley.dtls.DtlsReceiveBenchmark.",
                    "com.github.auties00.parley.turn.TurnStreamSendBenchmark.sendChannelData",
                    "com.github.auties00.parley.rtp.session.RelayLayersBenchmark.",
+                   "com.github.auties00.parley.net.SwitchablePathBenchmark.",
                    "com.github.auties00.parley.transport.SrtpKeyingFeaturesBenchmark.protect[cipherSuite=AES_CM_",
                    "com.github.auties00.parley.transport.SrtpKeyingFeaturesBenchmark.protectUnprotect[cipherSuite=AES_CM_",
                    "com.github.auties00.parley.transport.SrtpRekeyBenchmark.protectUnprotect[cipherSuite=AES_CM_",

@@ -2,7 +2,7 @@
 # tests on their fixed seeds, and the loopback end-to-end tests of two peer connections over ICE, TURN, DTLS, SRTP and
 # SCTP), once more on the scalar byte kernels on each Linux architecture, the browser interop scenarios against the
 # headless Chrome for Testing and Firefox versions the suite is validated with (Chrome on Linux and Windows) and,
-# without gating the change, Safari, the JMH smoke benchmarks, then a release dry run that builds the sources and
+# without gating the change, Safari and the codec interop tests against FFmpeg and OpenH264, the JMH smoke benchmarks, then a release dry run that builds the sources and
 # javadoc jars, so a comment doclint rejects fails the change. nightly.yml runs the fuzz campaigns on new seeds and
 # the interop scenarios against the current browser releases.
 name: CI
@@ -289,6 +289,58 @@ jobs:
             ${{ runner.temp }}/interop-*.txt
           retention-days: 14
 
+  # The codec interop tests (tagged interop, run by the interop profile): the VP8, VP9, AV1 and H.264 payload formats
+  # against FFmpeg's RTP muxer, demuxer and decoders, and H.264 through Parley's packetizer against OpenH264's h264dec.
+  # FFmpeg is a static build of its current development branch, the only build that keeps a fixed name, since the
+  # distribution's FFmpeg predates the AV1 payload format; OpenH264 publishes no decoder binary, so h264dec is built from
+  # the pinned release. Not gating: the FFmpeg build moves with upstream
+  codecs:
+    name: codec interop
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+          cache: maven
+
+      # srtp and sctp at the -SNAPSHOT versions pom.xml pins, which Maven Central does not serve, built from the
+      # commits .github/dependencies.txt names; a release version is left to Maven Central
+      - name: Install the pinned dependencies
+        run: bash .github/scripts/install-dependencies.sh
+
+      - name: Install FFmpeg
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/ffmpeg.tar.xz" https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ffmpeg" --strip-components 1
+          "$RUNNER_TEMP/ffmpeg/bin/ffmpeg" -hide_banner -version | head -1
+          echo "PARLEY_TEST_FFMPEG=$RUNNER_TEMP/ffmpeg/bin/ffmpeg" >> "$GITHUB_ENV"
+
+      - name: Build OpenH264's decoder
+        run: |
+          sudo apt-get install -y --no-install-recommends nasm
+          curl -fsSL https://github.com/cisco/openh264/archive/refs/tags/v2.6.0.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          make -C "$RUNNER_TEMP/openh264-2.6.0" -j"$(nproc)" h264dec
+          echo "PARLEY_TEST_H264DEC=$RUNNER_TEMP/openh264-2.6.0/h264dec" >> "$GITHUB_ENV"
+
+      - name: Test against FFmpeg and OpenH264
+        run: mvn -B -ntp test -Pinterop -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}"
+
+      - name: Upload the test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-codecs
+          path: target/surefire-reports/
+          retention-days: 14
+
   # The JMH benchmarks of the packet paths (jmh/) with short iterations, so a benchmark that breaks fails the change
   # and the allocation per operation, which does not depend on the runner's speed, is checked against the recorded
   # baseline (a benchmark without one fails); the times are in the uploaded report, too noisy on shared runners to
@@ -332,19 +384,21 @@ jobs:
         run: python3 jmh/check-allocation.py jmh-smoke.json jmh/allocation-baseline.json
 
       # The thread parks of idle pacers and feedback generators, near zero while they wait without a deadline, of
-      # audio scheduled on a running pacer, which leaves inline without a hand-off to the pacer's thread, and the
+      # audio scheduled on a running pacer, which leaves inline without a hand-off to the pacer's thread, of a pacer
+      # run as tasks of a scheduler and of a switchable path, both ways, which hand nothing to another thread, and the
       # thread parks per data channel message and per datagram of a channel's datagram view, and per packet of the
       # relay path (SRTP in a data channel, both ways, through the demultiplexer, an RTP session and the pacer), and
       # per packet of an RTP session over an application's own transport with each of its extension points in use, all
       # on the sending thread, and per operation of the benchmark of each other custom extension (header extension
       # codecs and layouts, RTCP packets and report contributors, payload formats, frame transforms, a congestion
       # controller of the application's own, a receive-side estimate on the RTP timestamp, the send buffer level a
-      # datagram view reports to a congestion signal, FEC schemes, redundancy selectors, playout delay policies and
-      # redundancy lookaheads), which hands nothing to another thread; they count the hand-offs between threads and,
+      # datagram view reports to a congestion signal, FEC schemes, redundancy selectors, playout delay policies,
+      # redundancy lookaheads, pair selection policies and an ICE transport of the application's own), which hands
+      # nothing to another thread; they count the hand-offs between threads and,
       # like the allocation, depend on how the threads interleave rather than on the runner's speed
       - name: Check the thread parks per data channel message against the baseline
         run: |
-          java -jar jmh/target/benchmarks.jar 'datachannel\.(DataChannel(Dtls|DtlsLatency|Datagram|DatagramSignal)?|RelayPath)Benchmark\.|cc\.(IdleWakeUp|Pacer)Benchmark\.|rtp\.(ExtensionLayout|extension\.HeaderExtensionCodec|rtcp\.RtcpCustom|session\.(ExtensionPoints|FrameTransform|LossRecovery|RtcpCustomFeedback|RtcpCustomReport|CustomCongestionController|RembSendTime))Benchmark\.|payload\.CustomPayloadBenchmark\.|jitter\.(CustomFormatPlayout|PlayoutPolicy)Benchmark\.|sframe\.SFrame(Custom)?Benchmark\.' -f 1 -wi 2 -w 1s -i 2 -r 1s -prof com.github.auties00.parley.jmh.ThreadParkProfiler -foe true -rf json -rff jmh-parks.json
+          java -jar jmh/target/benchmarks.jar 'datachannel\.(DataChannel(Dtls|DtlsLatency|Datagram|DatagramSignal)?|RelayPath)Benchmark\.|cc\.(IdleWakeUp|Pacer|PacerOnScheduler)Benchmark\.|net\.SwitchablePathBenchmark\.|rtp\.(ExtensionLayout|extension\.HeaderExtensionCodec|rtcp\.RtcpCustom|session\.(ExtensionPoints|FrameTransform|LossRecovery|RtcpCustomFeedback|RtcpCustomReport|CustomCongestionController|RembSendTime))Benchmark\.|payload\.CustomPayloadBenchmark\.|jitter\.(CustomFormatPlayout|PlayoutPolicy)Benchmark\.|sframe\.SFrame(Custom)?Benchmark\.|ice\.PairSelectionBenchmark\.|transport\.CustomIceTransportBenchmark\.' -f 1 -wi 2 -w 1s -i 2 -r 1s -prof com.github.auties00.parley.jmh.ThreadParkProfiler -foe true -rf json -rff jmh-parks.json
           python3 jmh/check-parks.py jmh-parks.json jmh/park-baseline.json
 
       - name: Upload the benchmark report
