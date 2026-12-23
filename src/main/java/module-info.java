@@ -27,10 +27,13 @@
 /// | [com.github.auties00.parley.rtp] | RTP packets |
 /// | [com.github.auties00.parley.transport] | RTP transports: [`SrtpTransport`][com.github.auties00.parley.transport.SrtpTransport], keyed by DTLS-SRTP, SDES or the application's own master keys, [`PlainRtpTransport`][com.github.auties00.parley.transport.PlainRtpTransport], unprotected for `RTP/AVP` peers, [`CustomRtpTransport`][com.github.auties00.parley.transport.CustomRtpTransport], the application's own, and [`MediaTransport`][com.github.auties00.parley.transport.MediaTransport], which ties ICE or a fixed UDP address, the keying and consent freshness together |
 /// | [com.github.auties00.parley.dtls] | DTLS 1.2 and 1.3 transports, certificates and fingerprints |
-/// | [com.github.auties00.parley.ice] | ICE agents, full and lite, with candidate gathering (host, mDNS, server-reflexive, relayed, TCP), trickle, restarts and consent freshness |
+/// | [com.github.auties00.parley.ice] | ICE agents, full and lite, with candidate gathering (host, mDNS, server-reflexive, relayed, TCP), trickle, restarts and consent freshness, pools of peers with credentials of their own, pair selection policies, probes and staged paths, and the application's own ICE transports |
 /// | [com.github.auties00.parley.turn] | The TURN client: allocations, permissions and channels over UDP, TCP and TLS |
 /// | [com.github.auties00.parley.stun] | STUN messages, attributes, long-term and short-term credentials, client transactions |
-/// | [com.github.auties00.parley.net] | The network SPI every socket goes through, and its JDK implementation |
+/// | [com.github.auties00.parley.mdns] | The multicast DNS responder and resolver of `.local` ICE candidates |
+/// | [com.github.auties00.parley.net] | The network SPI every socket goes through and its JDK implementation, the datagram paths layers compose over, the runtime that gives a stack its clocks, threads and scheduler, and path migration |
+/// | [com.github.auties00.parley.framing] | The writer of framed streams: ICE-TCP, TURN over TCP and TLS, and tunnels of the application's own |
+/// | [com.github.auties00.parley.diagnostics] | The logging context and the base JFR event, for code of the application's own that runs inside a stack |
 /// | [com.github.auties00.parley.kernel] | The vectorized byte kernels of the packet paths, for the application's own forward error correction and payload formats |
 ///
 /// # Threading
@@ -43,8 +46,12 @@
 /// the network thread it shares with the media of a BUNDLE group. The one exception is a listener added to a local track
 /// without a factory: a track belongs to no connection, so that listener runs on a virtual thread named
 /// `parley-track-<n>`, and the overload that takes a factory chooses its thread instead. The components used without
-/// a peer connection take their factories from their own builders and configurations. Every call that waits on the network blocks the calling thread and takes a timeout or can be
-/// interrupted, and nothing returns a future.
+/// a peer connection take their factories from their own builders and configurations. A
+/// [com.github.auties00.parley.net.ParleyRuntime] given a [com.github.auties00.parley.net.Scheduler] runs the timers
+/// of ICE agents, DTLS transports, RTP sessions and pacers as tasks on it instead of threads of their own, which a
+/// [com.github.auties00.parley.net.DeterministicScheduler] turns into repeatable simulations, in which a DTLS handshake
+/// still times out on real time as well; the `net` package lists which timers it covers. Every call that waits on the
+/// network blocks the calling thread and takes a timeout or can be interrupted, and nothing returns a future.
 ///
 /// The peer layer delivers its events through blocking [com.github.auties00.parley.event.EventStream]s and through
 /// listeners that run on threads of their own, so both may block. The objects with events are
@@ -164,5 +171,8 @@ module com.github.auties00.parley {
     exports com.github.auties00.parley.turn;
     exports com.github.auties00.parley.stun;
     exports com.github.auties00.parley.net;
+    exports com.github.auties00.parley.framing;
+    exports com.github.auties00.parley.diagnostics;
+    exports com.github.auties00.parley.mdns;
     exports com.github.auties00.parley.kernel;
 }

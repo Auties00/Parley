@@ -418,7 +418,42 @@ public record MediaLeg(IceParameters remoteIce, List<IceCandidate> remoteCandida
 }
 ```
 
+`MediaTransport.builder().buildOver(ice)` runs the same keying over an ICE transport the application set up and establishes with `establishDtlsSrtp(role, fingerprints, timeout)`, `establishSdes(local, remote, timeout)`, `establishKeyed(keying, timeout)` or `establishPlain(timeout)`, each waiting for the ICE transport to connect first: an `IceAgent` it configured itself, such as one that checks a pool of servers that each hand out their own credentials (`addRemoteCandidate(candidate, credentials)`), measures them (`measure(candidates, timeout)`) and chooses among them with a `PairSelectionPolicy`, or a `CustomIceTransport` of its own whose connectivity is established elsewhere. `pairStartDelay(...)` on the agent's builder gives some paths a head start (UDP before TCP), and `setPairFilter(...)` moves it between exclusive alternatives at run time (TCP after a window without UDP, and back).
+
 An `RtpSession` needs no SDP at all. Streams bind by SSRC alone (`ReceiveStreamConfig.bySsrc`, `SendStreamConfig.bySsrc`, with `CollisionPolicy.fixedSsrcs()` for SSRCs that must never change), an `ExtensionLayout` frames the header extension block for peers that use their own profile words or send it on every packet, a `HeaderExtensionRegistry` decodes extensions Parley does not define, a `SendTimeStamper` writes an element as each packet leaves, and a raw stream carries data without a media clock. The session runs over any `RtpTransport`, an application's own `CustomRtpTransport` included, such as RTP tunnelled through a relay or a data channel.
+
+Without SDP the layers compose by hand, each over the one below, and a `TransportAssembly` gives such a stack one `ParleyRuntime`, one folded state, its layers' statistics and a top-down close. It adds nothing the layers cannot do on their own. A relay reached at a fixed address, with keys from your signaling and no ICE:
+
+```java
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.rtp.session.RtpSession;
+import com.github.auties00.parley.transport.SrtpKeying;
+import com.github.auties00.parley.transport.SrtpMasterKey;
+import com.github.auties00.parley.transport.SrtpOptions;
+import com.github.auties00.parley.transport.TransportAssembly;
+
+import java.net.InetSocketAddress;
+
+// The relay's address and the keys of each direction, as your signaling handed them out
+public record RelayLeg(InetSocketAddress relay, SrtpMasterKey local, SrtpMasterKey remote) {
+    public TransportAssembly open() throws Exception {
+        var assembly = TransportAssembly.create(ParleyRuntime.defaults(), state -> System.out.println(state));
+        try {
+            var path = assembly.udp(new InetSocketAddress(0), true);   // latches onto the relay's real source
+            path.connect(relay);
+            var srtp = assembly.srtpKeyed(path, SrtpKeying.directional(local, remote), SrtpOptions.DEFAULT);
+            srtp.setAuthenticatedObserver(arrivalNanos -> path.confirmSource());
+            assembly.rtpSession(RtpSession.builder(srtp).cname("relay-leg"));
+            return assembly;                    // close() closes the session, SRTP and the socket, in that order
+        } catch (Exception failure) {
+            assembly.close();
+            throw failure;
+        }
+    }
+}
+```
+
+The same pieces cover ICE and DTLS without SRTP carrying a data channel's datagram view, a `DatagramDemux` splitting it, keyed SRTP on one route and an RTP session over it; `TransportAssembly`'s documentation shows that stack. The same `MediaTransport.builder().buildOver(path)` runs a media transport over any other datagram path you opened, which is ready at once, and a `SwitchableDatagramTransport` under the layers lets `PathMigration.move(...)` take them to another path make-before-break, for a handover to another network or a failover to another server: the new path comes up, sends switch to it at once, and the old one keeps delivering for a grace period before it closes. A peer connection takes per-layer customizers instead, through its configuration: `iceAgentCustomizer`, `dtlsConfigCustomizer`, `rtpTransportFactory`, `packetClassifier`, `payloadFormats` and `congestionControllerFactory`.
 
 A running call is retuned in place, from any thread and while packets flow, as a deployment whose server pushes new settings mid-call needs: `reconfigure(...)` on an `RtpSendStream` (retransmission policy, RED redundancy and selector, FEC protection), an `RtpReceiveStream` (reorder delay, NACK policy, key frame escalation), an `AudioPlayoutBuffer` (delay bounds, preferred delay, packet limit, redundancy lookahead) and a `CongestionController` (bitrate bounds, pacing factor, queue limits), and `reconfigureRtcp(...)` on an `RtpSession` (report interval and grouping). Each change is atomic and rejects a setting fixed at creation. An `AudioPlayoutBuffer` takes its delay estimate from a `PlayoutDelayPolicy`, the buffer's own adaptive one by default or an application's `CustomPlayoutDelayPolicy`, and with a `FecLookahead` hands a lost frame out together with the next frame when that frame carries it as in-band redundancy, such as Opus LBRR, for the application's decoder to rebuild.
 
@@ -432,11 +467,11 @@ Parley runs on virtual threads by default, and the event streams and listeners o
 ### Threading
 
 - Parley starts its threads through the `ThreadFactory` of the configuration, virtual threads named `parley-<n>` by default: `Configuration.builder().threadFactory(factory)`. Socket readers come from the factory of the `NetworkStack`. A `LocalTrack` belongs to no connection, so its listeners run on virtual threads of their own unless `addListener(listener, threadFactory)` or `addListener(listener, runtime)` names where they come from.
-- A stack composed from the lower layers shares one `ParleyRuntime`: a monotonic clock, a wall clock, a thread factory for each `ParleyThreadRole` (`READER`, `PACER`, `TIMER`, `DISPATCHER`, `WRITER`, `LISTENER`, `SHORT_LIVED`) and optionally a `NetworkStack`. Each layer takes it through `runtime(...)` on its builder, `withRuntime(...)` on its configuration or `start(runtime)` on a feedback generator; a clock, factory or stack set on the layer itself wins over the runtime. Giving `READER` (and `PACER` where it measures better) high-priority platform threads, and every other role virtual threads, keeps the receive path off a busy carrier pool on a small host. The documentation of the `net` package lists the threads each layer starts in each role.
+- A stack composed from the lower layers shares one `ParleyRuntime`: a monotonic clock, a wall clock, a thread factory for each `ParleyThreadRole` (`READER`, `PACER`, `TIMER`, `DISPATCHER`, `WRITER`, `LISTENER`, `SHORT_LIVED`) and optionally a `NetworkStack` and a `Scheduler`. With a scheduler, ICE agents, DTLS transports, RTP sessions and pacers run their timers as tasks on it instead of threads of their own: `Scheduler.ofThread(factory)` shares one timer thread among them, and `Scheduler.deterministic()` moves time only when a test or simulation advances it, which makes their timers repeatable (a DTLS handshake still times out on real time as well, so a simulation that stands still for longer than the handshake timeout fails it). The SCTP association keeps the `sctp` library's own timer thread on the runtime's clock. Each layer takes it through `runtime(...)` on its builder, `withRuntime(...)` on its configuration or `start(runtime)` on a feedback generator; a clock, factory or stack set on the layer itself wins over the runtime. Giving `READER` (and `PACER` where it measures better) high-priority platform threads, and every other role virtual threads, keeps the receive path off a busy carrier pool on a small host. The documentation of the `net` package lists the threads each layer starts in each role.
 - The event streams and listeners of the peer layer (`PeerConnection`, `LocalTrack`, `RemoteTrack`, `DtmfSender`, `DataChannel`, `PeerIceTransport`, `PeerDtlsTransport` and `PeerSctpTransport`) run on threads of their own, so they may block. Each source offers `events()`, a closeable `EventStream` for one reader, and `addListener`, which returns a `Subscription`.
 - A stream or listener holds at most 1,024 undelivered events and drops the oldest past that, counted by `dropped()`, except a `RemoteDataChannel` event of an open channel, which is kept.
 - While every stream and listener of a connection holds 256 such events (`SctpTransport.MAX_PENDING_INCOMING_CHANNELS`), the connection accepts no more of the peer's channels: up to 256 more wait in the association, and later ones are refused by resetting their streams.
-- The event listeners given to the builders of an `IceAgent` and a `MediaTransport` run serially on a dispatcher thread and may block as well.
+- The event listeners given to the builders of an `IceAgent` and a `MediaTransport` run serially on a dispatcher thread and may block as well, as do those added to an `IceAgent` with `addEventListener`.
 - Every other callback of the lower layers runs on a network, timer or sending thread, or with a lock held, and must return quickly:
   - the listeners of an `RtpSession`, its raw routes (`routeRaw`) and the packet receiver of an `RtpReceiveStream`
   - a `SendTimeStamper`, called under the session's send lock as each packet leaves, and a `HeaderExtensionCodec`
@@ -450,9 +485,13 @@ Parley runs on virtual threads by default, and the event streams and listeners o
   - the receiver of a `DataChannelDatagramTransport`, its buffered amount listener and its `CongestionSignal`
   - a `CustomCongestionController`, told of every sent packet on the sending thread and of feedback on the reader or timer thread, the `CongestionControllerFactory` that creates it, called while the session is built, a `RembGenerator`'s sink and estimate listener, and its `CustomSendTimeSource`, called on the reader thread for every packet carrying its element
   - the unmatched receiver of a `DatagramDemux` and the receivers of its routes
+  - the receiver of a `UdpPath` and of a `SwitchableDatagramTransport`, which takes the datagrams of every path it switches between one at a time, the `PacketArrivalSink` an RTP session reports each arrival to, and the accounting a `TurnAllocation` relays a datagram with, told on the stream writer's thread
+  - the listener a `TransportAssembly` is created with, called on the thread of the layer whose change moved the folded state, the customizers of a peer connection's `Configuration`, called as it creates each transport, and its `RtpTransportFactory`, called on the thread that completed the handshake
+  - every task of a `Scheduler`: the timers of all the layers sharing it wait behind one that blocks, a `Pacer` on a scheduler included, which sends what it holds back on the scheduler's thread
   - the other receiver of an `SrtpTransport`
   - the `SrtpKeyResolver` of a per-source keying, called on the receiving thread while the transport admits a new source or asks again for one a rekey left unkeyed, and on the rekeying thread with every lock of the transport held, and the `SrtpPacketHook` and index listener of `SrtpOptions`, called for every packet on the thread that protects or receives it
   - the `StunPacketReceiver` and the `IceCheckCustomizer` of an `IceAgent`, the second called with the agent's lock held, and the `StunAttributeCodec`s of a `StunDialect`, called by whichever thread decodes or encodes
+  - the `PairSelectionPolicy` of an `IceAgent`, the predicates of its start delays and its pair filter, called with the agent's lock held at the rate of checks and as pairs form, never per packet
   - the `RtcpPacketDecoder`s of an `RtcpCodecRegistry`, called by whichever thread parses, and the `RtcpReportContributor`s and the `RtcpIntervalPolicy` of an `RtpSession`, called on its timer thread or a thread sending its feedback, mostly with the session's lock held
   - the encoders and decoders of a `FecScheme`, an encoder with the session's lock held as it takes each packet and under the stream's frame lock as it flushes, a decoder on the reader thread with the session's lock held, and the `RedundancySelector` each stream creates from its `RedConfig`'s factory, called with the session's lock held as packets are built and receiver reports arrive
 - An SCTP association starts no reader thread: it processes each packet, and hands each message to its data channel, on the thread the DTLS transport received the packet on. A channel's datagram view calls its receiver on that thread too.
@@ -540,6 +579,7 @@ Every option is a method of `Configuration.builder()`.
 - **Security:** `certificates` (one generated ECDSA P-256 certificate per connection), `dtlsVersions` (1.2 and 1.3), `srtpProfiles` (AES-GCM 128 and 256, then AES-CM with HMAC-SHA1 80 and 32)
 - **Media:** `codecs`, `headerExtensions`, `remoteTrackMode` (`JITTER_BUFFERED`), `bitrates`, `bundlePolicy` (`BALANCED`), `rtcpMuxPolicy` (`REQUIRE`)
 - **Runtime:** `threadFactory`, `networkStack`, `clock`, `handshakeTimeout` (30 seconds), `dataChannels` (an `SctpConfig`)
+- **Layers:** `iceAgentCustomizer` and `dtlsConfigCustomizer` (settings the configuration does not carry, such as ICE timers, nomination and consent, or DTLS cipher suites and extensions), `rtpTransportFactory` (`SrtpTransport.dtlsSrtp`), `packetClassifier` (RFC 7983), `payloadFormats` (none beyond the built-in ones), `congestionControllerFactory` (Google Congestion Control)
 
 </details>
 
@@ -705,10 +745,12 @@ The suite holds unit tests, RFC test vectors, DTLS 1.2 and 1.3 handshakes agains
 
 - the suite on Linux (x64 and arm64), Windows and macOS, and once more on the scalar byte kernels on Linux
 - browser interop scenarios (calls in both directions, simulcast, TURN, ICE-TCP, mDNS, restarts, data channels, DTMF) against the pinned Chrome for Testing 158.0.8127.36 and Firefox 160.0.1; the [nightly workflow][nightly] repeats them against the current browser releases
-- the same scenarios against Safari, in a job that does not gate a change
+- the same scenarios against Safari, and the codec interop tests against FFmpeg and OpenH264, in jobs that do not gate a change
 - the JMH benchmarks with short iterations, failing when the allocation per operation or the thread parks per data channel message exceed their recorded baselines
 
 To run the interop scenarios locally, name the browser: `PARLEY_CHROME=/path/to/chrome mvn test -Dgroups=chrome` or `PARLEY_FIREFOX=/path/to/firefox mvn test -Dgroups=firefox`.
+
+The codec interop tests check the VP8, VP9, AV1 and H.264 payload formats against programs written independently of Parley, and stay out of the default run. FFmpeg encodes each stream and sends it through its own RTP muxer, and Parley's receive path must rebuild every frame exactly and decode to FFmpeg's pictures. Parley's packetizer then feeds FFmpeg's RTP demuxer, which must decode the same pictures. An H.264 stream with a requested IDR and a bitrate ramp goes through Parley's RFC 6184 packetizer, and is reassembled both by Parley and by an independent depacketizer. OpenH264's `h264dec` and FFmpeg must decode both results to the encoder's pictures. Run them with `mvn test -Pinterop`, adding `-Dtest=...` to pick some. Point at the programs with `PARLEY_TEST_FFMPEG` and `PARLEY_TEST_H264DEC` (or `-Dparley.test.ffmpeg` and `-Dparley.test.h264dec`), or put `ffmpeg` and `h264dec` on the `PATH`. A test whose program, encoder or payload format is missing skips itself, and AV1 needs FFmpeg 8.0 or later. FFmpeg's VP9 depacketizer reads the payload descriptor of the 2015 draft, so the tests send it RFC 9628's non-flexible mode.
 
 </details>
 
