@@ -7,7 +7,7 @@ import com.github.auties00.parley.datachannel.DataChannelState;
 import com.github.auties00.parley.datachannel.SctpTransport;
 import com.github.auties00.parley.datachannel.SctpTransportState;
 import com.github.auties00.parley.diagnostics.ContextLogger;
-import com.github.auties00.parley.diagnostics.Diagnostics;
+import com.github.auties00.parley.jfr.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.dtls.DtlsState;
 import com.github.auties00.parley.event.EventSource;
@@ -129,6 +129,10 @@ import java.util.stream.Collectors;
 public final class PeerConnection implements AutoCloseable {
     private static final System.Logger LOGGER = ContextLogger.of(PeerConnection.class);
 
+    /// The source of the identifiers of the connections the process creates, which name them in the logs and the
+    /// JFR events: `pc-1` for the first.
+    private static final AtomicLong CONNECTIONS = new AtomicLong();
+
     /// The diagnostic context of the connection: bound on every thread the connection starts and in every
     /// operation that changes it, so the transports created under it carry the connection's identifier.
     private final LogContext logContext;
@@ -229,7 +233,7 @@ public final class PeerConnection implements AutoCloseable {
     /// {@return a connection whose transports `backendFactory` creates, for tests that exercise the signaling alone}
     static PeerConnection create(Configuration configuration, PeerBackend.Factory backendFactory) {
         Objects.requireNonNull(backendFactory);
-        var context = LogContext.EMPTY.withConnection(LogContext.nextConnectionId());
+        var context = LogContext.EMPTY.withConnection("pc-" + CONNECTIONS.incrementAndGet());
         return context.call(() -> new PeerConnection(configuration, backendFactory, context));
     }
 
@@ -736,6 +740,11 @@ public final class PeerConnection implements AutoCloseable {
                         || current.threadFactory() != newConfiguration.threadFactory()
                         || current.clock() != newConfiguration.clock()
                         || current.congestionControllerFactory() != newConfiguration.congestionControllerFactory()
+                        || current.iceAgentCustomizer() != newConfiguration.iceAgentCustomizer()
+                        || current.dtlsConfigCustomizer() != newConfiguration.dtlsConfigCustomizer()
+                        || current.rtpTransportFactory() != newConfiguration.rtpTransportFactory()
+                        || !current.packetClassifier().equals(newConfiguration.packetClassifier())
+                        || !current.payloadFormats().equals(newConfiguration.payloadFormats())
                         || current.tcpCandidates() != newConfiguration.tcpCandidates()
                         || current.loopbackCandidates() != newConfiguration.loopbackCandidates()
                         || current.addressFilter() != newConfiguration.addressFilter()

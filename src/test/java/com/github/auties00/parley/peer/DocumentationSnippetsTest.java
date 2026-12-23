@@ -12,7 +12,16 @@ import com.github.auties00.parley.rtp.extension.HeaderExtensionMap;
 import com.github.auties00.parley.rtp.rtcp.RtcpPacket;
 import com.github.auties00.parley.rtp.session.RtpSession;
 import com.github.auties00.parley.transport.RtpTransport;
+import com.github.auties00.parley.transport.SrtpKeying;
+import com.github.auties00.parley.transport.SrtpMasterKey;
+import com.github.auties00.parley.transport.SrtpOptions;
 import com.github.auties00.parley.transport.SrtpTransport;
+import com.github.auties00.parley.transport.TransportAssembly;
+import com.github.auties00.parley.dtls.DtlsCertificate;
+import com.github.auties00.parley.dtls.DtlsConfig;
+import com.github.auties00.parley.ice.IceAgent;
+import com.github.auties00.parley.net.ParleyRuntime;
+import com.github.auties00.parley.net.Scheduler;
 import com.github.auties00.parley.dtls.DtlsFingerprint;
 import com.github.auties00.parley.dtls.DtlsRole;
 import com.github.auties00.parley.dtls.DtlsTransport;
@@ -26,6 +35,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -56,7 +66,9 @@ class DocumentationSnippetsTest {
             "payload/PayloadFormat.java, payload-format",
             "rtp/session/RtpSession.java, rtp-session",
             "transport/SrtpTransport.java, srtp-transport",
-            "peer/LocalForwardedTrack.java, forwarded-track"
+            "peer/LocalForwardedTrack.java, forwarded-track",
+            "transport/TransportAssembly.java, transport-assembly",
+            "net/Scheduler.java, shared-scheduler"
     })
     @DisplayName("repeats each snippet in a region that compiles")
     void matches(String source, String region) throws IOException {
@@ -232,6 +244,36 @@ class DocumentationSnippetsTest {
                     forwarded.write(packet);
                 }
             }
+        }
+        // @end
+    }
+
+    static void log(TransportAssembly.State state) {
+    }
+
+    static void transportAssembly(ParleyRuntime runtime, InetSocketAddress relayAddress, SrtpMasterKey masterKey)
+            throws IOException {
+        // @start region=transport-assembly
+        try (var assembly = TransportAssembly.create(runtime, state -> log(state))) {
+            var path = assembly.udp(new InetSocketAddress(0), true);
+            path.connect(relayAddress);
+            var srtp = assembly.srtpKeyed(path, SrtpKeying.symmetric(masterKey), SrtpOptions.DEFAULT);
+            srtp.setAuthenticatedObserver(arrivalNanos -> path.confirmSource());
+            var session = assembly.rtpSession(RtpSession.builder(srtp));
+            // ... send and receive media; closing the assembly closes the session, SRTP and the socket, in that order
+        }
+        // @end
+    }
+
+    static void sharedScheduler(DtlsCertificate certificate) {
+        // @start region=shared-scheduler
+        try (var timers = Scheduler.ofThread(Thread.ofPlatform().daemon(true).factory())) {
+            var runtime = ParleyRuntime.builder()
+                    .scheduler(timers)
+                    .build();
+            var agent = IceAgent.builder().runtime(runtime).build();
+            var dtls = DtlsTransport.over(agent, DtlsConfig.of(certificate).withRuntime(runtime));
+            // the agent's checks and the DTLS retransmissions now share the timers' thread
         }
         // @end
     }

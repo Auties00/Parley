@@ -4,6 +4,7 @@ import com.github.auties00.parley.media.Codec;
 import com.github.auties00.parley.media.MediaKind;
 import com.github.auties00.parley.payload.GenericFormat;
 import com.github.auties00.parley.payload.PayloadFormat;
+import com.github.auties00.parley.payload.PayloadFormatRegistry;
 import com.github.auties00.parley.rtp.RtpPacket;
 
 import java.net.URI;
@@ -40,6 +41,8 @@ final class ForwardedPacketResolver {
     private final List<Negotiated.CodecEntry> codecs;
     /// The media kind of the section.
     private final MediaKind kind;
+    /// The payload formats that take precedence over the built-in ones.
+    private final PayloadFormatRegistry formats;
     /// The negotiated extension ids of the section.
     private final Map<Integer, URI> negotiated;
     /// The source codec of the last resolution by source codec, compared by identity, or `null` before the first.
@@ -73,6 +76,19 @@ final class ForwardedPacketResolver {
     /// @spec https://www.rfc-editor.org/rfc/rfc4733.html RFC 4733: RTP Payload for DTMF Digits, Telephony Tones, and Telephony Signals
     ForwardedPacketResolver(List<Negotiated.CodecEntry> codecs, List<Negotiated.CodecEntry> telephoneEvents,
                             MediaKind kind, Map<Integer, URI> negotiated) {
+        this(codecs, telephoneEvents, kind, negotiated, PayloadFormatRegistry.empty());
+    }
+
+    /// Creates the resolver of a section whose codecs resolve their payload formats through `formats` first.
+    ///
+    /// @param codecs          the negotiated codecs, in order
+    /// @param telephoneEvents the negotiated telephone-event entries
+    /// @param kind            the media kind
+    /// @param negotiated      the negotiated extension ids
+    /// @param formats         the payload formats that take precedence over the built-in ones
+    ForwardedPacketResolver(List<Negotiated.CodecEntry> codecs, List<Negotiated.CodecEntry> telephoneEvents,
+                            MediaKind kind, Map<Integer, URI> negotiated, PayloadFormatRegistry formats) {
+        this.formats = Objects.requireNonNull(formats);
         var entries = new ArrayList<Negotiated.CodecEntry>(codecs.size() + telephoneEvents.size());
         entries.addAll(codecs);
         entries.addAll(telephoneEvents);
@@ -128,7 +144,7 @@ final class ForwardedPacketResolver {
         if (entry != formatEntry) {
             formatEntry = entry;
             try {
-                var format = PayloadFormat.of(entry.codec());
+                var format = PayloadFormat.of(entry.codec(), formats);
                 lastFormat = format.signalsKeyFrames() ? format : null;
             } catch (IllegalArgumentException exception) {
                 lastFormat = null;

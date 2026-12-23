@@ -1,7 +1,7 @@
 package com.github.auties00.parley.peer;
 
-import com.github.auties00.parley.bytes.OwnedPacketReceiver;
-import com.github.auties00.parley.bytes.PacketArrivalSink;
+import com.github.auties00.parley.net.OwnedPacketReceiver;
+import com.github.auties00.parley.net.PacketArrivalSink;
 import com.github.auties00.parley.cc.AllocationKey;
 import com.github.auties00.parley.cc.BitrateAllocator;
 import com.github.auties00.parley.cc.CongestionConfig;
@@ -105,7 +105,9 @@ import com.github.auties00.parley.rtp.session.SsrcChange;
 import com.github.auties00.parley.rtp.session.TransportFeedbackObserver;
 import com.github.auties00.parley.sdp.SdpAttribute;
 import com.github.auties00.parley.stats.RtcStats;
+import com.github.auties00.parley.threads.ContextThreads;
 import com.github.auties00.parley.timeout.Timeouts;
+import com.github.auties00.parley.transport.RtpTransport;
 import com.github.auties00.parley.transport.SrtpOptions;
 import com.github.auties00.parley.transport.SrtpTransport;
 
@@ -366,7 +368,7 @@ final class TransportBackend implements PeerBackend {
         volatile DtlsTransport retiredDtls;
         /// The SRTP transport over the DTLS transport, created once the handshake keyed it with the negotiated
         /// options; `null` before.
-        volatile SrtpTransport srtp;
+        volatile RtpTransport srtp;
         /// The application's view of the DTLS and ICE transports.
         final PeerDtlsTransportView view;
         /// The remote parameters the current DTLS handshake was started with, or `null` before the first one;
@@ -874,7 +876,7 @@ final class TransportBackend implements PeerBackend {
     private IceAgent iceAgent(IceParameters parameters, int poolSize, Consumer<IceEvent> eventListener) {
         var builder = IceAgent.builder();
         configuration.networkPollInterval().ifPresent(builder::networkPollInterval);
-        return builder
+        builder
                 .networkStack(networkStack)
                 .clock(configuration.clock())
                 .iceServers(configuration.iceServers())
@@ -892,6 +894,10 @@ final class TransportBackend implements PeerBackend {
                 .announcedAddresses(configuration.announcedAddresses())
                 .udpMuxes(configuration.udpMuxes())
                 .tcpMuxes(configuration.tcpMuxes())
+                .classifier(configuration.packetClassifier());
+        configuration.iceAgentCustomizer().accept(builder);
+        return builder
+                .candidatePoolSize(poolSize)
                 .localParameters(parameters)
                 .eventListener(eventListener)
                 .build();
@@ -923,12 +929,16 @@ final class TransportBackend implements PeerBackend {
         } else {
             agent = iceAgent(parameters, 0, eventListener);
         }
-        var dtls = DtlsTransport.over(agent, DtlsConfig.of(certificates.getFirst())
-                .withCertificates(certificates)
-                .withSrtpProfiles(configuration.srtpProfiles())
-                .withVersions(configuration.dtlsVersions())
-                .withClock(configuration.clock())
-                .withThreadFactory(configuration.threadFactory()));
+        var dtlsConfig = Objects.requireNonNull(configuration.dtlsConfigCustomizer().apply(
+                DtlsConfig.of(certificates.getFirst())
+                        .withCertificates(certificates)
+                        .withSrtpProfiles(configuration.srtpProfiles())
+                        .withVersions(configuration.dtlsVersions())
+                        .withClock(configuration.clock())
+                        .withThreadFactory(configuration.threadFactory())
+                        .withClassifier(configuration.packetClassifier())),
+                "the DTLS configuration customizer returned null");
+        var dtls = DtlsTransport.over(agent, dtlsConfig.withCertificates(certificates));
         iceView[0] = new PeerIceTransportView(agent, configuration.threadFactory());
         if (pooled != null) {
             pooled.listener().bind(eventListener);
@@ -1465,7 +1475,8 @@ final class TransportBackend implements PeerBackend {
         runtime.wiring.lock();
         try {
             if (runtime.connector == null && !runtime.closed && !closed) {
-                thread = runtime.context.newThread(configuration.threadFactory(), () -> connect(runtime));
+                thread = ContextThreads.newThread(runtime.context, configuration.threadFactory(),
+                        () -> connect(runtime));
                 runtime.connector = thread;
                 retrying = runtime.connectAbandoned;
                 runtime.connectAbandoned = false;
@@ -1773,7 +1784,7 @@ final class TransportBackend implements PeerBackend {
     /// must not be lost.
     private void notifyListener(TransportRuntime runtime, Runnable notification) {
         try {
-            runtime.context.start(configuration.threadFactory(), notification);
+            ContextThreads.start(runtime.context, configuration.threadFactory(), notification);
         } catch (IllegalStateException refused) {
             runtime.context.run(notification);
         }
@@ -1850,7 +1861,8 @@ final class TransportBackend implements PeerBackend {
                 if (dtls.state() == com.github.auties00.parley.dtls.DtlsState.CONNECTED
                         && dtls.srtpProfile().isPresent()) {
                     var cryptex = !media.isEmpty() && media.stream().allMatch(Negotiated.Media::cryptex);
-                    runtime.srtp = SrtpTransport.dtlsSrtp(dtls, SrtpOptions.DEFAULT.withCryptex(cryptex));
+                    runtime.srtp = Objects.requireNonNull(configuration.rtpTransportFactory().create(dtls,
+                            SrtpOptions.DEFAULT.withCryptex(cryptex)), "the RTP transport factory returned null");
                     runtime.keyed = true;
                 }
                 runtime.dtlsConnected = true;
@@ -1948,8 +1960,8 @@ final class TransportBackend implements PeerBackend {
             }
             var path = dataPath;
             // Created before anything is recorded, so a refused thread leaves the association to a later attempt
-            var thread = runtime.context.newThread(configuration.threadFactory(), () -> runSctp(runtime,
-                    association, data.get(), role));
+            var thread = ContextThreads.newThread(runtime.context, configuration.threadFactory(),
+                    () -> runSctp(runtime, association, data.get(), role));
             // Attached under the lock, so a DTLS restart detaching the path afterwards is never undone
             path.attach(runtime.dtls.applicationData());
             startedAssociation = association;
@@ -2723,7 +2735,7 @@ final class TransportBackend implements PeerBackend {
             if (dependencyDescriptor && codec.name().equalsIgnoreCase("AV1")) {
                 config = config.withDependencyDescriptor(true);
             }
-            return PayloadFormat.of(withoutSenderProperties(codec)).packetizer(config);
+            return PayloadFormat.of(withoutSenderProperties(codec), configuration.payloadFormats()).packetizer(config);
         }
 
         /// {@return `codec` without its `sprop-` format parameters, or `codec` itself when it has none}
@@ -2889,7 +2901,7 @@ final class TransportBackend implements PeerBackend {
             this.rid = rid;
             this.stream = stream;
             this.resolver = new ForwardedPacketResolver(media.codecs(), media.telephoneEvents(), media.kind(),
-                    media.extensions());
+                    media.extensions(), configuration.payloadFormats());
         }
 
         /// Moves the forwarder onto the stream that continues its own under a renegotiated section, keeping the source
@@ -2905,7 +2917,7 @@ final class TransportBackend implements PeerBackend {
                 resumedAfter = rejoin ? newest : -1;
             }
             this.resolver = new ForwardedPacketResolver(media.codecs(), media.telephoneEvents(), media.kind(),
-                    media.extensions());
+                    media.extensions(), configuration.payloadFormats());
         }
 
         /// Asks the track for a key frame of the layer; every packet held back for a switch point asks, and the
@@ -3269,9 +3281,9 @@ final class TransportBackend implements PeerBackend {
                     eventRates);
             if (playouts == null) {
                 playouts = new AudioPlayouts(audioCodecs, codec.payloadType(), jitterTarget,
-                        audioCodec -> layerContext.call(() -> AudioPlayoutBuffer.create(PayloadFormat.of(audioCodec),
+                        audioCodec -> layerContext.call(() -> AudioPlayoutBuffer.create(PayloadFormat.of(audioCodec, configuration.payloadFormats()),
                                 playoutConfig)),
-                        loop -> layerContext.newThread(configuration.threadFactory(), loop).start(),
+                        loop -> ContextThreads.start(layerContext, configuration.threadFactory(), loop),
                         buffer -> syncGroup.ifPresent(id -> joinSyncGroup(syncGroups, id, group -> group.add(buffer))),
                         receiver::deliverPlayout, () -> !closed && !track.isEnded(), eventRates, track::deliverTone,
                         clock);
@@ -3305,7 +3317,7 @@ final class TransportBackend implements PeerBackend {
         videoCodecs.put(codec.payloadType(), codec.codec());
         var retargeted = reused == null ? null : retargetAssemblers(reused, videoCodecs, codec.payloadType());
         var assemblers = retargeted != null ? retargeted : new VideoAssemblers(videoCodecs, codec.payloadType(), videoCodec -> {
-            var assembler = layerContext.call(() -> VideoFrameAssembler.create(PayloadFormat.of(videoCodec),
+            var assembler = layerContext.call(() -> VideoFrameAssembler.create(PayloadFormat.of(videoCodec, configuration.payloadFormats()),
                     VideoAssemblerConfig.defaults()
                             .withClock(clock)
                             .withRetransmissions(false)
@@ -3339,7 +3351,7 @@ final class TransportBackend implements PeerBackend {
                 }
             }));
             return assembler;
-        }, loop -> layerContext.newThread(configuration.threadFactory(), loop).start(),
+        }, loop -> ContextThreads.start(layerContext, configuration.threadFactory(), loop),
                 assembler -> syncGroup.ifPresent(id -> joinSyncGroup(syncGroups, id, group -> group.add(assembler))),
                 receiver::deliverFrame, () -> !closed && !track.isEnded());
         jitterTarget.ifPresent(target -> assemblers.setJitterBufferTarget(Optional.of(target)));

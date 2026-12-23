@@ -14,7 +14,7 @@ import com.github.auties00.parley.ice.IceCandidate;
 import com.github.auties00.parley.ice.IceCandidateType;
 import com.github.auties00.parley.ice.IceProtocol;
 import com.github.auties00.parley.ice.IceRole;
-import com.github.auties00.parley.ice.IceTransport;
+import com.github.auties00.parley.ice.IceAgent;
 import com.github.auties00.parley.ice.IceTransportState;
 import com.github.auties00.parley.jitter.AudioPlayoutStatistics;
 import com.github.auties00.parley.jitter.VideoAssemblerStatistics;
@@ -249,7 +249,7 @@ final class StatsMapper {
     ///                             negotiated on the transport
     /// @param ccfbMessagesReceived the RFC 8888 feedback messages received, or an empty optional when that feedback is
     ///                             not negotiated on the transport
-    record TransportView(String id, IceTransport ice, DtlsTransport dtls, Optional<CongestionController> congestion,
+    record TransportView(String id, IceAgent ice, DtlsTransport dtls, Optional<CongestionController> congestion,
                          Optional<RembGenerator> remb, Map<String, URI> servers, OptionalLong ccfbMessagesSent,
                          OptionalLong ccfbMessagesReceived) {
     }

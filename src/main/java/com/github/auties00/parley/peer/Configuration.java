@@ -4,6 +4,7 @@ import com.github.auties00.parley.cc.CongestionConfig;
 import com.github.auties00.parley.cc.CongestionControllerFactory;
 import com.github.auties00.parley.datachannel.SctpConfig;
 import com.github.auties00.parley.dtls.DtlsCertificate;
+import com.github.auties00.parley.dtls.DtlsConfig;
 import com.github.auties00.parley.dtls.DtlsVersion;
 import com.github.auties00.parley.dtls.SrtpProfile;
 import com.github.auties00.parley.ice.HostCandidatePolicy;
@@ -18,7 +19,11 @@ import com.github.auties00.parley.media.MediaKind;
 import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.NetworkInterfaceAddress;
 import com.github.auties00.parley.net.NetworkStack;
+import com.github.auties00.parley.net.PacketClassifier;
 import com.github.auties00.parley.net.PortRange;
+import com.github.auties00.parley.payload.PayloadFormatRegistry;
+import com.github.auties00.parley.transport.RtpTransportFactory;
+import com.github.auties00.parley.transport.SrtpTransport;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -30,7 +35,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ThreadFactory;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 
 /// The configuration of a [PeerConnection], the W3C `RTCConfiguration` with Parley's own settings.
 ///
@@ -132,6 +139,19 @@ import java.util.function.Predicate;
 /// @param congestionControllerFactory the factory of the congestion controller of each transport's RTP session,
 ///                             called with the configuration's bitrates, clock and thread factory and the listeners
 ///                             the connection allocates its senders' bitrates and handles a pacer failure with
+/// @param iceAgentCustomizer   called with the builder of every ICE agent the connection creates, after the
+///                             configuration's settings and before the connection's own (its credentials, candidate
+///                             pool and event listener), which it cannot change; it sets what the configuration
+///                             does not carry, such as timers, nomination, consent or a STUN dialect
+/// @param dtlsConfigCustomizer applied to the configuration of every DTLS transport the connection creates, after the
+///                             configuration's settings; the connection then puts its certificates back, since they
+///                             are the fingerprints its descriptions signal
+/// @param rtpTransportFactory  creates the RTP transport of each transport once its DTLS handshake negotiated an SRTP
+///                             profile; [RtpTransportFactory#dtlsSrtp()] by default
+/// @param packetClassifier     how the ICE agent and the DTLS transport of each transport tell the protocols sharing
+///                             their path apart by the first byte; [PacketClassifier#RFC7983] by default
+/// @param payloadFormats       the payload formats that take precedence over the built-in ones for the codecs of every
+///                             sender, receiver and forwarded stream; empty by default
 /// @spec https://www.w3.org/TR/webrtc/ WebRTC: Real-Time Communication in Browsers
 /// @spec https://www.rfc-editor.org/rfc/rfc5764.html RFC 5764: Datagram Transport Layer Security (DTLS) Extension to Establish Keys for the Secure Real-time Transport Protocol (SRTP)
 public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTransportPolicy,
@@ -148,7 +168,10 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
                             boolean virtualInterfaceCandidates, int maxCandidatePairs,
                             Optional<Duration> networkPollInterval, Optional<PortRange> portRange,
                             Map<InetAddress, InetAddress> announcedAddresses, List<IceUdpMux> udpMuxes,
-                            List<IceTcpMux> tcpMuxes, CongestionControllerFactory congestionControllerFactory) {
+                            List<IceTcpMux> tcpMuxes, CongestionControllerFactory congestionControllerFactory,
+                            Consumer<? super IceAgent.Builder> iceAgentCustomizer,
+                            UnaryOperator<DtlsConfig> dtlsConfigCustomizer, RtpTransportFactory rtpTransportFactory,
+                            PacketClassifier packetClassifier, PayloadFormatRegistry payloadFormats) {
     /// Creates a configuration, copying its collections.
     ///
     /// A certificate that has expired is accepted here: [PeerConnection#create(Configuration)] refuses it, as W3C
@@ -203,6 +226,11 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
         udpMuxes = List.copyOf(udpMuxes);
         tcpMuxes = List.copyOf(tcpMuxes);
         Objects.requireNonNull(congestionControllerFactory, "congestionControllerFactory cannot be null");
+        Objects.requireNonNull(iceAgentCustomizer, "iceAgentCustomizer cannot be null");
+        Objects.requireNonNull(dtlsConfigCustomizer, "dtlsConfigCustomizer cannot be null");
+        Objects.requireNonNull(rtpTransportFactory, "rtpTransportFactory cannot be null");
+        Objects.requireNonNull(packetClassifier, "packetClassifier cannot be null");
+        Objects.requireNonNull(payloadFormats, "payloadFormats cannot be null");
         if (maxCandidatePairs < 1) {
             throw new IllegalArgumentException("maxCandidatePairs must be positive");
         }
@@ -292,6 +320,11 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
         builder.udpMuxes = udpMuxes;
         builder.tcpMuxes = tcpMuxes;
         builder.congestionControllerFactory = congestionControllerFactory;
+        builder.iceAgentCustomizer = iceAgentCustomizer;
+        builder.dtlsConfigCustomizer = dtlsConfigCustomizer;
+        builder.rtpTransportFactory = rtpTransportFactory;
+        builder.packetClassifier = packetClassifier;
+        builder.payloadFormats = payloadFormats;
         return builder;
     }
 
@@ -365,6 +398,23 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
         private List<IceTcpMux> tcpMuxes = List.of();
         /// The factory of each transport's congestion controller.
         private CongestionControllerFactory congestionControllerFactory = CongestionControllerFactory.gcc();
+        /// The customizer of each ICE agent's builder.
+        private Consumer<? super IceAgent.Builder> iceAgentCustomizer = NO_ICE_CUSTOMIZATION;
+        /// The customizer of each DTLS transport's configuration.
+        private UnaryOperator<DtlsConfig> dtlsConfigCustomizer = NO_DTLS_CUSTOMIZATION;
+        /// The factory of each transport's RTP transport.
+        private RtpTransportFactory rtpTransportFactory = RtpTransportFactory.dtlsSrtp();
+        /// The classifier of each transport's path.
+        private PacketClassifier packetClassifier = PacketClassifier.RFC7983;
+        /// The payload formats that take precedence over the built-in ones.
+        private PayloadFormatRegistry payloadFormats = PayloadFormatRegistry.empty();
+
+        /// The ICE customizer every builder starts with, one instance so configurations built apart compare equal.
+        private static final Consumer<IceAgent.Builder> NO_ICE_CUSTOMIZATION = _ -> {
+        };
+
+        /// The DTLS customizer every builder starts with, one instance so configurations built apart compare equal.
+        private static final UnaryOperator<DtlsConfig> NO_DTLS_CUSTOMIZATION = UnaryOperator.identity();
 
         /// The address filter every builder starts with, one instance so configurations built apart compare equal.
         private static final Predicate<NetworkInterfaceAddress> EVERY_ADDRESS = _ -> true;
@@ -788,6 +838,82 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
             return this;
         }
 
+        /// Sets what every ICE agent the connection creates is customized with, beyond what this configuration
+        /// carries; nothing unless set.
+        ///
+        /// The connection calls `customizer` with each agent's builder after it applied this configuration's settings
+        /// and before it sets the agent's credentials, candidate pool size and event listener, which stay the
+        /// connection's. It runs on the thread that creates the transport, under the connection's operation, so it
+        /// must not block.
+        ///
+        /// {@snippet lang = java :
+        /// var configuration = Configuration.builder()
+        ///         .iceAgentCustomizer(agent -> agent
+        ///                 .nomination(Nomination.AGGRESSIVE)
+        ///                 .consent(ConsentPolicy.every(Duration.ofSeconds(2), Duration.ofSeconds(10))))
+        ///         .build();
+        /// }
+        ///
+        /// @param customizer the customizer
+        /// @return this builder
+        public Builder iceAgentCustomizer(Consumer<? super IceAgent.Builder> customizer) {
+            iceAgentCustomizer = Objects.requireNonNull(customizer, "customizer cannot be null");
+            return this;
+        }
+
+        /// Sets what the configuration of every DTLS transport the connection creates is customized with, beyond
+        /// what this configuration carries; nothing unless set.
+        ///
+        /// The connection applies `customizer` to each transport's configuration after this configuration's
+        /// certificates, SRTP profiles, versions, clock, thread factory and [classifier][#packetClassifier(PacketClassifier)],
+        /// and then puts the certificates back, since its descriptions signal their fingerprints. The result may
+        /// change anything else, such as the cipher suites, groups, signature schemes, exporter labels, hello
+        /// extensions or retransmission timer.
+        ///
+        /// @param customizer the customizer, which must not return `null`
+        /// @return this builder
+        public Builder dtlsConfigCustomizer(UnaryOperator<DtlsConfig> customizer) {
+            dtlsConfigCustomizer = Objects.requireNonNull(customizer, "customizer cannot be null");
+            return this;
+        }
+
+        /// Sets the factory of the RTP transport of each transport, called once its DTLS handshake negotiated an
+        /// SRTP profile; [RtpTransportFactory#dtlsSrtp()] unless set.
+        ///
+        /// @param factory the factory
+        /// @return this builder
+        public Builder rtpTransportFactory(RtpTransportFactory factory) {
+            rtpTransportFactory = Objects.requireNonNull(factory, "factory cannot be null");
+            return this;
+        }
+
+        /// Sets how the ICE agent and the DTLS transport of each transport tell the protocols sharing their path
+        /// apart by the first byte; [PacketClassifier#RFC7983] unless set.
+        ///
+        /// A classifier that routes a first byte to a custom class sends those datagrams past DTLS to the RTP
+        /// transport's [other receiver][SrtpTransport#setOtherReceiver(com.github.auties00.parley.net.PacketReceiver)],
+        /// which an [RTP transport factory][#rtpTransportFactory(RtpTransportFactory)] sets.
+        ///
+        /// @param classifier the classifier
+        /// @return this builder
+        public Builder packetClassifier(PacketClassifier classifier) {
+            packetClassifier = Objects.requireNonNull(classifier, "classifier cannot be null");
+            return this;
+        }
+
+        /// Sets the payload formats that take precedence over the built-in ones, by media type, for the codecs of
+        /// every sender, receiver and forwarded stream; none unless set.
+        ///
+        /// A codec whose media type the registry names is packetized, depacketized and assembled through the
+        /// registry's format, which is resolved once when a stream is built.
+        ///
+        /// @param registry the registry
+        /// @return this builder
+        public Builder payloadFormats(PayloadFormatRegistry registry) {
+            payloadFormats = Objects.requireNonNull(registry, "registry cannot be null");
+            return this;
+        }
+
         /// {@return the configuration}
         ///
         /// An expired certificate is accepted here; [PeerConnection#create(Configuration)] refuses it.
@@ -800,7 +926,8 @@ public record Configuration(List<IceServer> iceServers, IceTransportPolicy iceTr
                     tcpCandidates, loopbackCandidates, dataChannels, addressFilter, remoteAddressFilter,
                     linkLocalCandidates,
                     virtualInterfaceCandidates, maxCandidatePairs, networkPollInterval, portRange, announcedAddresses,
-                    udpMuxes, tcpMuxes, congestionControllerFactory);
+                    udpMuxes, tcpMuxes, congestionControllerFactory, iceAgentCustomizer, dtlsConfigCustomizer,
+                    rtpTransportFactory, packetClassifier, payloadFormats);
         }
     }
 }
