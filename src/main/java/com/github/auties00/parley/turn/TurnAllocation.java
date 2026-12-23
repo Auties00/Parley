@@ -1,9 +1,8 @@
 package com.github.auties00.parley.turn;
 
 import com.github.auties00.parley.diagnostics.ContextLogger;
-import com.github.auties00.parley.diagnostics.Diagnostics;
+import com.github.auties00.parley.jfr.Diagnostics;
 
-import com.github.auties00.parley.framing.AccountedRelay;
 import com.github.auties00.parley.framing.FrameWriter;
 import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.stun.StunAddressFamily;
@@ -84,11 +83,6 @@ public final class TurnAllocation implements AutoCloseable {
 
     /// How soon a failed refresh of a still-valid allocation is retried.
     private static final long RETRY_NANOS = Duration.ofSeconds(5).toNanos();
-
-    static {
-        // lets the ICE agent, in another package, relay with the accounting of a pair
-        AccountedRelay.install(TurnAllocation::send);
-    }
 
     /// The client the allocation belongs to.
     private final TurnClient client;
@@ -541,9 +535,19 @@ public final class TurnAllocation implements AutoCloseable {
     /// Relays one datagram to a peer, as [#send(ByteBuffer,InetSocketAddress)] does, reporting to `accounting` whether
     /// its frame was written or discarded when the connection to the server is a stream.
     ///
+    /// Over TCP or TLS a datagram is queued on the connection's [FrameWriter], which drops the oldest frames when the
+    /// stream stalls; the accounting is how a sender that counts its traffic learns which of its datagrams left. It is
+    /// told on the writer's thread, or on the thread of a sender whose frame pushed it out of a full queue, under the
+    /// writer's lock, so it only updates counters: it must not block, and must not send on this allocation or call
+    /// the writer.
+    ///
+    /// @param data       the datagram, at most 65500 bytes
+    /// @param peer       the peer's address
     /// @param accounting told once the frame was written or discarded, with the datagram's length, or `null` for
     ///                   none; not told when this method throws, or over UDP
-    void send(ByteBuffer data, InetSocketAddress peer, FrameWriter.Accounting accounting) throws IOException {
+    /// @throws IOException if the datagram is longer, the allocation is no longer active or the connection to the
+    ///                     server failed
+    public void send(ByteBuffer data, InetSocketAddress peer, FrameWriter.Accounting accounting) throws IOException {
         Objects.requireNonNull(data, "data cannot be null");
         Objects.requireNonNull(peer, "peer cannot be null");
         if (data.remaining() > MAX_DATA) {

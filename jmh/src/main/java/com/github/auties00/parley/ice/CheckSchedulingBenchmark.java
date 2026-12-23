@@ -3,6 +3,7 @@ package com.github.auties00.parley.ice;
 import com.github.auties00.parley.net.DatagramEndpoint;
 import com.github.auties00.parley.net.NetworkInterfaceAddress;
 import com.github.auties00.parley.net.NetworkStack;
+import com.github.auties00.parley.net.Scheduler;
 import com.github.auties00.parley.net.StreamConnection;
 import com.github.auties00.parley.net.StreamListener;
 import org.openjdk.jmh.annotations.*;
@@ -77,9 +78,13 @@ public class CheckSchedulingBenchmark {
     /// A scheduler that runs nothing, so no timer of the agent interferes with the measured state.
     private static final class IdleScheduler implements IceScheduler {
         @Override
-        public Cancellable schedule(long delayNanos, Runnable task) {
-            return () -> {
-            };
+        public Scheduler.Scheduled schedule(long delayNanos, Runnable task) {
+            return () -> false;
+        }
+
+        @Override
+        public Scheduler.Scheduled scheduleAt(long dueNanos, Runnable task) {
+            return () -> false;
         }
 
         @Override

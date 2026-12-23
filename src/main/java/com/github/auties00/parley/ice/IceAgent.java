@@ -1,9 +1,8 @@
 package com.github.auties00.parley.ice;
 
 import com.github.auties00.parley.diagnostics.ContextLogger;
-import com.github.auties00.parley.diagnostics.Diagnostics;
+import com.github.auties00.parley.jfr.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
-import com.github.auties00.parley.framing.AccountedRelay;
 import com.github.auties00.parley.framing.FrameWriter;
 import com.github.auties00.parley.ice.IcePath.RelayPath;
 import com.github.auties00.parley.ice.IcePath.TcpActivePath;
@@ -20,6 +19,7 @@ import com.github.auties00.parley.net.PacketClassifier;
 import com.github.auties00.parley.net.PacketReceiver;
 import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.net.ParleyThreadRole;
+import com.github.auties00.parley.net.Scheduler;
 import com.github.auties00.parley.net.StreamConnection;
 import com.github.auties00.parley.stun.StunAddressFamily;
 import com.github.auties00.parley.stun.StunAttribute.ErrorCode;
@@ -43,6 +43,7 @@ import com.github.auties00.parley.stun.StunRetransmission;
 import com.github.auties00.parley.stun.StunServer;
 import com.github.auties00.parley.stun.StunTransactionId;
 import com.github.auties00.parley.stun.StunUnknownAttributeException;
+import com.github.auties00.parley.threads.ContextThreads;
 import com.github.auties00.parley.timeout.Timeouts;
 import com.github.auties00.parley.turn.TurnAllocation;
 import com.github.auties00.parley.turn.TurnAllocationOptions;
@@ -66,10 +67,11 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -78,6 +80,7 @@ import java.util.Set;
 import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadLocalRandom;
@@ -156,6 +159,28 @@ import java.util.function.Predicate;
 /// the agent that made the offer takes the controlling role through [#setRole(IceRole)], and each agent selects the
 /// pair of the highest-priority local and remote UDP candidates, the pair the controlling agent's rule names, without
 /// checks or consent freshness.
+///
+/// # Selection and topology
+///
+/// The agent can check a pool of peers rather than one, and the application can steer which of them it uses:
+///
+/// - **Per-candidate credentials.** [#addRemoteCandidate(IceCandidate,IceCredentials)] gives a remote candidate a
+///   username fragment and key of its own, as each server of a pool hands out its own: the checks to it and the
+///   responses from it use them, and checks may start before any peer parameters are set.
+/// - **Selection policy.** A [PairSelectionPolicy] ([Builder#pairSelectionPolicy(PairSelectionPolicy)]) decides, at
+///   check rate, which valid pair a controlling agent nominates and moves to, such as the server with the lowest
+///   round-trip time or the one an edge-selection service names; [#renominate(IceCandidatePair)] moves the nomination
+///   by hand. Both move make-before-break: the selected pair carries the data until the nominating check of the new
+///   one succeeds.
+/// - **Probes.** [#measure(List, Duration)] measures the round-trip time to a set of remote candidates without
+///   nominating anything, so an application chooses before or while it uses one.
+/// - **Staging and fallback.** [Builder#pairStartDelay(Predicate, Duration)] gives some pairs a head start over others
+///   (UDP before TCP, direct before relayed), and [#setPairFilter(Predicate)] enables and disables pairs at run time,
+///   which moves a transport between exclusive alternatives (UDP, then TCP after a window, then back) or takes a server
+///   of a pool out of use.
+///
+/// The predicates and the policy run when pairs are formed, when the filter changes and at the rate of checks, never
+/// per datagram: the packet paths read only fields the agent already kept.
 ///
 /// # Other STUN on the checked paths
 ///
@@ -237,8 +262,10 @@ import java.util.function.Predicate;
 ///
 /// Every thread comes from the [NetworkStack#threadFactory()] of the agent's stack, or, for an agent given a
 /// [ParleyRuntime], from the runtime's role of each thread (see [Builder#runtime(ParleyRuntime)]): one reader per
-/// socket and TCP connection, one writer per TCP connection, one timer that runs checks and consent, one dispatcher
-/// that delivers events serially, a network poller when polls are on, and short-lived threads for gathering, the
+/// socket and TCP connection, one writer per TCP connection, one timer that runs checks and consent (none when the
+/// runtime has a [scheduler][ParleyRuntime#scheduler()], which runs them instead), one dispatcher
+/// that delivers events serially to the builder's listener and then to those of [#addEventListener(Consumer)], a
+/// network poller when polls are on, and short-lived threads for gathering, the
 /// resolution of each `.local` name and ICE-TCP connects. Every public method is safe for concurrent use and returns without waiting on the network, except
 /// [#awaitConnected(Duration)] and [#send(ByteBuffer)]; over a TCP pair even [#send(ByteBuffer)] only queues the
 /// datagram for the writer, so a peer that stops reading never blocks a sender or the timer.
@@ -503,6 +530,30 @@ public final class IceAgent implements IceTransport {
     /// How a controlling agent nominates.
     private final boolean aggressiveNomination;
 
+    /// The policy a controlling agent asks which pair to nominate and move to; [PairSelectionPolicy#standard()],
+    /// recognized by identity, skips every call.
+    private final PairSelectionPolicy selectionPolicy;
+
+    /// The start delays of [Builder#pairStartDelay(Predicate, Duration)], in the order they were given.
+    private final List<StartDelay> startDelays;
+
+    /// The filter of [#setPairFilter(Predicate)], or `null` while every pair is enabled; guarded by [#lock].
+    private Predicate<? super IceCandidatePair> pairFilter;
+
+    /// Whether a remote candidate of the current generation carries credentials of its own, so checks may run before
+    /// the peer's credentials are set; guarded by [#lock].
+    private boolean candidateCredentials;
+
+    /// The pair [#renominate(IceCandidatePair)] or the selection policy is nominating in place of a nominated one,
+    /// meaningful only while it is [#nominating]; guarded by [#lock].
+    private CheckPair renomination;
+
+    /// Signalled when a [#measure(List, Duration)] probe is answered or given up, and when the agent closes.
+    private final Condition measured;
+
+    /// The listeners added with [#addEventListener(Consumer)], called after the builder's listener.
+    private final CopyOnWriteArrayList<Consumer<? super IceEvent>> eventListeners = new CopyOnWriteArrayList<>();
+
     /// The application's liveness signal under [ConsentPolicy#disabled(LongSupplier,Duration)], or `null` while the
     /// agent sends consent checks.
     private final LongSupplier externalLiveness;
@@ -615,7 +666,7 @@ public final class IceAgent implements IceTransport {
 
     /// The state update a lite agent without a selected pair schedules for when the peer's last fresh check runs
     /// out, or `null`; guarded by [#lock].
-    private IceScheduler.Cancellable liteSilenceTimer;
+    private Scheduler.Scheduled liteSilenceTimer;
 
     /// Whether a task that forms deferred pairs is scheduled; guarded by [#lock].
     private boolean promotionScheduled;
@@ -800,20 +851,24 @@ public final class IceAgent implements IceTransport {
         this.externalLiveness = builder.consent instanceof ConsentPolicy.External external
                 ? external.lastAuthenticNanos() : null;
         this.aggressiveNomination = builder.nomination == Nomination.AGGRESSIVE;
+        this.selectionPolicy = builder.selectionPolicy;
+        this.startDelays = List.copyOf(builder.startDelays);
+        this.measured = lock.newCondition();
         this.networkPollInterval = builder.networkPollInterval;
         this.maxPairs = builder.maxCandidatePairs;
         this.mdnsFactory = builder.mdnsFactory != null ? builder.mdnsFactory
-                : MdnsFactory.multicast(stack, readerThreads == runtime.threads(ParleyThreadRole.READER)
-                        ? runtime.asSingleFactory(ParleyThreadRole.READER) : readerThreads, clock);
+                : MdnsFactory.multicast(stack, runtime);
         this.role = builder.lite ? IceRole.CONTROLLED : builder.role;
         this.localParameters = builder.localParameters != null
                 ? new IceParameters(builder.localParameters.usernameFragment(), builder.localParameters.password(), builder.lite)
                 : IceParameters.generate(builder.lite);
         this.tieBreaker = new SecureRandom().nextLong();
         this.gatherTransactions = new StunClientTransactions(clock);
+        var shared = runtime.scheduler().orElse(null);
         this.scheduler = builder.scheduler != null ? builder.scheduler
-                : logContext.call(() -> new IceScheduler.ThreadScheduler(clock,
-                        runtime.threads(ParleyThreadRole.TIMER)));
+                : shared != null ? logContext.call(() -> new IceScheduler.OnScheduler(shared, clock))
+                : logContext.call(() -> IceScheduler.OnScheduler.owning(Scheduler.ofThread(clock,
+                        runtime.threads(ParleyThreadRole.TIMER))));
         try {
             var dispatcher = runtime.threads(ParleyThreadRole.DISPATCHER).newThread(logContext.bind(this::dispatchLoop));
             if (dispatcher == null) {
@@ -1005,13 +1060,54 @@ public final class IceAgent implements IceTransport {
     /// @throws IllegalStateException if the agent is closed
     public void addRemoteCandidate(IceCandidate candidate) {
         Objects.requireNonNull(candidate, "candidate cannot be null");
+        addRemoteCandidate0(candidate, null);
+    }
+
+    /// Adds a remote candidate that carries credentials of its own, at any time: a server of a pool whose servers each
+    /// hand out their own username fragment and key, or any peer address the application learned with its own
+    /// credentials.
+    ///
+    /// The checks the agent sends to the candidate carry `credentials`' username fragment in their `USERNAME` and are
+    /// signed with its key, and the responses to them verify under that key, whatever the peer's credentials given to
+    /// [#setRemoteParameters(IceParameters)] or [#setRemoteCredentials(IceCredentials,boolean)] are; checks from the
+    /// candidate still verify under this agent's local password, as every check does. The candidate belongs to the
+    /// current remote generation: new remote parameters (an ICE restart of the peer), [#restartRemote()] and
+    /// [#restart(IceParameters)] drop it with the others. Checks may start before any remote parameters are set, as
+    /// soon as a candidate with credentials of its own is known; the patiently-awaiting-connectivity timer then starts
+    /// with the first one.
+    ///
+    /// Adding the same candidate again with other credentials replaces its credentials from the next check on, as for
+    /// a server that rotated its token; a check already sent keeps verifying its response under the key it was signed
+    /// with. A peer-reflexive candidate that a check reveals inherits the credentials of the candidate whose username
+    /// fragment the check names, so a server whose checks arrive from another address is checked back with its own.
+    /// Every other rule of [#addRemoteCandidate(IceCandidate)] applies, but the candidate's `ufrag`, when it has one,
+    /// must name `credentials` rather than the peer's parameters.
+    ///
+    /// @param candidate   the candidate
+    /// @param credentials the username fragment and key of the candidate's checks, strict or
+    ///                    [lenient][IceCredentials#lenient(String,byte\[\])]
+    /// @throws IllegalArgumentException if the candidate's `ufrag` is present and is not `credentials`' username
+    ///                                  fragment
+    /// @throws IllegalStateException    if the agent is closed
+    public void addRemoteCandidate(IceCandidate candidate, IceCredentials credentials) {
+        Objects.requireNonNull(candidate, "candidate cannot be null");
+        Objects.requireNonNull(credentials, "credentials cannot be null");
+        if (candidate.usernameFragment().isPresent()
+                && !candidate.usernameFragment().get().equals(credentials.usernameFragment())) {
+            throw new IllegalArgumentException("the candidate's ufrag names other credentials than the ones given");
+        }
+        addRemoteCandidate0(candidate, credentials);
+    }
+
+    /// Adds a remote candidate with its own credentials, or with `null` to check it with the peer's.
+    private void addRemoteCandidate0(IceCandidate candidate, IceCredentials credentials) {
         lock.lock();
         try {
             ensureOpen();
             if (candidate.component() != COMPONENT || candidate.tcpType().orElse(null) == IceTcpType.SO) {
                 return;
             }
-            if (candidate.usernameFragment().isPresent() && remoteParameters != null
+            if (credentials == null && candidate.usernameFragment().isPresent() && remoteParameters != null
                     && !candidate.usernameFragment().get().equals(remoteParameters.usernameFragment())) {
                 return;
             }
@@ -1020,13 +1116,13 @@ public final class IceAgent implements IceTransport {
             }
             var address = candidate.socketAddress();
             if (address.isPresent()) {
-                addRemote(candidate, address.get());
+                addRemote(candidate, address.get(), credentials);
                 return;
             }
             if (!candidate.isMdns() || transportPolicy == IceTransportPolicy.RELAY || !MdnsResolver.isIceName(candidate.address())) {
                 return;
             }
-            queueResolution(candidate);
+            queueResolution(candidate, credentials);
         } finally {
             lock.unlock();
             drainOutgoing();
@@ -1048,6 +1144,384 @@ public final class IceAgent implements IceTransport {
         } finally {
             lock.unlock();
         }
+    }
+
+    /// Moves the nomination to another valid pair, make-before-break; controlling agents only.
+    ///
+    /// The agent sends a nominating check (`USE-CANDIDATE`) on `pair` at once, ahead of every other check, and keeps
+    /// sending on the selected pair meanwhile. When that check succeeds, `pair` becomes the only nominated pair and is
+    /// selected ([IceEvent.SelectedPairChanged]); the pair it replaces stays valid and becomes a standby pair whose
+    /// consent is kept fresh, so it can take over again. When the check fails, the nomination and the selection stay
+    /// as they were. A later call, or a [selection policy][Builder#pairSelectionPolicy(PairSelectionPolicy)] that
+    /// prefers another pair, replaces a renomination still in progress. Renominating the pair that is already
+    /// nominated and selected does nothing.
+    ///
+    /// @apiNote RFC 8445 lets a controlling agent nominate once per generation. A peer that follows the latest
+    /// nomination, as many ICE-lite servers and media servers do, moves to `pair` when the nominating check reaches
+    /// it; a peer that keeps the nominated pair of highest priority, as an RFC 8445 controlled agent does (this
+    /// library's included), keeps sending on a nominated pair of higher priority until it stops answering, while this
+    /// agent sends on `pair` and still receives on both. An ICE restart moves both agents for certain.
+    /// @param pair a valid pair of the checklist, as [#selectedPair()] or [#statistics()] name it: its check succeeded,
+    ///             its consent did not expire, and the [pair filter][#setPairFilter(Predicate)] enables it
+    /// @throws IllegalArgumentException if `pair` is not a valid pair of the current checklist
+    /// @throws IllegalStateException    if the agent is lite, not controlling, or closed
+    /// @spec https://www.rfc-editor.org/rfc/rfc8445.html#section-8.1.1 RFC 8445 section 8.1.1: Nominating Pairs
+    public void renominate(IceCandidatePair pair) {
+        Objects.requireNonNull(pair, "pair cannot be null");
+        lock.lock();
+        try {
+            ensureOpen();
+            if (lite) {
+                throw new IllegalStateException("a lite agent nominates no pair");
+            }
+            if (role != IceRole.CONTROLLING) {
+                throw new IllegalStateException("only the controlling agent nominates");
+            }
+            var target = findPublic(pair);
+            if (target == null || !usable(target, clock.nanos())) {
+                throw new IllegalArgumentException("not a valid pair of the checklist: " + pair);
+            }
+            if (target == selected && target.nominated && (nominating == null || nominating == target)) {
+                return;
+            }
+            startRenomination(target);
+        } finally {
+            lock.unlock();
+            drainOutgoing();
+        }
+    }
+
+    /// Measures the round-trip time to each of `candidates` with one probe each, nominating nothing; blocks until
+    /// every probe is answered or has timed out, and at most for `timeout`.
+    ///
+    /// A probe is a Binding request on the pair of highest priority to the candidate that the agent can send on at
+    /// once (a UDP or relayed pair, or a TCP pair whose connection is open), signed with the candidate's credentials:
+    /// its own, given to [#addRemoteCandidate(IceCandidate,IceCredentials)], or the peer's. It carries no
+    /// `USE-CANDIDATE` and changes neither the pair's checklist state, its consent, the nomination nor the selection;
+    /// its round-trip time is recorded in the pair's statistics, where a
+    /// [selection policy][Builder#pairSelectionPolicy(PairSelectionPolicy)] reads it. A probe is retransmitted on the
+    /// schedule of a connectivity check over UDP. A candidate the checklist has no pair to yet, as one added after the
+    /// checklist concluded, is paired first, and those pairs then join the checklist: they are checked like the others
+    /// but their own checks never nominate them, under [Nomination#AGGRESSIVE] either, so only a nomination the agent
+    /// or the application chooses, such as [#renominate(IceCandidatePair)], a selection policy or a fallback when the
+    /// selected pair fails, moves the selection to one. This suits an application that chooses among the servers of a
+    /// pool, or tests a path, before or while it uses one.
+    ///
+    /// The timeout runs on the agent's clock and timer, so an agent driven by a simulated clock measures on simulated
+    /// time.
+    ///
+    /// @param candidates the remote candidates to measure, each one the agent holds, as [#remoteCandidates()] lists
+    ///                   them; a candidate given twice is measured once
+    /// @param timeout    the longest the measurement waits for the probes, positive
+    /// @return the round-trip time of each candidate whose probe a success response answered, timed from the first
+    ///         transmission of the probe, in the order of `candidates`; a candidate without one (no answer in time, an
+    ///         error response, no pair the agent can send on, no credentials yet, or a close of the agent while it
+    ///         waits) is absent. The map is unmodifiable.
+    /// @throws IllegalArgumentException if a candidate is not a remote candidate of the agent, or `timeout` is not
+    ///                                  positive
+    /// @throws IllegalStateException    if the agent is lite or closed
+    /// @throws InterruptedException     if the calling thread is interrupted while it waits; the probes are then
+    ///                                  abandoned
+    public Map<IceCandidate, Duration> measure(List<IceCandidate> candidates, Duration timeout)
+            throws InterruptedException {
+        var wanted = List.copyOf(Objects.requireNonNull(candidates, "candidates cannot be null"));
+        Objects.requireNonNull(timeout, "timeout cannot be null");
+        if (timeout.isNegative() || timeout.isZero()) {
+            throw new IllegalArgumentException("timeout must be positive: " + timeout);
+        }
+        var measurement = new Measurement();
+        lock.lock();
+        try {
+            ensureOpen();
+            if (lite) {
+                throw new IllegalStateException("a lite agent sends no checks");
+            }
+            var targets = new LinkedHashMap<IceCandidate, RemoteCandidate>();
+            for (var candidate : wanted) {
+                var remote = findMeasured(candidate);
+                if (remote == null) {
+                    throw new IllegalArgumentException("not a remote candidate of the agent: " + candidate);
+                }
+                targets.put(candidate, remote);
+            }
+            for (var target : targets.entrySet()) {
+                var pair = probePair(target.getValue());
+                var credentials = pair == null ? null : credentialsOf(pair);
+                if (credentials == null) {
+                    continue;
+                }
+                var local = pair == retained && retainedLocal != null ? retainedLocal : localParameters;
+                var check = newCheck(pair, local, credentials, false, false, measurement);
+                measurement.pending.put(check, target.getKey());
+                checks.put(check.id, check);
+                pair.requestsSent++;
+                transmitCheck(check);
+            }
+            if (!measurement.pending.isEmpty()) {
+                measurement.deadline = scheduler.schedule(Timeouts.nanos(timeout), () -> {
+                    lock.lock();
+                    try {
+                        abandon(measurement);
+                    } finally {
+                        lock.unlock();
+                    }
+                });
+            }
+        } finally {
+            lock.unlock();
+            drainOutgoing();
+        }
+        lock.lock();
+        try {
+            while (!measurement.done() && !closed) {
+                measured.await();
+            }
+            var results = new LinkedHashMap<IceCandidate, Duration>();
+            for (var candidate : wanted) {
+                var rtt = measurement.results.get(candidate);
+                if (rtt != null) {
+                    results.put(candidate, rtt);
+                }
+            }
+            return Collections.unmodifiableMap(results);
+        } finally {
+            if (!measurement.done()) {
+                abandon(measurement);
+            }
+            if (measurement.deadline != null) {
+                measurement.deadline.cancel();
+            }
+            lock.unlock();
+        }
+    }
+
+    /// {@return the remote candidate of the generation `candidate` names: the one it equals, else the one at its
+    /// address and protocol, or `null`}; the caller holds [#lock].
+    private RemoteCandidate findMeasured(IceCandidate candidate) {
+        for (var remote : remotes) {
+            if (remote.candidate.equals(candidate)) {
+                return remote;
+            }
+        }
+        var address = candidate.socketAddress();
+        return address.isEmpty() ? null : findRemote(address.get(), candidate.protocol());
+    }
+
+    /// {@return the enabled pair of highest priority to `remote` that a probe can leave on at once, pairing `remote`
+    /// first when the checklist holds no pair to it, or `null` when there is none}; the caller holds [#lock].
+    private CheckPair probePair(RemoteCandidate remote) {
+        var paired = false;
+        for (var pair : pairs) {
+            if (pair.remote == remote) {
+                paired = true;
+                if (!pair.disabled && (pair.local.path instanceof UdpPath || pair.local.path instanceof RelayPath
+                        || pair.link != null)) {
+                    return pair;
+                }
+            }
+        }
+        if (paired || closed) {
+            return null;
+        }
+        var formed = false;
+        for (var local : List.copyOf(locals)) {
+            if (!local.isPairable()) {
+                continue;
+            }
+            var pair = formPair(local, remote, true);
+            if (pair != null) {
+                pair.measuredOnly = true;
+                formed = true;
+            }
+        }
+        if (!formed) {
+            return null;
+        }
+        sortPairs();
+        ensureTicking();
+        return probePair(remote);
+    }
+
+    /// Ends a measurement before its probes were all answered: the probes still pending are cancelled and the waiting
+    /// caller woken; the caller holds [#lock].
+    private void abandon(Measurement measurement) {
+        measurement.abandoned = true;
+        for (var check : measurement.pending.keySet()) {
+            check.cancel();
+            checks.remove(check.id, check);
+        }
+        measurement.pending.clear();
+        measured.signalAll();
+    }
+
+    /// Records the answer to a probe of [#measure(List, Duration)]: a success response that arrives from the address
+    /// the probe went to, where it left from, and carries no comprehension-required attribute the agent does not
+    /// understand gives the candidate its round-trip time; any other answer leaves it unmeasured. The caller holds
+    /// [#lock].
+    private void completeProbe(Check check, StunMessage response, LocalCandidate local, TcpLink link,
+                               InetSocketAddress source, long arrival) {
+        var pair = check.pair;
+        if (response.messageClass() == StunClass.SUCCESS_RESPONSE && response.unknownComprehensionRequired().isEmpty()
+                && source.equals(pair.remoteAddress) && arrivedOn(pair, local, link)) {
+            var rtt = Math.max(0, arrival - check.firstSentAt);
+            pair.responsesReceived++;
+            pair.currentRtt = Duration.ofNanos(rtt);
+            pair.totalRtt = pair.totalRtt.plusNanos(rtt);
+            check.measurement.answered(check, pair.currentRtt);
+        } else {
+            check.measurement.unanswered(check);
+        }
+        measured.signalAll();
+    }
+
+    /// Enables and disables candidate pairs at run time: from now on only the pairs `filter` accepts are checked,
+    /// nominated and selected.
+    ///
+    /// The filter is applied at once to every pair of the checklist, and then to each pair as it is formed, the pairs
+    /// of candidates added later included; it sees the pair as [#statistics()] names it, so it can decide on the
+    /// remote candidate (a server of a pool, its address), on the protocol of either candidate (UDP or TCP) or on their
+    /// types (host, relayed). A pair it disables loses its check in flight, any nomination in progress on it, its
+    /// place among the standby pairs and its nomination; a selected pair it disables is given up for the best enabled
+    /// valid pair, which the controlling agent nominates, or, with none, leaves the agent without a selected pair until
+    /// one is enabled again. A pair it enables again is checked anew before it carries data, as is every pair it
+    /// leaves enabled that has failed: a call is also how an application retries the paths it allows once the network
+    /// that failed them recovered. A disabled pair that has not failed keeps the agent from failing, since it may be
+    /// enabled again; [IceTransportState#FAILED] follows only from the pairs the filter lets work. A pair retained
+    /// across an ICE restart is left alone.
+    ///
+    /// Together with [Builder#pairStartDelay(Predicate, Duration)], which staggers the first checks of a set of
+    /// pairs, the filter expresses transport fallbacks: UDP alone first, TCP alone once a window passed with nothing
+    /// valid, and UDP again after another, each step one call; or a server of a pool taken out of use and put back.
+    ///
+    /// {@snippet lang = java :
+    /// agent.setPairFilter(pair -> pair.remote().protocol() == IceProtocol.UDP);   // UDP first
+    /// if (!agent.awaitConnected(Duration.ofSeconds(3))) {
+    ///     agent.setPairFilter(pair -> pair.remote().protocol() == IceProtocol.TCP);   // then TCP alone
+    ///     if (!agent.awaitConnected(Duration.ofSeconds(6))) {
+    ///         agent.setPairFilter(pair -> pair.remote().protocol() == IceProtocol.UDP);   // and back
+    ///     }
+    /// }
+    /// }
+    ///
+    /// The filter runs with the agent's lock held, when it is set and as pairs are formed, never per check or per
+    /// datagram; it must be quick and must not call the agent. One that throws is logged and taken as accepting the
+    /// pair.
+    ///
+    /// @param filter the filter; `pair -> true` enables every pair, as an agent without a filter does
+    /// @throws IllegalStateException if the agent is closed
+    public void setPairFilter(Predicate<? super IceCandidatePair> filter) {
+        Objects.requireNonNull(filter, "filter cannot be null");
+        lock.lock();
+        try {
+            ensureOpen();
+            pairFilter = filter;
+            var changed = false;
+            for (var pair : List.copyOf(pairs)) {
+                if (filter(pair)) {
+                    changed = true;
+                    if (pair.disabled) {
+                        disable(pair);
+                    } else {
+                        enable(pair);
+                    }
+                } else if (!pair.disabled && pair.state == IceCandidatePairState.FAILED) {
+                    changed = true;
+                    enable(pair);
+                }
+            }
+            if (!changed) {
+                return;
+            }
+            updateSelection();
+            scheduleNomination();
+            ensureTicking();
+            updateState();
+        } finally {
+            lock.unlock();
+            drainOutgoing();
+        }
+    }
+
+    /// Stops a pair the filter just disabled from taking part in checks, nomination and standby; the caller holds
+    /// [#lock]. The selection gives it up at the next [#updateSelection()].
+    ///
+    /// The pair stops being nominated too, so once enabled again it carries data only after a check confirms it and
+    /// a nomination selects it, never on the consent it had before it was disabled.
+    private void disable(CheckPair pair) {
+        pair.nominated = false;
+        var check = pair.inFlight;
+        if (check != null) {
+            pair.inFlight = null;
+            check.cancel();
+            checks.remove(check.id);
+        }
+        if (pair.state == IceCandidatePairState.IN_PROGRESS) {
+            setPairState(pair, IceCandidatePairState.WAITING);
+        }
+        triggered.remove(pair);
+        if (nominating == pair) {
+            nominating = null;
+            renomination = null;
+        }
+        if (pair != selected && pair != retained && pair.consentTimer != null) {
+            pair.consentTimer.cancel();
+            pair.consentTimer = null;
+        }
+    }
+
+    /// Gives a pair the filter just enabled again a fresh check; the caller holds [#lock].
+    ///
+    /// A pair still valid from before it was disabled waits for that check too: until a check answers it carries no
+    /// data and is neither selected nor nominated, however recent the consent it had.
+    private void enable(CheckPair pair) {
+        switch (pair.state) {
+            case FAILED -> {
+                pair.consentExpired = false;
+                pair.roleConflicts = 0;
+                setPairState(pair, IceCandidatePairState.WAITING);
+            }
+            case SUCCEEDED -> {
+                pair.unconfirmed = true;
+                if (!triggered.contains(pair)) {
+                    triggered.add(pair);
+                }
+            }
+            default -> {
+            }
+        }
+    }
+
+    /// {@return the pair of the checklist that `pair` names, or `null`}; the caller holds [#lock].
+    private CheckPair findPublic(IceCandidatePair pair) {
+        for (var candidate : pairs) {
+            if (candidate.toPublic().equals(pair)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /// {@inheritDoc}
+    ///
+    /// The listener is called after the [builder's][Builder#eventListener(Consumer)], on the agent's dispatcher
+    /// thread, and receives every [IceEvent] the agent raises, the ones held back by a candidate pool included once
+    /// [#gather()] releases them.
+    @Override
+    public void addEventListener(Consumer<? super IceEvent> listener) {
+        Objects.requireNonNull(listener, "listener cannot be null");
+        lock.lock();
+        try {
+            ensureOpen();
+            eventListeners.add(listener);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public void removeEventListener(Consumer<? super IceEvent> listener) {
+        Objects.requireNonNull(listener, "listener cannot be null");
+        eventListeners.remove(listener);
     }
 
     /// Replaces the STUN and TURN servers, the candidate policy and the host candidate policy, as the W3C
@@ -1430,7 +1904,7 @@ public final class IceAgent implements IceTransport {
         };
     }
 
-    @Override
+    /// {@return the current role, which a role conflict can change}
     public IceRole role() {
         lock.lock();
         try {
@@ -1450,7 +1924,7 @@ public final class IceAgent implements IceTransport {
         }
     }
 
-    @Override
+    /// {@return the gathering state}
     public IceGatheringState gatheringState() {
         lock.lock();
         try {
@@ -1460,7 +1934,7 @@ public final class IceAgent implements IceTransport {
         }
     }
 
-    @Override
+    /// {@return the local ICE parameters}
     public IceParameters localParameters() {
         lock.lock();
         try {
@@ -1470,11 +1944,10 @@ public final class IceAgent implements IceTransport {
         }
     }
 
-    /// {@inheritDoc}
+    /// {@return the remote ICE parameters, or an empty optional before they are set}
     ///
     /// Empty also while the peer's credentials were given by [#setRemoteCredentials(IceCredentials,boolean)] or
     /// [Builder#remoteCredentials(IceCredentials)], which name no parameters; [#remoteCredentials()] returns them.
-    @Override
     public Optional<IceParameters> remoteParameters() {
         lock.lock();
         try {
@@ -1503,7 +1976,7 @@ public final class IceAgent implements IceTransport {
         return pair == null ? Optional.empty() : Optional.of(pair.toPublic());
     }
 
-    @Override
+    /// {@return the local candidates gathered so far, as signalled to the peer}
     public List<IceCandidate> localCandidates() {
         lock.lock();
         try {
@@ -1516,7 +1989,7 @@ public final class IceAgent implements IceTransport {
         }
     }
 
-    @Override
+    /// {@return the remote candidates known so far, signalled and peer-reflexive}
     public List<IceCandidate> remoteCandidates() {
         lock.lock();
         try {
@@ -1596,6 +2069,7 @@ public final class IceAgent implements IceTransport {
             }
             closed = true;
             gatheringChanged.signalAll();
+            measured.signalAll();
             for (var parameters : new IceParameters[]{localParameters, retainedLocal}) {
                 if (parameters != null) {
                     credentials.add(parameters);
@@ -1658,7 +2132,7 @@ public final class IceAgent implements IceTransport {
             for (var resource : toClose) {
                 if (resource instanceof TurnClient) {
                     try {
-                        closers.add(logContext.start(runtime.threads(ParleyThreadRole.SHORT_LIVED),
+                        closers.add(ContextThreads.start(logContext, runtime.threads(ParleyThreadRole.SHORT_LIVED),
                                 () -> closeResource(resource)));
                     } catch (IllegalStateException refused) {
                         // A refused closer closes its client here, one timeout later at worst; the client waits for
@@ -1703,7 +2177,7 @@ public final class IceAgent implements IceTransport {
             // holds until it returns, so such a close leaves the TURN clients to end in the background
             if (own > 0) {
                 try {
-                    logContext.start(runtime.threads(ParleyThreadRole.SHORT_LIVED),
+                    ContextThreads.start(logContext, runtime.threads(ParleyThreadRole.SHORT_LIVED),
                             () -> awaitTurnClients(closers, releasers, gathering));
                 } catch (IllegalStateException refused) {
                     // The gathering threads end on their own once their exchanges fail on the closed agent
@@ -2328,7 +2802,7 @@ public final class IceAgent implements IceTransport {
     private Thread newThreadOrNull(ParleyThreadRole role, Runnable operation) {
         try {
             var factory = role == ParleyThreadRole.READER ? readerThreads : runtime.threads(role);
-            return logContext.newThread(factory, operation);
+            return ContextThreads.newThread(logContext, factory, operation);
         } catch (IllegalStateException refused) {
             if (LOGGER.isLoggable(Level.WARNING)) {
                 LOGGER.log(Level.WARNING, "the thread factory refused an ICE thread", refused);
@@ -2641,7 +3115,7 @@ public final class IceAgent implements IceTransport {
     /// @spec https://www.rfc-editor.org/rfc/rfc6544.html RFC 6544: TCP Candidates with Interactive Connectivity Establishment (ICE)
     private void gatherSecureReflexive(StunServer stunServer, long epoch) {
         StreamConnection connection = null;
-        IceScheduler.Cancellable watchdog = null;
+        Scheduler.Scheduled watchdog = null;
         try {
             connection = stack.connectTls(InetSocketAddress.createUnresolved(stunServer.host(), stunServer.port()),
                     stunServer.host(), timers.gatherTimeout());
@@ -2694,7 +3168,7 @@ public final class IceAgent implements IceTransport {
     /// @spec https://www.rfc-editor.org/rfc/rfc8489.html RFC 8489: Session Traversal Utilities for NAT (STUN)
     private void gatherPassiveReflexive(StunServer stunServer, LocalCandidate base, long epoch) {
         StreamConnection connection = null;
-        IceScheduler.Cancellable watchdog = null;
+        Scheduler.Scheduled watchdog = null;
         try {
             var baseAddress = base.base.getAddress();
             var start = clock.nanos();
@@ -2838,10 +3312,12 @@ public final class IceAgent implements IceTransport {
 
     /// Queues a remote `.local` candidate for resolution, starting the resolution of its name when no other
     /// candidate of the generation waits for it; the caller holds [#lock].
-    private void queueResolution(IceCandidate candidate) {
+    ///
+    /// @param credentials the candidate's own credentials, or `null` for the peer's
+    private void queueResolution(IceCandidate candidate, IceCredentials credentials) {
         var name = candidate.address().toLowerCase(java.util.Locale.ROOT);
         var waiting = pendingResolutions.get(name);
-        if (waiting != null && waiting.candidates.contains(candidate)) {
+        if (waiting != null && waiting.candidates.containsKey(candidate)) {
             return;
         }
         if (signalledRemotes() + pendingResolutionCandidates >= MAX_REMOTE_CANDIDATES) {
@@ -2857,7 +3333,7 @@ public final class IceAgent implements IceTransport {
             waiting = new PendingResolution();
             pendingResolutions.put(name, waiting);
         }
-        waiting.candidates.add(candidate);
+        waiting.candidates.put(candidate, credentials);
         pendingResolutionCandidates++;
         if (started) {
             var resolution = waiting;
@@ -2913,8 +3389,9 @@ public final class IceAgent implements IceTransport {
             if (pendingResolutions.remove(name, resolution)) {
                 pendingResolutionCandidates -= resolution.candidates.size();
                 if (address.isPresent() && !closed) {
-                    for (var candidate : resolution.candidates) {
-                        addRemote(candidate, new InetSocketAddress(address.get(), candidate.port()));
+                    for (var entry : resolution.candidates.entrySet()) {
+                        var candidate = entry.getKey();
+                        addRemote(candidate, new InetSocketAddress(address.get(), candidate.port()), entry.getValue());
                     }
                 }
             }
@@ -2926,8 +3403,9 @@ public final class IceAgent implements IceTransport {
 
     /// The remote candidates of one generation that wait for the same `.local` name.
     private static final class PendingResolution {
-        /// The candidates carrying the name, in arrival order; guarded by the agent's lock.
-        private final Set<IceCandidate> candidates = new LinkedHashSet<>(2);
+        /// The candidates carrying the name, in arrival order, each with its own credentials or `null` for the peer's;
+        /// guarded by the agent's lock.
+        private final Map<IceCandidate, IceCredentials> candidates = new LinkedHashMap<>(2);
     }
 
     /// Forgets every queued `.local` resolution; the caller holds [#lock].
@@ -3255,18 +3733,54 @@ public final class IceAgent implements IceTransport {
     /// for TCP, below 1024 other than 80 and 443, the services a peer could otherwise aim the agent's connections and
     /// checks at, and a candidate the [remote address filter][Builder#remoteAddressFilter(Predicate)] refuses.
     ///
+    /// @param credentials the candidate's own credentials, or `null` to check it with the peer's
     /// @return the remote candidate, new or existing, or `null` when the candidate was dropped: the generation is
     ///         full, or its address is unusable
-    private RemoteCandidate addRemote(IceCandidate candidate, InetSocketAddress address) {
+    private RemoteCandidate addRemote(IceCandidate candidate, InetSocketAddress address, IceCredentials credentials) {
         if (!usableRemote(candidate, address) || !remoteAddressFilter.test(address)) {
             remoteCandidatesDropped++;
             return null;
         }
+        if (credentials != null) {
+            startCandidateChecks();
+        }
         var key = new RemoteKey(address, candidate.protocol());
         var existing = remoteIndex.get(key);
         if (existing != null) {
+            if (existing.candidate.type() != IceCandidateType.PEER_REFLEXIVE && credentials != null
+                    && !credentials.equals(existing.credentials)) {
+                // the same candidate with rotated credentials: a pair not yet valid is checked again with them at once,
+                // and a check in flight is cancelled but still verifies a late response under the key it was signed with
+                var rotated = new RemoteCandidate(existing.candidate, address, credentials);
+                remotes.set(remotes.indexOf(existing), rotated);
+                remoteIndex.put(key, rotated);
+                for (var pair : pairs) {
+                    if (pair.remote == existing) {
+                        pair.replaceRemote(rotated);
+                        if (pair.state != IceCandidatePairState.SUCCEEDED && !pair.disabled) {
+                            if (pair.inFlight != null) {
+                                cancelInFlight(pair);
+                            }
+                            if (pair.state != IceCandidatePairState.FROZEN) {
+                                setPairState(pair, IceCandidatePairState.WAITING);
+                                if (!triggered.contains(pair)) {
+                                    triggered.add(pair);
+                                }
+                            }
+                        }
+                    }
+                }
+                for (var waiting : deferred) {
+                    if (waiting.remote == existing) {
+                        waiting.replaceRemote(rotated);
+                    }
+                }
+                ensureTicking();
+                return rotated;
+            }
             if (existing.candidate.type() == IceCandidateType.PEER_REFLEXIVE && candidate.type() != IceCandidateType.PEER_REFLEXIVE) {
-                var replaced = new RemoteCandidate(candidate, address);
+                var replaced = new RemoteCandidate(candidate, address,
+                        credentials != null ? credentials : existing.credentials);
                 remotes.set(remotes.indexOf(existing), replaced);
                 remoteIndex.put(key, replaced);
                 // a relayed candidate pairs with a peer-reflexive one only on the relay its check came through, and
@@ -3277,6 +3791,7 @@ public final class IceAgent implements IceTransport {
                             removePair(pair);
                         } else {
                             pair.replaceRemote(replaced);
+                            filter(pair);
                         }
                     }
                 }
@@ -3308,7 +3823,7 @@ public final class IceAgent implements IceTransport {
             remoteCandidatesDropped++;
             return null;
         }
-        var remote = new RemoteCandidate(candidate, address);
+        var remote = new RemoteCandidate(candidate, address, credentials);
         remotes.add(remote);
         remoteIndex.put(key, remote);
         for (var local : List.copyOf(locals)) {
@@ -3317,11 +3832,37 @@ public final class IceAgent implements IceTransport {
             }
         }
         sortPairs();
-        if (remoteParameters != null && state == IceTransportState.NEW && !pairs.isEmpty()) {
+        if (canCheck() && state == IceTransportState.NEW && !pairs.isEmpty()) {
             setState(IceTransportState.CHECKING);
         }
         ensureTicking();
         return remote;
+    }
+
+    /// Records that a remote candidate of the generation carries credentials of its own, starting the
+    /// patiently-awaiting-connectivity timer when no remote parameters started it; the caller holds [#lock].
+    private void startCandidateChecks() {
+        candidateCredentials = true;
+        if (!pacStarted) {
+            startPacTimer();
+        }
+    }
+
+    /// {@return whether the current generation has credentials to check with: the peer's, or a remote candidate's
+    /// own}; the caller holds [#lock].
+    private boolean canCheck() {
+        return remoteParameters != null || candidateCredentials;
+    }
+
+    /// {@return the credentials the checks of `pair` carry and its responses verify under: its remote candidate's own,
+    /// else the peer's of the pair's generation, or `null` when none are known yet}; the caller holds [#lock].
+    private IceCredentials credentialsOf(CheckPair pair) {
+        var own = pair.remote.credentials;
+        if (own != null) {
+            return own;
+        }
+        var remote = pair == retained && retainedRemote != null ? retainedRemote : remoteParameters;
+        return remote == null ? null : remote.credentials();
     }
 
     /// {@return the remote candidates of the generation that are not peer-reflexive}; the caller holds [#lock].
@@ -3473,6 +4014,7 @@ public final class IceAgent implements IceTransport {
             }
         }
         var pair = new CheckPair(local, remote, generation, localParameters.usernameFragment());
+        admit(pair);
         if (pairs.size() >= maxPairs) {
             var victim = evictionVictim(pair);
             if (victim != null) {
@@ -3494,6 +4036,48 @@ public final class IceAgent implements IceTransport {
             installPermission(relay, remote.address);
         }
         return pair;
+    }
+
+    /// Applies the start delays and the pair filter to a pair being formed; the caller holds [#lock].
+    ///
+    /// Both are decided once, when the pair is formed, so the checks that follow read two fields: the predicates run
+    /// at the rate pairs are formed, never per check or per datagram.
+    private void admit(CheckPair pair) {
+        if (!startDelays.isEmpty()) {
+            var view = pair.toPublic();
+            var delay = 0L;
+            for (var rule : startDelays) {
+                if (rule.nanos() > delay && test(rule.pairs(), view, false)) {
+                    delay = rule.nanos();
+                }
+            }
+            pair.startDelayNanos = delay;
+        }
+        filter(pair);
+    }
+
+    /// Sets whether a pair is disabled from the current [#pairFilter]; the caller holds [#lock].
+    ///
+    /// @return whether the pair's disabled flag changed
+    private boolean filter(CheckPair pair) {
+        var current = pairFilter;
+        var disabled = current != null && !test(current, pair.toPublic(), true);
+        var changed = pair.disabled != disabled;
+        pair.disabled = disabled;
+        return changed;
+    }
+
+    /// {@return what an application predicate answers for a pair, or `fallback` when it throws, which is logged}
+    private static boolean test(Predicate<? super IceCandidatePair> predicate, IceCandidatePair pair, boolean fallback) {
+        try {
+            return predicate.test(pair);
+        } catch (RuntimeException exception) {
+            if (LOGGER.isLoggable(Level.WARNING)) {
+                LOGGER.log(Level.WARNING, "an ICE pair predicate failed; the pair is taken as "
+                        + (fallback ? "matching" : "not matching"), exception);
+            }
+            return fallback;
+        }
     }
 
     /// {@return the pair a full checklist drops to make room for `candidate`, or `null` when `candidate` is not
@@ -3701,6 +4285,8 @@ public final class IceAgent implements IceTransport {
         routes.values().removeIf(pair -> pair != retained);
         routesVersion.incrementAndGet();
         nominating = null;
+        renomination = null;
+        candidateCredentials = false;
         nominationScheduled = false;
         firstValidSeen = false;
         concluded = false;
@@ -3843,7 +4429,7 @@ public final class IceAgent implements IceTransport {
             selectLitePair();
             return;
         }
-        if (ticking || closed || lite || remoteParameters == null) {
+        if (ticking || closed || lite || !canCheck()) {
             return;
         }
         ticking = true;
@@ -3871,6 +4457,7 @@ public final class IceAgent implements IceTransport {
             setPairState(pair, IceCandidatePairState.SUCCEEDED);
             pair.nominated = true;
             pair.lastConsentNanos = clock.nanos();
+            pair.unconfirmed = false;
             updateSelection();
             updateState();
             return;
@@ -3883,13 +4470,20 @@ public final class IceAgent implements IceTransport {
         lock.lock();
         try {
             // a failed generation checks no pair, not even one of a candidate that arrived after the failure
-            if (closed || remoteParameters == null || state == IceTransportState.FAILED) {
+            if (closed || !canCheck() || state == IceTransportState.FAILED) {
                 ticking = false;
                 return;
             }
             var next = nextPairToCheck();
             if (next == null) {
-                ticking = false;
+                var delayedStart = nextDelayedStart();
+                if (delayedStart != Long.MIN_VALUE) {
+                    // a pair waits for its start delay: the pacing resumes when it runs out, and never within `Ta`
+                    var paced = clock.nanos() + pacingNanos();
+                    scheduler.scheduleAt(delayedStart - paced < 0 ? paced : delayedStart, this::tick);
+                } else {
+                    ticking = false;
+                }
                 updateState();
                 return;
             }
@@ -3943,9 +4537,11 @@ public final class IceAgent implements IceTransport {
     /// section 7.3.1.4) and the nominating check takes its place. Skipping it would lose the nomination for good
     /// whenever the round trip exceeds `Ta`, the time the nominating check waits in the queue.
     private CheckPair nextPairToCheck() {
+        // one clock read per tick, and none without start delays
+        var elapsed = startDelays.isEmpty() || !pacStarted ? -1L : Math.max(0, clock.nanos() - pacStartNanos);
         while (!triggered.isEmpty()) {
             var pair = triggered.poll();
-            if (!pairs.contains(pair) || pair.state == IceCandidatePairState.FAILED) {
+            if (!pairs.contains(pair) || pair.state == IceCandidatePairState.FAILED || !checkable(pair)) {
                 continue;
             }
             if (pair.inFlight == null) {
@@ -3957,29 +4553,36 @@ public final class IceAgent implements IceTransport {
             }
         }
         for (var pair : pairs) {
-            if (pair.state == IceCandidatePairState.WAITING) {
+            if (pair.state == IceCandidatePairState.WAITING && checkable(pair) && started(pair, elapsed)) {
                 return pair;
             }
         }
-        // one pass collects the foundations a check is waiting or running on, so the frozen pairs are tested in
-        // constant time each instead of rescanning the checklist per pair
-        var busy = busyFoundations;
-        busy.clear();
+        // the foundations are collected only when a frozen pair could be checked, so a checklist with nothing frozen
+        // allocates no set entry per tick
         var frozen = false;
         for (var pair : pairs) {
-            switch (pair.state) {
-                case WAITING, IN_PROGRESS -> busy.add(pair.foundation());
-                case FROZEN -> frozen = true;
-                default -> {
-                }
+            if (pair.state == IceCandidatePairState.FROZEN && checkable(pair) && started(pair, elapsed)) {
+                frozen = true;
+                break;
             }
         }
         if (!frozen) {
             return null;
         }
+        // one pass collects the foundations a check is running on, so the frozen pairs are tested in constant time
+        // each instead of rescanning the checklist per pair; every pair that could be checked while waiting was
+        // returned above, so a waiting pair here keeps no foundation busy
+        var busy = busyFoundations;
+        busy.clear();
+        for (var pair : pairs) {
+            if (pair.state == IceCandidatePairState.IN_PROGRESS) {
+                busy.add(pair.foundation());
+            }
+        }
         try {
             for (var pair : pairs) {
-                if (pair.state == IceCandidatePairState.FROZEN && !busy.contains(pair.foundation())) {
+                if (pair.state == IceCandidatePairState.FROZEN && !busy.contains(pair.foundation()) && checkable(pair)
+                        && started(pair, elapsed)) {
                     setPairState(pair, IceCandidatePairState.WAITING);
                     return pair;
                 }
@@ -3988,6 +4591,44 @@ public final class IceAgent implements IceTransport {
         } finally {
             busy.clear();
         }
+    }
+
+    /// {@return whether a pair may be checked at all: the application's filter enables it and credentials to check it
+    /// with are known}; the caller holds [#lock].
+    private boolean checkable(CheckPair pair) {
+        return !pair.disabled && credentialsOf(pair) != null;
+    }
+
+    /// {@return whether the start delay of a pair ran out, so its ordinary checks may start}
+    ///
+    /// The delay counts from the start of the remote generation's checks, the start of its
+    /// patiently-awaiting-connectivity timer. Triggered checks, which answer the peer's own, never wait for it.
+    ///
+    /// @param elapsed the nanoseconds since the remote generation's checks started, or `-1` when they have not or no
+    ///                start delay is configured
+    private static boolean started(CheckPair pair, long elapsed) {
+        var delay = pair.startDelayNanos;
+        return delay == 0 || elapsed >= delay;
+    }
+
+    /// {@return the time on the agent's clock at which the first pair that only waits for its start delay may start,
+    /// or [Long#MIN_VALUE] when no pair waits for one}; the caller holds [#lock].
+    private long nextDelayedStart() {
+        if (startDelays.isEmpty() || !pacStarted) {
+            return Long.MIN_VALUE;
+        }
+        var elapsed = clock.nanos() - pacStartNanos;
+        var soonest = -1L;
+        for (var pair : pairs) {
+            var delay = pair.startDelayNanos;
+            if (delay > elapsed && (pair.state == IceCandidatePairState.WAITING
+                    || pair.state == IceCandidatePairState.FROZEN) && checkable(pair)) {
+                if (soonest < 0 || delay < soonest) {
+                    soonest = delay;
+                }
+            }
+        }
+        return soonest < 0 ? Long.MIN_VALUE : pacStartNanos + soonest;
     }
 
     /// Runs the check scheduling of one `Ta` tick, sending what it picks, as the agent's timer does; for benchmarks.
@@ -4005,17 +4646,159 @@ public final class IceAgent implements IceTransport {
         }
     }
 
+    /// Marks every pair of the checklist valid, answered now with a round-trip time that grows with its place in the
+    /// checklist from 10 ms, as answered checks would; for benchmarks.
+    void validateForBenchmark() {
+        lock.lock();
+        try {
+            var now = clock.nanos();
+            var index = 0;
+            for (var pair : pairs) {
+                var check = pair.inFlight;
+                if (check != null) {
+                    pair.inFlight = null;
+                    check.cancel();
+                    checks.remove(check.id);
+                }
+                setPairState(pair, IceCandidatePairState.SUCCEEDED);
+                pair.lastConsentNanos = now;
+                pair.currentRtt = Duration.ofMillis(10 + index++);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /// {@return the pair the selection policy prefers now, the choice the agent makes at each answered check, or
+    /// `null` when it prefers none}; for benchmarks.
+    IceCandidatePair preferredForBenchmark() {
+        lock.lock();
+        try {
+            var preferred = preferredPair();
+            return preferred == null ? null : preferred.toPublic();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /// {@return whether a pair is nominated and valid, so the controlling agent nominates no other}; the caller holds
     /// [#lock].
     private boolean nominationDone() {
-        return pairs.stream().anyMatch(pair -> pair.nominated && pair.state == IceCandidatePairState.SUCCEEDED);
+        for (var pair : pairs) {
+            if (pair.nominated && pair.state == IceCandidatePairState.SUCCEEDED && !pair.disabled) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// {@return whether a check of `pair` should carry `USE-CANDIDATE`}; the caller holds [#lock].
     ///
-    /// Under [Nomination#AGGRESSIVE] every check of the controlling agent does.
+    /// Under [Nomination#AGGRESSIVE] every check of the controlling agent does that the selection policy allows.
     private boolean shouldNominate(CheckPair pair) {
-        return role == IceRole.CONTROLLING && (aggressiveNomination || pair == nominating);
+        return role == IceRole.CONTROLLING
+                && (pair == nominating || aggressiveNomination && !pair.measuredOnly
+                && (renomination == null || renomination != nominating) && mayNominate(pair));
+    }
+
+    /// {@return whether the selection policy lets `pair` be nominated now; `true` without a policy or when it
+    /// throws}; the caller holds [#lock].
+    private boolean mayNominate(CheckPair pair) {
+        if (selectionPolicy == StandardPairSelectionPolicy.INSTANCE) {
+            return true;
+        }
+        try {
+            return selectionPolicy.mayNominate(pair.toPublic(), pair.statistics(pair == selected));
+        } catch (RuntimeException exception) {
+            if (LOGGER.isLoggable(Level.WARNING)) {
+                LOGGER.log(Level.WARNING, "the ICE pair selection policy failed; the nomination is allowed", exception);
+            }
+            return true;
+        }
+    }
+
+    /// {@return the valid pair the selection policy prefers and lets be nominated, or `null` without a policy, when it
+    /// prefers none, names a pair that is not valid, or throws}; the caller holds [#lock].
+    ///
+    /// The valid pairs it chooses from are those [#bestValid()] considers, the disabled ones left out, in checklist
+    /// order, highest priority first.
+    private CheckPair preferredPair() {
+        if (selectionPolicy == StandardPairSelectionPolicy.INSTANCE || role != IceRole.CONTROLLING) {
+            return null;
+        }
+        var now = clock.nanos();
+        var valid = new ArrayList<CheckPair>();
+        var statistics = new ArrayList<IceCandidatePairStatistics>();
+        for (var pair : pairs) {
+            if (usable(pair, now)) {
+                valid.add(pair);
+                statistics.add(pair.statistics(pair == selected));
+            }
+        }
+        if (valid.isEmpty()) {
+            return null;
+        }
+        Optional<IceCandidatePair> choice;
+        try {
+            choice = selectionPolicy.preferred(Collections.unmodifiableList(statistics));
+        } catch (RuntimeException exception) {
+            if (LOGGER.isLoggable(Level.WARNING)) {
+                LOGGER.log(Level.WARNING, "the ICE pair selection policy failed; no pair is preferred", exception);
+            }
+            return null;
+        }
+        if (choice == null || choice.isEmpty()) {
+            return null;
+        }
+        var wanted = choice.get();
+        for (var index = 0; index < valid.size(); index++) {
+            if (statistics.get(index).pair().equals(wanted)) {
+                var pair = valid.get(index);
+                return mayNominate(pair) ? pair : null;
+            }
+        }
+        return null;
+    }
+
+    /// {@return whether a pair can carry data now: valid, enabled, its consent not expired and answered within the
+    /// consent expiry}; the caller holds [#lock].
+    private boolean usable(CheckPair pair, long now) {
+        return pair.state == IceCandidatePairState.SUCCEEDED && !pair.consentExpired && !pair.disabled
+                && !pair.unconfirmed
+                && (liteToLite() || now - pair.lastConsentNanos < timers.consentExpiry().toNanos());
+    }
+
+    /// Moves a controlling agent's nomination to the pair its selection policy prefers, when that is a valid pair
+    /// other than the selected one and no nomination runs; the caller holds [#lock].
+    ///
+    /// Called when a check or a consent check is answered, the rate at which the statistics the policy reads change.
+    private void followPreference() {
+        if (selectionPolicy == StandardPairSelectionPolicy.INSTANCE || role != IceRole.CONTROLLING || lite
+                || nominating != null || selected == null || selected == retained || closed
+                || state == IceTransportState.FAILED) {
+            return;
+        }
+        var preferred = preferredPair();
+        if (preferred != null && preferred != selected) {
+            startRenomination(preferred);
+        }
+    }
+
+    /// Nominates `pair` in place of the nominated one: a nominating check is sent on it first, and the agent keeps
+    /// sending on the selected pair until it succeeds, when every other pair stops being nominated and `pair` is
+    /// selected; the caller holds [#lock].
+    ///
+    /// A nominating check that fails leaves the nomination and the selection as they were.
+    private void startRenomination(CheckPair pair) {
+        if (nominating == pair) {
+            return;
+        }
+        nominating = pair;
+        renomination = pair;
+        // at most one entry per pair, however often an application moves back and forth
+        triggered.remove(pair);
+        triggered.addFirst(pair);
+        ensureTicking();
     }
 
     /// {@return whether a consent check of `pair` should carry `USE-CANDIDATE`}: it does on the pair the controlling
@@ -4029,7 +4812,7 @@ public final class IceAgent implements IceTransport {
     /// Sends a connectivity or consent check on a pair and schedules its retransmission; the caller holds [#lock].
     private void sendCheck(CheckPair pair, boolean useCandidate, boolean consent) {
         var credentialsLocal = pair == retained && retainedLocal != null ? retainedLocal : localParameters;
-        var credentialsRemote = pair == retained && retainedRemote != null ? retainedRemote : remoteParameters;
+        var credentialsRemote = credentialsOf(pair);
         if (credentialsRemote == null) {
             return;
         }
@@ -4070,19 +4853,7 @@ public final class IceAgent implements IceTransport {
             }
             return;
         }
-        var attributes = new ArrayList<StunAttribute>(5);
-        attributes.add(new Username(credentialsRemote.usernameFragment() + ":" + credentialsLocal.usernameFragment()));
-        attributes.add(new Priority(peerReflexivePriority(pair.local)));
-        attributes.add(role == IceRole.CONTROLLING ? new IceControlling(tieBreaker) : new IceControlled(tieBreaker));
-        if (useCandidate) {
-            attributes.add(new UseCandidate());
-        }
-        var request = StunMessage.request(StunMethod.BINDING, attributes).withDialect(stunDialect);
-        var encoded = checkCustomizer == IceCheckCustomizer.NONE
-                ? request.encode(credentialsRemote.key(), StunIntegrity.HMAC_SHA1, true)
-                : customizedCheck(request, pair, useCandidate, credentialsRemote.key());
-        var reliable = pair.local.protocol == IceProtocol.TCP;
-        var check = new Check(request.transactionId(), pair, encoded, useCandidate, consent, role, reliable);
+        var check = newCheck(pair, credentialsLocal, credentialsRemote, useCandidate, consent, null);
         checks.put(check.id, check);
         if (!consent) {
             pair.inFlight = check;
@@ -4095,6 +4866,29 @@ public final class IceAgent implements IceTransport {
         // consent checks are counted in both, as responsesReceived counts their answers
         pair.requestsSent++;
         transmitCheck(check);
+    }
+
+    /// {@return a Binding request from `pair`'s local candidate to its remote one, encoded and signed with
+    /// `remote`'s key, as a check not yet recorded}; the caller holds [#lock].
+    ///
+    /// @param measurement the measurement a probe answers, or `null` for a connectivity or consent check
+    private Check newCheck(CheckPair pair, IceParameters local, IceCredentials remote, boolean useCandidate,
+                           boolean consent, Measurement measurement) {
+        var attributes = new ArrayList<StunAttribute>(5);
+        attributes.add(new Username(remote.usernameFragment() + ":" + local.usernameFragment()));
+        attributes.add(new Priority(peerReflexivePriority(pair.local)));
+        attributes.add(role == IceRole.CONTROLLING ? new IceControlling(tieBreaker) : new IceControlled(tieBreaker));
+        if (useCandidate) {
+            attributes.add(new UseCandidate());
+        }
+        var request = StunMessage.request(StunMethod.BINDING, attributes).withDialect(stunDialect);
+        var key = remote.integrityKey();
+        var encoded = checkCustomizer == IceCheckCustomizer.NONE
+                ? request.encode(key, StunIntegrity.HMAC_SHA1, true)
+                : customizedCheck(request, pair, useCandidate, key);
+        var reliable = pair.local.protocol == IceProtocol.TCP;
+        return new Check(request.transactionId(), pair, encoded, useCandidate, consent, role, reliable, key,
+                measurement);
     }
 
     /// Transmits a check once and schedules the next retransmission or its timeout; the caller holds [#lock].
@@ -4120,7 +4914,7 @@ public final class IceAgent implements IceTransport {
                     : rto << Math.min(check.transmissions, 30);
         }
         check.transmissions++;
-        check.timer = scheduler.schedule(wait, () -> onCheckTimer(check));
+        check.timer = scheduler.scheduleAt(check.sentAt + wait, () -> onCheckTimer(check));
     }
 
     /// Cancels the check in flight on a pair, as RFC 8445 section 7.3.1.4 defines cancellation: it is not
@@ -4131,16 +4925,16 @@ public final class IceAgent implements IceTransport {
         pair.inFlight = null;
         check.cancel();
         check.cancelled = true;
-        long left;
+        long due;
         if (check.reliable) {
-            left = timers.reliableCheckTimeout().toNanos() - (clock.nanos() - check.sentAt);
+            due = check.sentAt + timers.reliableCheckTimeout().toNanos();
         } else {
             var schedule = timers.checkRetransmission();
             var rto = check.rto;
             var total = rto * ((1L << Math.min(schedule.maxTransmissions() - 1, 30)) - 1) + rto * schedule.lastWaitMultiplier();
-            left = total - (clock.nanos() - check.firstSentAt);
+            due = check.firstSentAt + total;
         }
-        check.timer = scheduler.schedule(Math.max(0, left), () -> onCheckTimer(check));
+        check.timer = scheduler.scheduleAt(due, () -> onCheckTimer(check));
     }
 
     /// Retransmits a check or fails its pair when its schedule ends; a cancelled check is only forgotten.
@@ -4161,6 +4955,11 @@ public final class IceAgent implements IceTransport {
             }
             checks.remove(check.id);
             if (check.consent) {
+                return;
+            }
+            if (check.measurement != null) {
+                check.measurement.unanswered(check);
+                measured.signalAll();
                 return;
             }
             if (check.pair.inFlight == check) {
@@ -4484,7 +5283,7 @@ public final class IceAgent implements IceTransport {
     private void closeAfterLinger(List<TcpLink> links) {
         var deadline = System.nanoTime() + TcpLink.CLOSE_LINGER.toNanos();
         try {
-            logContext.start(runtime.threads(ParleyThreadRole.SHORT_LIVED), () -> {
+            ContextThreads.start(logContext, runtime.threads(ParleyThreadRole.SHORT_LIVED), () -> {
                 for (var link : links) {
                     link.awaitEnd(Duration.ofNanos(Math.max(0, deadline - System.nanoTime())));
                     link.close();
@@ -4817,11 +5616,12 @@ public final class IceAgent implements IceTransport {
             var remote = findRemote(source, local.protocol);
             if (remote == null) {
                 var priority = request.attribute(Priority.class).map(Priority::priority).orElse(0L);
+                var inherited = candidateCredentialsNamed(username.substring(username.indexOf(':') + 1));
                 var prflx = new IceCandidate(randomFoundation(), COMPONENT, local.protocol, priority,
                         IceCandidate.hostString(source), source.getPort(), IceCandidateType.PEER_REFLEXIVE,
                         local.protocol == IceProtocol.TCP ? Optional.of(IceTcpType.ACTIVE) : Optional.empty(),
-                        Optional.empty(), peerReflexiveUfrag(), Optional.empty());
-                remote = addRemote(prflx, source);
+                        Optional.empty(), peerReflexiveUfrag(inherited), Optional.empty());
+                remote = addRemote(prflx, source, inherited);
                 if (remote == null) {
                     return;
                 }
@@ -4829,6 +5629,7 @@ public final class IceAgent implements IceTransport {
             var pair = findPair(local, source);
             if (pair == null && local.path instanceof TcpPassivePath) {
                 pair = new CheckPair(local, remote, generation, localParameters.usernameFragment());
+                admit(pair);
                 setPairState(pair, IceCandidatePairState.WAITING);
                 pairs.add(pair);
                 routes.put(new PairKey(local, source), pair);
@@ -4865,6 +5666,7 @@ public final class IceAgent implements IceTransport {
                 if (verdict == RequestReplayCache.Verdict.FRESH) {
                     pair.lastConsentNanos = arrival;
                     pair.consentExpired = false;
+                    pair.unconfirmed = false;
                 }
                 if (useCandidate) {
                     nominate(pair);
@@ -4882,7 +5684,7 @@ public final class IceAgent implements IceTransport {
                     return;
                 }
             }
-            if (remoteParameters == null) {
+            if (pair.disabled || credentialsOf(pair) == null) {
                 return;
             }
             switch (pair.state) {
@@ -4915,14 +5717,36 @@ public final class IceAgent implements IceTransport {
         }
     }
 
-    /// {@return the username fragment a peer-reflexive candidate carries: the peer's, when a candidate's `ufrag`
-    /// attribute can hold it, which a [lenient][IceCredentials#lenient(String,byte\[\])] one may not}; the caller
-    /// holds [#lock].
-    private Optional<String> peerReflexiveUfrag() {
-        if (remoteParameters == null || !IceCandidate.isIceChars(remoteParameters.usernameFragment())) {
+    /// {@return the username fragment a peer-reflexive candidate carries: that of its inherited credentials, else the
+    /// peer's, when a candidate's `ufrag` attribute can hold it, which a
+    /// [lenient][IceCredentials#lenient(String,byte\[\])] one may not}; the caller holds [#lock].
+    ///
+    /// @param inherited the credentials the candidate inherited from a remote candidate, or `null`
+    private Optional<String> peerReflexiveUfrag(IceCredentials inherited) {
+        var ufrag = inherited != null ? inherited.usernameFragment()
+                : remoteParameters != null ? remoteParameters.usernameFragment() : null;
+        if (ufrag == null || !IceCandidate.isIceChars(ufrag)) {
             return Optional.empty();
         }
-        return Optional.of(remoteParameters.usernameFragment());
+        return Optional.of(ufrag);
+    }
+
+    /// {@return the credentials of a remote candidate of the generation whose username fragment is `ufrag`, or `null`
+    /// when `ufrag` is the peer's or no candidate carries credentials of its own with it}; the caller holds [#lock].
+    ///
+    /// A check names the sender's username fragment after the colon of its `USERNAME`, so a check from a server of a
+    /// pool that arrives from an address the agent does not know names the credentials to check that address with.
+    private IceCredentials candidateCredentialsNamed(String ufrag) {
+        if (!candidateCredentials || remoteParameters != null && remoteParameters.usernameFragment().equals(ufrag)) {
+            return null;
+        }
+        for (var remote : remotes) {
+            var own = remote.credentials;
+            if (own != null && own.usernameFragment().equals(ufrag)) {
+                return own;
+            }
+        }
+        return null;
     }
 
     /// {@return a check request encoded and signed with `key`, with the customizer's attributes after the agent's}
@@ -5027,12 +5851,15 @@ public final class IceAgent implements IceTransport {
                 return check != null;
             }
             var pair = check.pair;
-            var credentials = pair == retained && retainedRemote != null ? retainedRemote : remoteParameters;
-            if (credentials == null || !response.verifyIntegrity(credentials.key())) {
+            if (!response.verifyIntegrity(check.key)) {
                 return true;
             }
             checks.remove(check.id);
             check.cancel();
+            if (check.measurement != null) {
+                completeProbe(check, response, local, link, source, arrival);
+                return true;
+            }
             if (!response.unknownComprehensionRequired().isEmpty()) {
                 if (!check.consent && pair.inFlight == check) {
                     pair.inFlight = null;
@@ -5082,11 +5909,13 @@ public final class IceAgent implements IceTransport {
                 }
                 if (response.messageClass() == StunClass.SUCCESS_RESPONSE) {
                     pair.lastConsentNanos = arrival;
+                    pair.unconfirmed = false;
                     if (selected == null) {
                         // a fallback pair whose consent had lapsed could not be selected until now
                         updateSelection();
                         scheduleNomination();
                     }
+                    followPreference();
                     updateState();
                 } else if (response.errorCode().map(ErrorCode::code).orElse(0) == ErrorCode.FORBIDDEN) {
                     // an authenticated 403 revokes consent at once (RFC 7675 section 5.2)
@@ -5132,6 +5961,7 @@ public final class IceAgent implements IceTransport {
             var wasValid = pair.state == IceCandidatePairState.SUCCEEDED;
             setPairState(pair, IceCandidatePairState.SUCCEEDED);
             pair.lastConsentNanos = arrival;
+            pair.unconfirmed = false;
             // Expiring consent cancelled the pair's checks, so this answers a check sent after it: a new successful
             // check, not a late consent response (RFC 7675 section 5.1), gives the pair consent back, so a pair the
             // peer moves back to can be selected and kept as a standby again.
@@ -5150,8 +5980,24 @@ public final class IceAgent implements IceTransport {
                 probeRebinding(pair);
             }
             if (check.useCandidate && role == IceRole.CONTROLLING) {
-                nominate(pair);
-                nominating = null;
+                var renominating = renomination != null && renomination == nominating;
+                if (!renominating) {
+                    nominate(pair);
+                    nominating = null;
+                } else if (pair == nominating) {
+                    // make-before-break: the pair the agent moves to is nominated, so the one it leaves stops being
+                    // the nomination, and the selection follows
+                    for (var other : pairs) {
+                        if (other != pair) {
+                            other.nominated = false;
+                        }
+                    }
+                    nominate(pair);
+                    nominating = null;
+                    renomination = null;
+                }
+                // a nominating check of another pair answered while the agent moves to a new one stays unnominated:
+                // the move stands
             } else if (pair.useCandidateReceived && role == IceRole.CONTROLLED) {
                 nominate(pair);
             }
@@ -5159,6 +6005,7 @@ public final class IceAgent implements IceTransport {
                 scheduleNomination();
             }
             updateSelection();
+            followPreference();
             updateState();
             ensureTicking();
             return true;
@@ -5224,7 +6071,28 @@ public final class IceAgent implements IceTransport {
         if (role != IceRole.CONTROLLING || nominating != null || nominationDone() || closed) {
             return;
         }
-        var best = bestValid();
+        CheckPair best;
+        if (selectionPolicy == StandardPairSelectionPolicy.INSTANCE) {
+            best = bestValid();
+        } else {
+            var preferred = preferredPair();
+            if (preferred != null) {
+                // the policy chose: no pair of higher priority is waited for
+                nominating = preferred;
+                triggered.addFirst(preferred);
+                ensureTicking();
+                return;
+            }
+            best = bestNominable();
+            if (best == null) {
+                if (bestValid() != null) {
+                    // the policy refused every valid pair for now: it is asked again after the nomination delay, as
+                    // well as at the next answered check
+                    retryNominationAt(clock.nanos() + timers.nominationDelay().toNanos());
+                }
+                return;
+            }
+        }
         if (best == null) {
             return;
         }
@@ -5239,9 +6107,15 @@ public final class IceAgent implements IceTransport {
             ensureTicking();
             return;
         }
+        retryNominationAt(firstValidNanos + timers.nominationDelay().toNanos());
+    }
+
+    /// Schedules [#scheduleNomination()] to run again at `dueNanos` on the agent's clock, unless a run is already
+    /// scheduled; the caller holds [#lock].
+    private void retryNominationAt(long dueNanos) {
         if (!nominationScheduled) {
             nominationScheduled = true;
-            scheduler.schedule(timers.nominationDelay().toNanos() - elapsed, () -> {
+            scheduler.scheduleAt(dueNanos, () -> {
                 lock.lock();
                 try {
                     nominationScheduled = false;
@@ -5252,6 +6126,25 @@ public final class IceAgent implements IceTransport {
                 }
             });
         }
+    }
+
+    /// {@return the first pair [#bestValid()] would choose that the selection policy lets be nominated, or `null`};
+    /// the caller holds [#lock].
+    private CheckPair bestNominable() {
+        var now = clock.nanos();
+        CheckPair stale = null;
+        for (var pair : pairs) {
+            if (!usable(pair, now) || !mayNominate(pair)) {
+                continue;
+            }
+            if (now - pair.lastConsentNanos < timers.disconnectedAfter().toNanos()) {
+                return pair;
+            }
+            if (stale == null) {
+                stale = pair;
+            }
+        }
+        return stale;
     }
 
     /// Concludes the checklist once a nominated pair is selected: no pair is formed for a candidate that arrives later;
@@ -5300,8 +6193,7 @@ public final class IceAgent implements IceTransport {
         var now = clock.nanos();
         CheckPair stale = null;
         for (var pair : pairs) {
-            if (pair.state == IceCandidatePairState.SUCCEEDED && !pair.consentExpired
-                    && (liteToLite() || now - pair.lastConsentNanos < timers.consentExpiry().toNanos())) {
+            if (usable(pair, now)) {
                 if (now - pair.lastConsentNanos < timers.disconnectedAfter().toNanos()) {
                     return pair;
                 }
@@ -5340,7 +6232,8 @@ public final class IceAgent implements IceTransport {
         }
         CheckPair candidate = null;
         for (var pair : pairs) {
-            if (pair.state != IceCandidatePairState.SUCCEEDED || pair.consentExpired || !pair.nominated) {
+            if (pair.state != IceCandidatePairState.SUCCEEDED || pair.consentExpired || !pair.nominated
+                    || pair.disabled || pair.unconfirmed) {
                 continue;
             }
             // the checklist is sorted by priority: among nominated pairs of the highest one, the latest nominated,
@@ -5361,7 +6254,8 @@ public final class IceAgent implements IceTransport {
             candidate = retained;
         }
         if (candidate == null && !lite && (role == IceRole.CONTROLLING || concluded)) {
-            candidate = bestValid();
+            var preferred = preferredPair();
+            candidate = preferred != null ? preferred : bestValid();
         }
         if (candidate != null && candidate != retained && retained != null) {
             routes.values().remove(retained);
@@ -5534,9 +6428,9 @@ public final class IceAgent implements IceTransport {
     private void scheduleConsent(CheckPair pair) {
         var interval = timers.consentInterval().toNanos();
         var jittered = (long) (interval * (0.8 + 0.4 * ThreadLocalRandom.current().nextDouble()));
-        var untilExpiry = Math.max(pair.lastConsentNanos, pair.consentStartNanos) + timers.consentExpiry().toNanos()
-                - clock.nanos();
-        pair.consentTimer = scheduler.schedule(Math.max(0, Math.min(jittered, untilExpiry)), () -> consentTick(pair));
+        var expiresAt = Math.max(pair.lastConsentNanos, pair.consentStartNanos) + timers.consentExpiry().toNanos();
+        var next = clock.nanos() + jittered;
+        pair.consentTimer = scheduler.scheduleAt(expiresAt - next < 0 ? expiresAt : next, () -> consentTick(pair));
     }
 
     /// {@return whether consent on `pair` ran out at the deadline of RFC 7675 section 5.1, and has now been expired}
@@ -5578,7 +6472,8 @@ public final class IceAgent implements IceTransport {
         try {
             pair.consentTimer = null;
             var standby = pair != selected && pair != retained;
-            if (closed || standby && (pair.state != IceCandidatePairState.SUCCEEDED || pair.consentExpired || lite)) {
+            if (closed || standby && (pair.state != IceCandidatePairState.SUCCEEDED || pair.consentExpired || lite
+                    || pair.disabled)) {
                 return;
             }
             var now = clock.nanos();
@@ -5755,7 +6650,8 @@ public final class IceAgent implements IceTransport {
             if (pair == selected || pair == retained) {
                 continue;
             }
-            if (kept < MAX_STANDBY_PAIRS && pair.state == IceCandidatePairState.SUCCEEDED && !pair.consentExpired) {
+            if (kept < MAX_STANDBY_PAIRS && pair.state == IceCandidatePairState.SUCCEEDED && !pair.consentExpired
+                    && !pair.disabled) {
                 kept++;
                 if (pair.consentTimer == null) {
                     startConsent(pair);
@@ -5775,7 +6671,8 @@ public final class IceAgent implements IceTransport {
     private boolean answeringStandby(CheckPair pair, long now) {
         for (var other : pairs) {
             if (other != pair && other.state == IceCandidatePairState.SUCCEEDED && !other.consentExpired
-                    && (!lite || other.nominated) && now - other.lastConsentNanos < timers.disconnectedAfter().toNanos()) {
+                    && !other.disabled && (!lite || other.nominated)
+                    && now - other.lastConsentNanos < timers.disconnectedAfter().toNanos()) {
                 return true;
             }
         }
@@ -5790,7 +6687,7 @@ public final class IceAgent implements IceTransport {
         var start = clock.nanos();
         pacStarted = true;
         pacStartNanos = start;
-        scheduler.schedule(pacNanos(), () -> {
+        scheduler.scheduleAt(start + pacNanos(), () -> {
             lock.lock();
             try {
                 if (pacStarted && pacStartNanos == start) {
@@ -5844,19 +6741,22 @@ public final class IceAgent implements IceTransport {
         }
         // a lite agent checks no pair of its own and expires no standby one, so only the peer's fresh checks keep it
         // alive
+        // a disabled pair may be enabled again, and a pair the application left without credentials may get them, so
+        // neither lets the generation fail
         var anyAlive = lite && !liteToLite() ? liteChecksAlive()
-                : !deferred.isEmpty() || pairs.stream().anyMatch(pair -> pair.state != IceCandidatePairState.FAILED);
+                : !deferred.isEmpty() || pairs.stream().anyMatch(pair -> pair.state != IceCandidatePairState.FAILED
+                || pair.disabled);
         // RFC 8863 holds a failure back until the timer runs out, as a peer-reflexive candidate may still turn up,
         // and lets the timer stand in for an end-of-candidates indication the peer never sends
         var exhausted = !anyAlive && gatheringState == IceGatheringState.COMPLETE
                 && (pacExpired() || muxRouteRefused && remoteEndOfCandidates);
         // a checklist the peer's candidates left empty (none could be paired) is exhausted too, so only an agent
         // without remote parameters, whose timer has not started, stays NEW
-        if (exhausted && remoteParameters != null) {
+        if (exhausted && canCheck()) {
             setState(IceTransportState.FAILED);
         } else if (state == IceTransportState.CONNECTED || state == IceTransportState.COMPLETED) {
             setState(anyAlive ? IceTransportState.CHECKING : IceTransportState.DISCONNECTED);
-        } else if (state == IceTransportState.NEW && remoteParameters != null && !pairs.isEmpty()) {
+        } else if (state == IceTransportState.NEW && canCheck() && !pairs.isEmpty()) {
             setState(IceTransportState.CHECKING);
         }
     }
@@ -5880,7 +6780,7 @@ public final class IceAgent implements IceTransport {
             return false;
         }
         if (liteSilenceTimer == null) {
-            liteSilenceTimer = scheduler.schedule(deadline - now, () -> {
+            liteSilenceTimer = scheduler.scheduleAt(deadline, () -> {
                 lock.lock();
                 try {
                     liteSilenceTimer = null;
@@ -5994,17 +6894,25 @@ public final class IceAgent implements IceTransport {
             if (next.isEmpty()) {
                 return;
             }
-            try {
-                listener.accept(next.get());
-            } catch (RuntimeException exception) {
-                if (LOGGER.isLoggable(Level.WARNING)) {
-                    LOGGER.log(Level.WARNING, "the ICE event listener failed", exception);
-                }
+            deliver(listener, next.get());
+            for (var added : eventListeners) {
+                deliver(added, next.get());
             }
-            // the library never interrupts this thread, so an interrupt status is one the listener left set, which
-            // would otherwise make the next take throw and end the loop before the events still to come
-            Thread.interrupted();
         }
+    }
+
+    /// Calls one listener with an event, logging a failure; on the dispatcher thread.
+    private static void deliver(Consumer<? super IceEvent> target, IceEvent event) {
+        try {
+            target.accept(event);
+        } catch (RuntimeException exception) {
+            if (LOGGER.isLoggable(Level.WARNING)) {
+                LOGGER.log(Level.WARNING, "the ICE event listener failed", exception);
+            }
+        }
+        // the library never interrupts this thread, so an interrupt status is one the listener left set, which
+        // would otherwise make the next take throw and end the loop before the events still to come
+        Thread.interrupted();
     }
 
     /// Sends the datagrams queued under the lock; called after releasing it.
@@ -6034,7 +6942,7 @@ public final class IceAgent implements IceTransport {
     /// to the pair whether it was written or discarded.
     private static void transmitQueued(CheckPair pair, ByteBuffer datagram) throws IOException {
         switch (pair.local.path) {
-            case RelayPath relay -> AccountedRelay.send(relay.allocation(), datagram, pair.remoteAddress, pair);
+            case RelayPath relay -> relay.allocation().send(datagram, pair.remoteAddress, pair);
             case TcpPassivePath _, TcpActivePath _ -> {
                 var link = pair.link;
                 if (link == null) {
@@ -6151,9 +7059,10 @@ public final class IceAgent implements IceTransport {
 
     /// A remote candidate with its resolved address.
     ///
-    /// @param candidate the candidate as signalled (or learned)
-    /// @param address   the resolved transport address
-    private record RemoteCandidate(IceCandidate candidate, InetSocketAddress address) {
+    /// @param candidate   the candidate as signalled (or learned)
+    /// @param address     the resolved transport address
+    /// @param credentials the credentials of the candidate's checks, or `null` for the peer's
+    private record RemoteCandidate(IceCandidate candidate, InetSocketAddress address, IceCredentials credentials) {
     }
 
     /// The key of a remote candidate: its transport address and protocol.
@@ -6186,6 +7095,47 @@ public final class IceAgent implements IceTransport {
     /// @param remote   the destination
     /// @param datagram the datagram
     private record Outgoing(LocalCandidate local, TcpLink link, InetSocketAddress remote, ByteBuffer datagram) {
+    }
+
+    /// The probes of one [IceAgent#measure(List, Duration)] call; guarded by the agent lock.
+    private static final class Measurement {
+        /// The probes not answered yet, each with the candidate it measures.
+        private final Map<Check, IceCandidate> pending = new HashMap<>();
+
+        /// The round-trip time of each candidate whose probe was answered.
+        private final Map<IceCandidate, Duration> results = new HashMap<>();
+
+        /// Whether the measurement ended before every probe was answered: its timeout ran out, its caller was
+        /// interrupted, or the agent closed.
+        private boolean abandoned;
+
+        /// The timer that abandons the measurement at its timeout, or `null` when no probe was sent.
+        private Scheduler.Scheduled deadline;
+
+        /// Records the round-trip time a probe measured.
+        void answered(Check probe, Duration roundTripTime) {
+            var candidate = pending.remove(probe);
+            if (candidate != null) {
+                results.put(candidate, roundTripTime);
+            }
+        }
+
+        /// Records that a probe was given up without an answer that measures its candidate.
+        void unanswered(Check probe) {
+            pending.remove(probe);
+        }
+
+        /// {@return whether no probe is pending any more}
+        boolean done() {
+            return abandoned || pending.isEmpty();
+        }
+    }
+
+    /// A start delay of [Builder#pairStartDelay(Predicate, Duration)].
+    ///
+    /// @param pairs the pairs it applies to
+    /// @param nanos the delay, in nanoseconds
+    private record StartDelay(Predicate<? super IceCandidatePair> pairs, long nanos) {
     }
 
     /// One outstanding connectivity or consent check.
@@ -6227,11 +7177,17 @@ public final class IceAgent implements IceTransport {
         private boolean cancelled;
 
         /// The retransmission timer.
-        private IceScheduler.Cancellable timer;
+        private Scheduler.Scheduled timer;
+
+        /// The key the check was signed with, which its response verifies under.
+        private final StunKey key;
+
+        /// The measurement a probe check of [IceAgent#measure(List, Duration)] answers, or `null` for any other check.
+        private final Measurement measurement;
 
         /// Creates a check.
         Check(StunTransactionId id, CheckPair pair, ByteBuffer encoded, boolean useCandidate, boolean consent,
-              IceRole role, boolean reliable) {
+              IceRole role, boolean reliable, StunKey key, Measurement measurement) {
             this.id = id;
             this.pair = pair;
             this.encoded = encoded;
@@ -6239,6 +7195,8 @@ public final class IceAgent implements IceTransport {
             this.consent = consent;
             this.role = role;
             this.reliable = reliable;
+            this.key = key;
+            this.measurement = measurement;
         }
 
         /// Cancels the retransmission timer.
@@ -6305,7 +7263,7 @@ public final class IceAgent implements IceTransport {
         private volatile boolean consentExpired;
 
         /// The consent timer.
-        private IceScheduler.Cancellable consentTimer;
+        private Scheduler.Scheduled consentTimer;
 
         /// When the consent timer last started on the pair; a consent tick expires the pair no earlier than the
         /// consent expiry after it, so a pair whose consent lapsed while nothing checked it is asked before it is
@@ -6313,10 +7271,10 @@ public final class IceAgent implements IceTransport {
         private long consentStartNanos = Long.MIN_VALUE;
 
         /// The timer of the answer to a rebinding probe of the selected pair, or `null` while none is awaited.
-        private IceScheduler.Cancellable rebindingProbe;
+        private Scheduler.Scheduled rebindingProbe;
 
         /// The timer of the next TURN channel binding attempt after a failed one, or `null` for none.
-        private IceScheduler.Cancellable channelRetry;
+        private Scheduler.Scheduled channelRetry;
 
         /// The TURN channel bindings that failed while the pair was selected.
         private int channelBindFailures;
@@ -6374,6 +7332,21 @@ public final class IceAgent implements IceTransport {
 
         /// When the last keepalive of two lite agents was sent, `0` before one.
         private long lastKeepaliveNanos;
+
+        /// Whether the application's pair filter disables the pair: it is neither checked, nominated nor selected.
+        private boolean disabled;
+
+        /// Whether the pair filter enabled the pair again while it was valid, so it carries data, and is selected,
+        /// only once a check answered after that, never on the consent it had before it was disabled.
+        private boolean unconfirmed;
+
+        /// Whether a measurement formed the pair, which its own ordinary checks then never nominate, under
+        /// [Nomination#AGGRESSIVE] either: only a nomination the agent or the application chooses does.
+        private boolean measuredOnly;
+
+        /// How long after the remote generation's checks started the pair's ordinary checks may start, from the
+        /// start delays of the builder; `0` for at once.
+        private long startDelayNanos;
 
         /// Creates a pair.
         CheckPair(LocalCandidate local, RemoteCandidate remote, long generation, String usernameFragment) {
@@ -6449,17 +7422,17 @@ public final class IceAgent implements IceTransport {
         MdnsResolver openResolver() throws IOException;
 
         /// {@return the factory of the real multicast responder and a resolver on `stack`, reading their sockets on
-        /// threads of `readers` and measuring time with `clock`}
-        static MdnsFactory multicast(NetworkStack stack, ThreadFactory readers, MonotonicClock clock) {
+        /// the stack's readers of `runtime` and measuring time with its clock}
+        static MdnsFactory multicast(NetworkStack stack, ParleyRuntime runtime) {
             return new MdnsFactory() {
                 @Override
                 public MdnsResponder openResponder() throws IOException {
-                    return MdnsResponder.open(stack, readers, clock);
+                    return MdnsResponder.open(stack, runtime);
                 }
 
                 @Override
                 public MdnsResolver openResolver() throws IOException {
-                    return MdnsResolver.open(stack, readers, clock);
+                    return MdnsResolver.open(stack, runtime);
                 }
             };
         }
@@ -6571,6 +7544,12 @@ public final class IceAgent implements IceTransport {
         /// The peer's credentials known at build time, or `null`.
         private IceCredentials remoteCredentials;
 
+        /// The policy a controlling agent chooses the nominated pair with.
+        private PairSelectionPolicy selectionPolicy = PairSelectionPolicy.standard();
+
+        /// The start delays, in the order they were given.
+        private final List<StartDelay> startDelays = new ArrayList<>();
+
         /// Creates a builder with the defaults.
         private Builder() {
         }
@@ -6598,7 +7577,9 @@ public final class IceAgent implements IceTransport {
         ///
         /// The agent starts its socket readers from the runtime's [ParleyThreadRole#READER] role over a system stack
         /// and from the stack's own factory over any other (see [ParleyRuntime#readerThreads(NetworkStack)]), its
-        /// scheduler and network poller from [ParleyThreadRole#TIMER], its event dispatcher from
+        /// scheduler (unless the runtime has a [scheduler][ParleyRuntime#scheduler()], on which the agent then runs
+        /// its checks, retransmissions, nomination, consent and keep-alives instead) and network poller from
+        /// [ParleyThreadRole#TIMER], its event dispatcher from
         /// [ParleyThreadRole#DISPATCHER], the writers of its ICE-TCP links from [ParleyThreadRole#WRITER], and its
         /// gathering, resolution, connection and closing threads from [ParleyThreadRole#SHORT_LIVED]. Without a
         /// runtime every thread comes from the stack's [NetworkStack#threadFactory()]. A [#clock(MonotonicClock)] or
@@ -6985,6 +7966,53 @@ public final class IceAgent implements IceTransport {
         /// @return this builder
         public Builder remoteCredentials(IceCredentials credentials) {
             this.remoteCredentials = Objects.requireNonNull(credentials, "credentials cannot be null");
+            return this;
+        }
+
+        /// Sets the policy a controlling agent asks which valid pair to nominate and move to;
+        /// [PairSelectionPolicy#standard()] by default, which nominates and selects by pair priority.
+        ///
+        /// @param policy the policy, called at check rate with the agent's lock held
+        /// @return this builder
+        /// @see PairSelectionPolicy
+        public Builder pairSelectionPolicy(PairSelectionPolicy policy) {
+            this.selectionPolicy = Objects.requireNonNull(policy, "policy cannot be null");
+            return this;
+        }
+
+        /// Holds back the first checks of the pairs `pairs` accepts until `delay` after the agent started checking the
+        /// remote generation, so the paths an application prefers get a head start: UDP pairs before TCP ones, a pool's
+        /// nearest server before the others, direct paths before relayed ones (happy eyeballs).
+        ///
+        /// The delay counts from the moment the generation's checks may start, when the peer's credentials, or the
+        /// first remote candidate with credentials of its own, arrive; a pair formed later than its delay, from a
+        /// candidate trickled late, is checked at once. A pair several delays apply to waits for the longest. The
+        /// delay holds back only the ordinary checks the agent schedules on its own: a check of the peer on a delayed
+        /// pair is answered, and the triggered check it causes is sent, at once, since the peer has shown the path
+        /// works. A delayed pair keeps the agent from failing until its checks have run. Each call adds a delay; the
+        /// predicates run once per pair, when the pair is formed, never per check.
+        ///
+        /// {@snippet lang = java :
+        /// var agent = IceAgent.builder()
+        ///         .pairStartDelay(pair -> pair.local().protocol() == IceProtocol.TCP, Duration.ofSeconds(3))
+        ///         .pairStartDelay(pair -> pair.local().type() == IceCandidateType.RELAY, Duration.ofSeconds(1))
+        ///         .build();
+        /// }
+        ///
+        /// @param pairs the pairs the delay applies to, as [IceAgent#statistics()] names them; one that throws is
+        ///              logged and taken as not applying
+        /// @param delay how long after the start of the generation's checks the pairs' first checks may start, zero
+        ///              or positive
+        /// @return this builder
+        /// @throws IllegalArgumentException if `delay` is negative
+        /// @see IceAgent#setPairFilter(Predicate)
+        public Builder pairStartDelay(Predicate<? super IceCandidatePair> pairs, Duration delay) {
+            Objects.requireNonNull(pairs, "pairs cannot be null");
+            Objects.requireNonNull(delay, "delay cannot be null");
+            if (delay.isNegative()) {
+                throw new IllegalArgumentException("delay cannot be negative: " + delay);
+            }
+            startDelays.add(new StartDelay(pairs, Timeouts.nanos(delay)));
             return this;
         }
 

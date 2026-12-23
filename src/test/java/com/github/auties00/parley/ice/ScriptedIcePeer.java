@@ -45,6 +45,15 @@ final class ScriptedIcePeer implements AutoCloseable {
     /// The agent's local parameters, for the requests the peer sends.
     private volatile IceParameters agentParameters;
 
+    /// Guards [#holding] and [#held], so a request is either held or answered, never lost to a release.
+    private final Object holdLock = new Object();
+
+    /// The sockets whose answers are held back until [#release(int)]; guarded by [#holdLock].
+    private final java.util.Set<Integer> holding = new java.util.HashSet<>();
+
+    /// The authentic requests held back, in arrival order; guarded by [#holdLock].
+    private final List<Received> held = new ArrayList<>();
+
     /// One received STUN message.
     record Received(int socket, StunMessage message, InetSocketAddress source) {
     }
@@ -69,6 +78,34 @@ final class ScriptedIcePeer implements AutoCloseable {
 
     void answerWhen(BiPredicate<Integer, StunMessage> policy) {
         this.answer = policy;
+    }
+
+    /// Holds back the answers to the requests socket `index` receives from now on, until [#release(int)], so a test
+    /// decides on simulated time when they arrive.
+    void hold(int index) {
+        synchronized (holdLock) {
+            holding.add(index);
+        }
+    }
+
+    /// Answers every request socket `index` held back, in arrival order, and answers its later requests at once.
+    void release(int index) throws Exception {
+        List<Received> due;
+        synchronized (holdLock) {
+            holding.remove(index);
+            due = held.stream().filter(entry -> entry.socket() == index).toList();
+            held.removeAll(due);
+        }
+        for (var entry : due) {
+            respond(index, entry.message(), entry.source());
+        }
+    }
+
+    /// {@return the requests socket `index` holds back}
+    long heldRequests(int index) {
+        synchronized (holdLock) {
+            return held.stream().filter(entry -> entry.socket() == index).count();
+        }
     }
 
     void agentParameters(IceParameters parameters) {
@@ -121,9 +158,13 @@ final class ScriptedIcePeer implements AutoCloseable {
                 received.add(new Received(index, message, source));
                 if (message.messageClass() == StunClass.REQUEST && message.verifyIntegrity(key)
                         && answer.test(index, message)) {
-                    var response = message.successResponse(List.of(new StunAttribute.XorMappedAddress(source)))
-                            .encode(key, StunIntegrity.HMAC_SHA1, true);
-                    send(index, response, source);
+                    synchronized (holdLock) {
+                        if (holding.contains(index)) {
+                            held.add(new Received(index, message, source));
+                            continue;
+                        }
+                    }
+                    respond(index, message, source);
                 }
             } catch (Exception exception) {
                 if (socket.isClosed()) {
@@ -131,6 +172,13 @@ final class ScriptedIcePeer implements AutoCloseable {
                 }
             }
         }
+    }
+
+    /// Answers a request with a success response signed with the peer's key.
+    private void respond(int index, StunMessage request, InetSocketAddress source) throws Exception {
+        var response = request.successResponse(List.of(new StunAttribute.XorMappedAddress(source)))
+                .encode(key, StunIntegrity.HMAC_SHA1, true);
+        send(index, response, source);
     }
 
     /// {@return the requests received on socket `index`}

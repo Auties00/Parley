@@ -1,20 +1,17 @@
 package com.github.auties00.parley.ice;
 
-import com.github.auties00.parley.diagnostics.ContextLogger;
-import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.MonotonicClock;
+import com.github.auties00.parley.net.Scheduler;
+import com.github.auties00.parley.net.ThreadScheduler;
+import com.github.auties00.parley.timeout.TaskScope;
 
-import java.lang.System.Logger.Level;
-import java.util.PriorityQueue;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.ReentrantLock;
+import java.time.Duration;
 
 /// The timer of an ICE agent: check pacing, retransmissions, nomination, consent and liveness all run as tasks on it.
 ///
-/// Tasks run one at a time, in due order, never on the caller of [#schedule(long,Runnable)], so a task can take the
-/// agent's lock without a reentrancy hazard. The production scheduler runs them on one thread it starts; tests use a
-/// scheduler driven by a hand-advanced clock.
+/// Tasks run one at a time, in due order, never on the caller of [#schedule(long,Runnable)] or
+/// [#scheduleAt(long,Runnable)], so a task can take the agent's lock without a reentrancy hazard. The production timer runs them on a [Scheduler], one the runtime shares
+/// or a [ThreadScheduler] of the agent's own; tests use a timer driven by a hand-advanced clock.
 interface IceScheduler extends AutoCloseable {
     /// Schedules a task.
     ///
@@ -22,7 +19,17 @@ interface IceScheduler extends AutoCloseable {
     ///                   possible
     /// @param task       the task
     /// @return a handle that cancels the task
-    Cancellable schedule(long delayNanos, Runnable task);
+    Scheduler.Scheduled schedule(long delayNanos, Runnable task);
+
+    /// Schedules a task at a time of the agent's clock.
+    ///
+    /// A deadline the agent keeps as a time is scheduled here rather than as a delay, so a clock another thread moves
+    /// while the agent computes it never pushes the task past it.
+    ///
+    /// @param dueNanos the due time on the agent's clock; a time at or before now runs it as soon as possible
+    /// @param task     the task
+    /// @return a handle that cancels the task
+    Scheduler.Scheduled scheduleAt(long dueNanos, Runnable task);
 
     /// Cancels every task and stops the scheduler; later schedules are ignored.
     @Override
@@ -37,158 +44,62 @@ interface IceScheduler extends AutoCloseable {
     default void awaitTermination(long deadline) throws InterruptedException {
     }
 
-    /// A scheduled task that can be cancelled.
-    @FunctionalInterface
-    interface Cancellable {
-        /// Cancels the task; it does not run unless it already started. Cancelling twice has no effect.
-        void cancel();
-    }
+    /// The agent's tasks on a [Scheduler]: closing it cancels them, and closes the scheduler too when the agent owns
+    /// it.
+    final class OnScheduler implements IceScheduler {
+        /// The agent's tasks on the scheduler.
+        private final TaskScope scope;
 
-    /// A scheduler that runs tasks on one thread of a [ThreadFactory], waiting with the thread's timed park.
-    final class ThreadScheduler implements IceScheduler {
-        /// The logger of the scheduler.
-        private static final System.Logger LOGGER = ContextLogger.of(ThreadScheduler.class);
-
-        /// The diagnostic context of the scheduler, captured when it is created.
-        private final LogContext logContext = LogContext.current();
-
-        /// The lock guarding the queue.
-        private final ReentrantLock lock = new ReentrantLock();
-
-        /// Signalled when the queue's head changes or the scheduler closes.
-        private final Condition changed = lock.newCondition();
-
-        /// The pending tasks by due time; guarded by [#lock].
-        private final PriorityQueue<Task> queue = new PriorityQueue<>();
-
-        /// The clock due times are read from.
+        /// The agent's clock, the one due times are given on.
         private final MonotonicClock clock;
 
-        /// The sequence number of the next task, which breaks ties in schedule order; guarded by [#lock].
-        private long sequence;
+        /// The scheduler the agent started for itself, closed with it, or `null` for a shared one.
+        private final ThreadScheduler owned;
 
-        /// Whether [#close()] ran; guarded by [#lock].
-        private boolean closed;
-
-        /// The thread that runs the tasks.
-        private final Thread thread;
-
-        /// Creates the scheduler and starts its thread.
+        /// Creates the agent's scope on a scheduler it shares with other layers, which outlives it.
         ///
-        /// @throws IllegalStateException if `threadFactory` refuses the thread
-        ThreadScheduler(MonotonicClock clock, ThreadFactory threadFactory) {
+        /// @param clock the agent's clock
+        OnScheduler(Scheduler scheduler, MonotonicClock clock) {
+            this(scheduler, clock, null);
+        }
+
+        /// Creates the agent's scope on `scheduler`, closing `owned` with it unless it is `null`.
+        private OnScheduler(Scheduler scheduler, MonotonicClock clock, ThreadScheduler owned) {
+            this.scope = new TaskScope(scheduler);
             this.clock = clock;
-            var thread = threadFactory.newThread(logContext.bind(this::run));
-            if (thread == null) {
-                throw new IllegalStateException("the thread factory refused the ICE timer thread");
-            }
-            this.thread = thread;
-            thread.start();
+            this.owned = owned;
+        }
+
+        /// {@return the agent's tasks on a scheduler of its own, whose thread ends when the agent closes}
+        ///
+        /// @param scheduler the agent's own scheduler, reading the agent's clock
+        static OnScheduler owning(ThreadScheduler scheduler) {
+            return new OnScheduler(scheduler, scheduler.clock(), scheduler);
         }
 
         @Override
-        public Cancellable schedule(long delayNanos, Runnable task) {
-            lock.lock();
-            try {
-                if (closed) {
-                    return () -> {
-                    };
-                }
-                var entry = new Task(clock.nanos() + Math.max(0, delayNanos), sequence++, task);
-                queue.add(entry);
-                if (queue.peek() == entry) {
-                    changed.signalAll();
-                }
-                return () -> entry.cancelled = true;
-            } finally {
-                lock.unlock();
-            }
+        public Scheduler.Scheduled schedule(long delayNanos, Runnable task) {
+            return scope.schedule(delayNanos, task);
         }
 
-        /// Runs due tasks until the scheduler closes.
-        private void run() {
-            while (true) {
-                Task next;
-                lock.lock();
-                try {
-                    while (true) {
-                        if (closed) {
-                            return;
-                        }
-                        var head = queue.peek();
-                        if (head == null) {
-                            changed.await();
-                            continue;
-                        }
-                        var wait = head.due - clock.nanos();
-                        if (wait > 0) {
-                            changed.awaitNanos(wait);
-                            continue;
-                        }
-                        next = queue.poll();
-                        break;
-                    }
-                } catch (InterruptedException exception) {
-                    return;
-                } finally {
-                    lock.unlock();
-                }
-                if (!next.cancelled) {
-                    try {
-                        next.task.run();
-                    } catch (RuntimeException exception) {
-                        if (LOGGER.isLoggable(Level.WARNING)) {
-                            LOGGER.log(Level.WARNING, "an ICE timer task failed", exception);
-                        }
-                    }
-                }
-            }
+        @Override
+        public Scheduler.Scheduled scheduleAt(long dueNanos, Runnable task) {
+            return scope.scheduleAt(clock, dueNanos, task);
         }
 
         @Override
         public void close() {
-            lock.lock();
-            try {
-                closed = true;
-                queue.clear();
-                changed.signalAll();
-            } finally {
-                lock.unlock();
+            scope.close();
+            if (owned != null) {
+                owned.close();
             }
         }
 
         @Override
         public void awaitTermination(long deadline) throws InterruptedException {
-            if (thread != Thread.currentThread()) {
-                IceAgent.joinUntil(thread, deadline);
-            }
-        }
-
-        /// A queued task.
-        private static final class Task implements Comparable<Task> {
-            /// The due time.
-            private final long due;
-
-            /// The schedule order.
-            private final long sequence;
-
-            /// The task.
-            private final Runnable task;
-
-            /// Whether the task was cancelled.
-            private volatile boolean cancelled;
-
-            /// Creates a task.
-            Task(long due, long sequence, Runnable task) {
-                this.due = due;
-                this.sequence = sequence;
-                this.task = task;
-            }
-
-            @Override
-            public int compareTo(Task other) {
-                var byDue = Long.compare(due - other.due, 0);
-                return byDue != 0 ? byDue : Long.compare(sequence, other.sequence);
+            scope.awaitIdle(deadline);
+            if (owned != null) {
+                owned.awaitTermination(Duration.ofNanos(Math.max(0, deadline - System.nanoTime())));
             }
         }
     }

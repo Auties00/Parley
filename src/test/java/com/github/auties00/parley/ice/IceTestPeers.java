@@ -140,18 +140,34 @@ final class IceTestPeers implements AutoCloseable {
         }
     }
 
+    /// Whether a source is on a local link, for the in-memory mDNS links of the tests: the private, link-local and
+    /// loopback sources a host on the link sends from.
+    static final java.util.function.Predicate<java.net.InetAddress> ON_LINK = address -> address.isLoopbackAddress()
+            || address.isLinkLocalAddress() || address.isSiteLocalAddress();
+
+    /// {@return a runtime whose every thread comes from `threads`}
+    static com.github.auties00.parley.net.ParleyRuntime runtime(java.util.concurrent.ThreadFactory threads) {
+        return com.github.auties00.parley.net.ParleyRuntime.builder().threads(threads).build();
+    }
+
+    /// {@return a responder on the in-memory socket `channel`, its threads virtual}
+    static MdnsResponder memoryResponder(com.github.auties00.parley.mdns.MdnsChannel channel) {
+        return new MdnsResponder(List.of(channel), ON_LINK, runtime(Thread.ofVirtual().name("mdns-", 0).factory()));
+    }
+
     /// {@return an mDNS factory whose responder and resolver share an in-memory link}
     static IceAgent.MdnsFactory memoryMdns(MemoryMdnsLink link, String ip) {
-        var threads = Thread.ofVirtual().name("mdns-", 0).factory();
+        var runtime = runtime(Thread.ofVirtual().name("mdns-", 0).factory());
         return new IceAgent.MdnsFactory() {
             @Override
             public MdnsResponder openResponder() {
-                return new MdnsResponder(link.channel(ip, 5353), threads);
+                return new MdnsResponder(List.of(link.channel(ip, 5353)), ON_LINK, runtime);
             }
 
             @Override
             public MdnsResolver openResolver() {
-                return new MdnsResolver(link.channel(ip, 50000 + (int) (Math.random() * 10000)), threads);
+                return new MdnsResolver(List.of(link.channel(ip, 50000 + (int) (Math.random() * 10000))), List.of(),
+                        ON_LINK, runtime);
             }
         };
     }

@@ -102,7 +102,7 @@ class IceHardeningTest {
     @DisplayName("resolves a .local name carried by two candidates once and pairs both")
     void deduplicatedResolution() throws Exception {
         var link = new MemoryMdnsLink();
-        var responder = new MdnsResponder(link.channel("10.0.0.2", 5353), Thread.ofVirtual().factory());
+        var responder = IceTestPeers.memoryResponder(link.channel("10.0.0.2", 5353));
         try (responder; var agent = loopbackBuilder().tcpCandidates(false)
                 .mdnsFactory(IceTestPeers.memoryMdns(link, "10.0.0.9")).build()) {
             var name = responder.register(InetAddress.ofLiteral("127.0.0.1"));
@@ -118,7 +118,7 @@ class IceHardeningTest {
     @DisplayName("resolves a .local name while names queued before it still wait for answers that never come")
     void concurrentResolutions() throws Exception {
         var link = new MemoryMdnsLink();
-        var responder = new MdnsResponder(link.channel("10.0.0.2", 5353), Thread.ofVirtual().factory());
+        var responder = IceTestPeers.memoryResponder(link.channel("10.0.0.2", 5353));
         var timers = new IceTimers(Duration.ofMillis(50), com.github.auties00.parley.stun.StunRetransmission.UDP,
                 Duration.ofSeconds(1), Duration.ofMillis(500), Duration.ofSeconds(5), Duration.ofSeconds(10),
                 Duration.ofSeconds(30), Duration.ofSeconds(1), Duration.ofSeconds(5));
@@ -176,7 +176,7 @@ class IceHardeningTest {
                 inner.close();
             }
         };
-        var responder = new MdnsResponder(gated, Thread.ofVirtual().factory());
+        var responder = IceTestPeers.memoryResponder(gated);
         try (responder; var agent = loopbackBuilder().tcpCandidates(false)
                 .mdnsFactory(IceTestPeers.memoryMdns(link, "10.0.0.9")).build()) {
             agent.gather();

@@ -1,6 +1,7 @@
 package com.github.auties00.parley.ice;
 
 import com.github.auties00.parley.net.MonotonicClock;
+import com.github.auties00.parley.net.Scheduler;
 
 import java.time.Duration;
 import java.util.PriorityQueue;
@@ -29,15 +30,31 @@ final class ManualTime implements MonotonicClock {
             private volatile boolean closed;
 
             @Override
-            public Cancellable schedule(long delayNanos, Runnable task) {
+            public Scheduler.Scheduled schedule(long delayNanos, Runnable task) {
+                return enqueue(false, delayNanos, task);
+            }
+
+            @Override
+            public Scheduler.Scheduled scheduleAt(long dueNanos, Runnable task) {
+                return enqueue(true, dueNanos, task);
+            }
+
+            private Scheduler.Scheduled enqueue(boolean absolute, long time, Runnable task) {
                 synchronized (queue) {
                     if (closed) {
-                        return () -> {
-                        };
+                        return () -> false;
                     }
-                    var entry = new Task(now.get() + Math.max(0, delayNanos), sequence++, task);
+                    var current = now.get();
+                    var due = absolute ? Math.max(time, current) : current + Math.max(0, time);
+                    var entry = new Task(due, sequence++, task);
                     queue.add(entry);
-                    return () -> entry.cancelled = true;
+                    return () -> {
+                        synchronized (queue) {
+                            var cancelled = !entry.cancelled && queue.contains(entry);
+                            entry.cancelled = true;
+                            return cancelled;
+                        }
+                    };
                 }
             }
 

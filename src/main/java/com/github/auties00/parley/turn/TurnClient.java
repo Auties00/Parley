@@ -1,7 +1,7 @@
 package com.github.auties00.parley.turn;
 
 import com.github.auties00.parley.diagnostics.ContextLogger;
-import com.github.auties00.parley.diagnostics.Diagnostics;
+import com.github.auties00.parley.jfr.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.framing.FrameWriter;
 import com.github.auties00.parley.net.DatagramEndpoint;
@@ -28,6 +28,7 @@ import com.github.auties00.parley.stun.StunMethod;
 import com.github.auties00.parley.stun.StunPasswordAlgorithm;
 import com.github.auties00.parley.stun.StunRetransmission;
 import com.github.auties00.parley.stun.StunUnknownAttributeException;
+import com.github.auties00.parley.threads.ContextThreads;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.io.EOFException;
@@ -629,7 +630,8 @@ public final class TurnClient implements AutoCloseable {
                 // the client without an allocation nothing would refresh
                 Thread refresher;
                 try {
-                    refresher = logContext.newThread(runtime.threads(ParleyThreadRole.TIMER), created::refreshLoop);
+                    refresher = ContextThreads.newThread(logContext, runtime.threads(ParleyThreadRole.TIMER),
+                            created::refreshLoop);
                 } catch (IllegalStateException refused) {
                     created.deallocate();
                     throw new IllegalStateException("the thread factory refused the refresh thread of the TURN allocation",
