@@ -9,6 +9,7 @@ import com.github.auties00.parley.rtp.NtpTime;
 import com.github.auties00.parley.rtp.rtcp.CongestionControlFeedback;
 import com.github.auties00.parley.rtp.rtcp.RtcpPacket;
 import com.github.auties00.parley.rtp.session.PacketArrival;
+import com.github.auties00.parley.threads.ContextThreads;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.time.Duration;
@@ -585,7 +586,8 @@ public final class CongestionControlFeedbackGenerator implements AutoCloseable {
             lock.unlock();
         }
         try {
-            logContext.start(ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.TIMER), this::run);
+            ContextThreads.start(logContext, ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.TIMER),
+                    this::run);
         } catch (IllegalStateException refused) {
             lock.lock();
             try {

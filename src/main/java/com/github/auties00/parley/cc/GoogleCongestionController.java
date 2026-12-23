@@ -1,7 +1,7 @@
 package com.github.auties00.parley.cc;
 
 import com.github.auties00.parley.diagnostics.ContextLogger;
-import com.github.auties00.parley.diagnostics.Diagnostics;
+import com.github.auties00.parley.jfr.Diagnostics;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.rtp.rtcp.CongestionControlFeedback;
@@ -179,7 +179,8 @@ final class GoogleCongestionController implements CongestionController {
         this.clock = config.clock();
         var startPacing = (long) (config.startBitrateBps() * config.pacingFactor());
         this.pacer = new Pacer(clock, startPacing, config.maxQueueTime().toNanos(), config.paceAudio(),
-                startThread ? config.threadFactory() : null, config.failureListener());
+                startThread ? config.threadFactory() : null, startThread ? config.scheduler().orElse(null) : null,
+                config.failureListener());
         this.lock = new ReentrantLock();
         this.targetDelivery = new SerialDelivery<>(this::deliverTarget, LOGGER, "Target listener failed");
         this.history = new SendHistory();

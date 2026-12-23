@@ -1,6 +1,6 @@
 package com.github.auties00.parley.cc;
 
-import com.github.auties00.parley.bytes.PacketArrivalSink;
+import com.github.auties00.parley.net.PacketArrivalSink;
 import com.github.auties00.parley.diagnostics.ContextLogger;
 import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.MonotonicClock;
@@ -9,6 +9,7 @@ import com.github.auties00.parley.net.ParleyThreadRole;
 import com.github.auties00.parley.rtp.rtcp.Remb;
 import com.github.auties00.parley.rtp.rtcp.RtcpPacket;
 import com.github.auties00.parley.rtp.session.PacketArrival;
+import com.github.auties00.parley.threads.ContextThreads;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.net.URI;
@@ -595,7 +596,8 @@ public final class RembGenerator implements AutoCloseable {
             lock.unlock();
         }
         try {
-            logContext.start(ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.TIMER), this::run);
+            ContextThreads.start(logContext, ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.TIMER),
+                    this::run);
         } catch (IllegalStateException refused) {
             lock.lock();
             try {

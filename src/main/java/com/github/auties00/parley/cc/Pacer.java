@@ -5,7 +5,11 @@ import com.github.auties00.parley.diagnostics.LogContext;
 import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.net.ParleyThreadRole;
+import com.github.auties00.parley.net.Scheduler;
 import com.github.auties00.parley.rtp.session.OutgoingPacketScheduler;
+import com.github.auties00.parley.threads.ContextThreads;
+import com.github.auties00.parley.timeout.ScheduledTimer;
+import com.github.auties00.parley.timeout.TaskScope;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.io.IOException;
@@ -88,7 +92,8 @@ import java.util.function.Consumer;
 ///
 /// [#schedule(ByteBuffer, Priority, long, PacketSink)] may be called from any thread and never blocks but for the
 /// sink call of inline audio, which it makes on the calling thread. The other packets are handed to their
-/// [OutgoingPacketScheduler.PacketSink] on the pacer's own thread, started from the configured [ThreadFactory]; a sink
+/// [OutgoingPacketScheduler.PacketSink] on the pacer's own thread, started from the configured [ThreadFactory], or on
+/// the thread of the [Scheduler] it was [built to run on][Builder#scheduler(Scheduler)]; a sink
 /// that throws loses that packet only ([#failedPackets()]). An unexpected exception inside
 /// one step of the pacer is logged and counted ([#failures()]) and the pacer goes on with the next step; only
 /// [#MAX_CONSECUTIVE_FAILURES] failed steps in a row, or an [Error], stop it: the pacer then closes, drops its queue
@@ -225,6 +230,12 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
 
     /// The packets sent inline on the thread that scheduled them.
     private long inlinePackets;
+    /// The pacer's tasks on a scheduler, `null` when it runs on a thread of its own or is driven by [#process(long)].
+    private final TaskScope timerScope;
+    /// The timer on [#timerScope], `null` without one.
+    private final ScheduledTimer scheduledTimer;
+    /// The failed steps in a row of a pacer on a scheduler, touched only by its tasks, which run one at a time.
+    private int scheduledFailures;
     private OutgoingPacketScheduler.PaddingSource paddingSource;
     private long sentPackets;
     private long sentBytes;
@@ -243,6 +254,21 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
     /// @param failureListener   told once when the pacer stops on a failure
     Pacer(MonotonicClock clock, long pacingRateBps, long maxQueueTimeNanos, boolean paceAudio,
           ThreadFactory threadFactory, Consumer<? super Throwable> failureListener) {
+        this(clock, pacingRateBps, maxQueueTimeNanos, paceAudio, threadFactory, null, failureListener);
+    }
+
+    /// Creates a pacer that runs on `scheduler` when it is present, on a thread of `threadFactory` otherwise, or,
+    /// with neither, is driven by [#process(long)].
+    ///
+    /// @param clock             the clock
+    /// @param pacingRateBps     the initial pacing rate
+    /// @param maxQueueTimeNanos the queue time bound
+    /// @param paceAudio         whether audio waits for the budget
+    /// @param threadFactory     the factory of the pacer thread, or `null`
+    /// @param scheduler         the scheduler the pacer runs on instead of a thread, or `null`
+    /// @param failureListener   told once when the pacer stops on a failure
+    Pacer(MonotonicClock clock, long pacingRateBps, long maxQueueTimeNanos, boolean paceAudio,
+          ThreadFactory threadFactory, Scheduler scheduler, Consumer<? super Throwable> failureListener) {
         this.clock = clock;
         this.paceAudio = paceAudio;
         this.maxQueueTimeNanos = maxQueueTimeNanos;
@@ -256,10 +282,20 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         this.probes = new ArrayDeque<>();
         this.pacingRateBps = pacingRateBps;
         this.alr = new AlrDetector(pacingRateBps);
-        if (threadFactory != null) {
-            var thread = logContext.newThread(ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.PACER),
-                    this::run);
+        if (scheduler != null) {
+            this.timerScope = logContext.call(() -> new TaskScope(scheduler));
+            this.scheduledTimer = new ScheduledTimer(timerScope, clock, this::runScheduled);
+        } else {
+            this.timerScope = null;
+            this.scheduledTimer = null;
+        }
+        if (scheduler == null && threadFactory != null) {
+            var thread = ContextThreads.newThread(logContext,
+                    ParleyRuntime.roleThreads(threadFactory, ParleyThreadRole.PACER), this::run);
             thread.start();
+        }
+        if (scheduledTimer != null) {
+            scheduledTimer.wake();
         }
     }
 
@@ -320,8 +356,7 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         // A packet behind others leaves the pacer's wake-up, set by the budget, where it is; waking it is only
         // needed when it idles with nothing queued, or for audio, which may leave without waiting for the budget
         if (wasEmpty || priority == Priority.AUDIO) {
-            signalled = true;
-            wake.signalAll();
+            signalLocked();
         }
     }
 
@@ -360,8 +395,7 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
             pacingRateBps = pacingBps;
             paddingRateBps = paddingBps;
             alr.setTargetBitrate(pacingBps);
-            signalled = true;
-            wake.signalAll();
+            signalLocked();
         } finally {
             lock.unlock();
         }
@@ -379,8 +413,7 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         try {
             pacingRateBps = pacingBps;
             alr.setTargetBitrate(targetBps);
-            signalled = true;
-            wake.signalAll();
+            signalLocked();
         } finally {
             lock.unlock();
         }
@@ -398,8 +431,7 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         lock.lock();
         try {
             paddingRateBps = bitsPerSecond;
-            signalled = true;
-            wake.signalAll();
+            signalLocked();
         } finally {
             lock.unlock();
         }
@@ -415,8 +447,7 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         try {
             this.maxQueueTimeNanos = maxQueueTimeNanos;
             this.paceAudio = paceAudio;
-            signalled = true;
-            wake.signalAll();
+            signalLocked();
         } finally {
             lock.unlock();
         }
@@ -439,8 +470,7 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
             if (this.congested != congested || congested && congestedUntilNanos != untilNanos) {
                 this.congested = congested;
                 this.congestedUntilNanos = untilNanos;
-                signalled = true;
-                wake.signalAll();
+                signalLocked();
             }
         } finally {
             lock.unlock();
@@ -473,8 +503,7 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         lock.lock();
         try {
             paddingSource = source;
-            signalled = true;
-            wake.signalAll();
+            signalLocked();
         } finally {
             lock.unlock();
         }
@@ -634,6 +663,19 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         } finally {
             lock.unlock();
         }
+        if (timerScope != null) {
+            timerScope.close();
+        }
+    }
+
+    /// Wakes the pacer's thread, or arms its task on the scheduler, to look at its queues again; the caller holds
+    /// [#lock].
+    private void signalLocked() {
+        signalled = true;
+        wake.signalAll();
+        if (scheduledTimer != null) {
+            scheduledTimer.wake();
+        }
     }
 
     /// Queues a probe cluster; clusters are sent one after the other, each until it sent its packets and bytes or for
@@ -651,8 +693,7 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         try {
             if (!closed) {
                 probes.addLast(new ProbeState(cluster));
-                signalled = true;
-                wake.signalAll();
+                signalLocked();
             }
         } finally {
             lock.unlock();
@@ -938,8 +979,7 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
                 audioInFlight = false;
                 if (audioWaiting) {
                     audioWaiting = false;
-                    signalled = true;
-                    wake.signalAll();
+                    signalLocked();
                 }
             }
             if (inline && sent) {
@@ -962,8 +1002,7 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
             sentBytes += size;
             if (inline && !mediaSent && paddingRateBps > 0) {
                 // Padding starts once media was sent, and a thread waiting with nothing queued learns it only here
-                signalled = true;
-                wake.signalAll();
+                signalLocked();
             }
             mediaSent = true;
             var maxDebt = pacingRateBps * MAX_DEBT_NANOS / 8e9;
@@ -1104,6 +1143,38 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         }
     }
 
+    /// Runs one [#process(long)] step as a task of the scheduler and arms the next, the scheduled counterpart of
+    /// [#run()]: a failed step is counted and retried after a back-off, and [#MAX_CONSECUTIVE_FAILURES] in a row, or
+    /// an [Error], stop the pacer.
+    private void runScheduled() {
+        try {
+            var next = process(clock.nanos());
+            scheduledFailures = 0;
+            scheduledTimer.wakeAt(next);
+        } catch (RuntimeException exception) {
+            scheduledFailures++;
+            lock.lock();
+            try {
+                failures++;
+            } finally {
+                lock.unlock();
+            }
+            if (scheduledFailures >= MAX_CONSECUTIVE_FAILURES) {
+                fail(exception);
+                return;
+            }
+            LOGGER.log(System.Logger.Level.WARNING, "A pacer step failed; skipping it", exception);
+            try {
+                scheduledTimer.wakeAt(clock.nanos() + FAILURE_BACKOFF_NANOS);
+            } catch (RuntimeException clockFailure) {
+                fail(clockFailure);
+            }
+        } catch (Error error) {
+            fail(error);
+            throw error;
+        }
+    }
+
     /// Waits until `next` or a signal; returns `false` once the pacer is closed.
     private boolean await(long next) throws InterruptedException {
         // a sink may leave its interrupt status set; nothing else interrupts this thread, close() signals it
@@ -1172,13 +1243,16 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
                 Objects.requireNonNull(threadFactory, "threadFactory"));
     }
 
-    /// {@return a builder of a pacer that reads time from the clock of `runtime` and starts its thread from its
-    /// [ParleyThreadRole#PACER] role}
+    /// {@return a builder of a pacer that reads time from the clock of `runtime` and runs on its
+    /// [scheduler][ParleyRuntime#scheduler()] when it has one, on a thread of its [ParleyThreadRole#PACER] role
+    /// otherwise}
     ///
     /// @param runtime the runtime
     public static Builder builder(ParleyRuntime runtime) {
         Objects.requireNonNull(runtime, "runtime");
-        return new Builder(runtime.clock(), runtime.threads(ParleyThreadRole.PACER));
+        var builder = new Builder(runtime.clock(), runtime.threads(ParleyThreadRole.PACER));
+        runtime.scheduler().ifPresent(builder::scheduler);
+        return builder;
     }
 
     /// Builds a [Pacer]; every setting but the clock and the thread factory has a default.
@@ -1194,6 +1268,7 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
         private boolean paceAudio;
         private Consumer<? super Throwable> failureListener = _ -> {
         };
+        private Scheduler scheduler;
 
         private Builder(MonotonicClock clock, ThreadFactory threadFactory) {
             this.clock = clock;
@@ -1263,11 +1338,25 @@ public final class Pacer implements OutgoingPacketScheduler, AutoCloseable {
             return this;
         }
 
-        /// {@return the pacer, its thread started}
+        /// Runs the pacer as tasks on `scheduler` instead of a thread of its own: each step sends what is due and
+        /// arms the next one, and the thread factory starts no thread. The scheduler should read the pacer's clock;
+        /// the pacer never closes it, and cancels its own task when it closes.
+        ///
+        /// Every packet the pacer holds back is then handed to its sink on the scheduler's thread, so a sink that
+        /// blocks delays every other timer sharing the scheduler.
+        ///
+        /// @param scheduler the scheduler
+        /// @return this builder
+        public Builder scheduler(Scheduler scheduler) {
+            this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
+            return this;
+        }
+
+        /// {@return the pacer, its thread started or its first task scheduled}
         ///
         /// @throws IllegalStateException if the thread factory refuses to create the thread
         public Pacer build() {
-            var pacer = new Pacer(clock, pacingRateBps, maxQueueTime.toNanos(), paceAudio, threadFactory,
+            var pacer = new Pacer(clock, pacingRateBps, maxQueueTime.toNanos(), paceAudio, threadFactory, scheduler,
                     failureListener);
             if (paddingRateBps > 0) {
                 pacer.setPaddingRate(paddingRateBps);

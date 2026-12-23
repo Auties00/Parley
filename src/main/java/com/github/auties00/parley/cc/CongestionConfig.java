@@ -3,10 +3,12 @@ package com.github.auties00.parley.cc;
 import com.github.auties00.parley.net.MonotonicClock;
 import com.github.auties00.parley.net.ParleyRuntime;
 import com.github.auties00.parley.net.ParleyThreadRole;
+import com.github.auties00.parley.net.Scheduler;
 import com.github.auties00.parley.timeout.Timeouts;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ThreadFactory;
 import java.util.function.Consumer;
 
@@ -46,11 +48,13 @@ import java.util.function.Consumer;
 /// @param targetListener   told of every new target; see [CongestionController] for its threading
 /// @param failureListener  told once, on the pacer's thread, when the pacer stops after a failure it cannot go on
 ///                         from; the controller then sends nothing more
+/// @param scheduler        the scheduler the pacer runs on instead of its own thread, which `threadFactory` then
+///                         does not start; empty by default
 public record CongestionConfig(long minBitrateBps, long startBitrateBps, long maxBitrateBps, double pacingFactor,
                                Duration maxQueueTime, boolean paceAudio, boolean congestionWindow,
                                MonotonicClock clock, ThreadFactory threadFactory,
                                Consumer<? super TargetBitrate> targetListener,
-                               Consumer<? super Throwable> failureListener) {
+                               Consumer<? super Throwable> failureListener, Optional<Scheduler> scheduler) {
     /// The default lowest target: 30 kbit/s.
     public static final long DEFAULT_MIN_BITRATE_BPS = 30_000;
 
@@ -81,6 +85,7 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
         Objects.requireNonNull(threadFactory, "threadFactory");
         Objects.requireNonNull(targetListener, "targetListener");
         Objects.requireNonNull(failureListener, "failureListener");
+        Objects.requireNonNull(scheduler, "scheduler");
         if (minBitrateBps <= 0) {
             throw new IllegalArgumentException("minBitrateBps must be positive: " + minBitrateBps);
         }
@@ -105,7 +110,7 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
                 DEFAULT_PACING_FACTOR, DEFAULT_MAX_QUEUE_TIME, false, true, MonotonicClock.system(),
                 DEFAULT_THREAD_FACTORY, _ -> {
         }, _ -> {
-        });
+        }, Optional.empty());
     }
 
     /// {@return a copy with the given bitrate bounds}
@@ -116,7 +121,7 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
     /// @throws IllegalArgumentException if the bitrates are not positive and ordered
     public CongestionConfig withBitrates(long minBitrateBps, long startBitrateBps, long maxBitrateBps) {
         return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
-                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener);
+                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener, scheduler);
     }
 
     /// {@return a copy with the given pacing factor}
@@ -125,7 +130,7 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
     /// @throws IllegalArgumentException if `pacingFactor` is below `1`
     public CongestionConfig withPacingFactor(double pacingFactor) {
         return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
-                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener);
+                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener, scheduler);
     }
 
     /// {@return a copy with the given queue time bound}
@@ -134,7 +139,7 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
     /// @throws IllegalArgumentException if `maxQueueTime` is not positive
     public CongestionConfig withMaxQueueTime(Duration maxQueueTime) {
         return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
-                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener);
+                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener, scheduler);
     }
 
     /// {@return a copy that paces audio or not}
@@ -142,7 +147,7 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
     /// @param paceAudio whether audio waits for the pacing budget
     public CongestionConfig withPaceAudio(boolean paceAudio) {
         return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
-                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener);
+                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener, scheduler);
     }
 
     /// {@return a copy with the congestion window pushback on or off}
@@ -150,7 +155,7 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
     /// @param congestionWindow whether the congestion window pushback runs
     public CongestionConfig withCongestionWindow(boolean congestionWindow) {
         return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
-                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener);
+                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener, scheduler);
     }
 
     /// {@return a copy reading time from `clock`}
@@ -158,7 +163,7 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
     /// @param clock the clock
     public CongestionConfig withClock(MonotonicClock clock) {
         return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
-                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener);
+                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener, scheduler);
     }
 
     /// {@return a copy starting the pacer's thread from `threadFactory`}
@@ -166,12 +171,12 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
     /// @param threadFactory the thread factory
     public CongestionConfig withThreadFactory(ThreadFactory threadFactory) {
         return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
-                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener);
+                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener, scheduler);
     }
 
     /// {@return a copy taking from `runtime` the settings still at their defaults: the clock when it is
-    /// [MonotonicClock#system()], and the factory of the pacer's thread, from the runtime's [ParleyThreadRole#PACER]
-    /// role, when it is the default one}
+    /// [MonotonicClock#system()], the factory of the pacer's thread, from the runtime's [ParleyThreadRole#PACER]
+    /// role, when it is the default one, and the runtime's [scheduler][ParleyRuntime#scheduler()] when none is set}
     ///
     /// A clock or a factory set with [#withClock(MonotonicClock)] or [#withThreadFactory(ThreadFactory)], before or
     /// after this call, wins over the runtime's. A record cannot tell a component set to its default from one left
@@ -183,7 +188,7 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
         return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
                 paceAudio, congestionWindow, clock == MonotonicClock.system() ? runtime.clock() : clock,
                 threadFactory == DEFAULT_THREAD_FACTORY ? runtime.threads(ParleyThreadRole.PACER) : threadFactory,
-                targetListener, failureListener);
+                targetListener, failureListener, scheduler.isPresent() ? scheduler : runtime.scheduler());
     }
 
     /// {@return a copy telling `targetListener` of every new target}
@@ -191,7 +196,16 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
     /// @param targetListener the listener
     public CongestionConfig withTargetListener(Consumer<? super TargetBitrate> targetListener) {
         return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
-                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener);
+                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener, scheduler);
+    }
+
+    /// {@return a copy running the pacer on `scheduler` instead of a thread of its own}
+    ///
+    /// @param scheduler the scheduler, which should read [#clock()]
+    public CongestionConfig withScheduler(Scheduler scheduler) {
+        return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
+                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener,
+                Optional.of(scheduler));
     }
 
     /// {@return a copy telling `failureListener` when the pacer stops after a failure}
@@ -199,6 +213,6 @@ public record CongestionConfig(long minBitrateBps, long startBitrateBps, long ma
     /// @param failureListener the listener
     public CongestionConfig withFailureListener(Consumer<? super Throwable> failureListener) {
         return new CongestionConfig(minBitrateBps, startBitrateBps, maxBitrateBps, pacingFactor, maxQueueTime,
-                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener);
+                paceAudio, congestionWindow, clock, threadFactory, targetListener, failureListener, scheduler);
     }
 }
