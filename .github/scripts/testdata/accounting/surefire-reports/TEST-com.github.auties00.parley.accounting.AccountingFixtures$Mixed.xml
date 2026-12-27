@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="com.github.auties00.parley.accounting.AccountingFixtures$Mixed" time="0.165" tests="10" errors="1" skipped="3" failures="2">
+  <properties>
+  </properties>
+  <testcase name="aborts" classname="com.github.auties00.parley.accounting.AccountingFixtures$Mixed" time="0.0">
+    <skipped type="org.opentest4j.TestAbortedException"><![CDATA[org.opentest4j.TestAbortedException: Assumption failed: planned assumption
+]]></skipped>
+  </testcase>
+  <testcase name="factory()[1]" classname="com.github.auties00.parley.accounting.AccountingFixtures$Mixed" time="0.002"/>
+  <testcase name="factory()[2]" classname="com.github.auties00.parley.accounting.AccountingFixtures$Mixed" time="0.0">
+    <skipped type="org.opentest4j.TestAbortedException"><![CDATA[org.opentest4j.TestAbortedException: Assumption failed: planned dynamic assumption
+]]></skipped>
+  </testcase>
+  <testcase name="passes" classname="com.github.auties00.parley.accounting.AccountingFixtures$Mixed" time="0.0"/>
+  <testcase name="values(int)[1]" classname="com.github.auties00.parley.accounting.AccountingFixtures$Mixed" time="0.013"/>
+  <testcase name="values(int)[2]" classname="com.github.auties00.parley.accounting.AccountingFixtures$Mixed" time="0.001"/>
+  <testcase name="values(int)[3]" classname="com.github.auties00.parley.accounting.AccountingFixtures$Mixed" time="0.005">
+    <failure message="planned parameter failure ==&gt; expected: &lt;true&gt; but was: &lt;false&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: planned parameter failure ==> expected: <true> but was: <false>
+]]></failure>
+  </testcase>
+  <testcase name="fails" classname="com.github.auties00.parley.accounting.AccountingFixtures$Mixed" time="0.002">
+    <failure message="planned failure" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: planned failure
+]]></failure>
+  </testcase>
+  <testcase name="disabled" classname="com.github.auties00.parley.accounting.AccountingFixtures$Mixed" time="0.0">
+    <skipped message="planned skip"/>
+  </testcase>
+  <testcase name="throwsError" classname="com.github.auties00.parley.accounting.AccountingFixtures$Mixed" time="0.001">
+    <error message="planned error" type="java.lang.IllegalStateException"><![CDATA[java.lang.IllegalStateException: planned error
+]]></error>
+  </testcase>
+</testsuite>

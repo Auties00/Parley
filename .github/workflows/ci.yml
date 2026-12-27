@@ -3,7 +3,11 @@
 # SCTP), once more on the scalar byte kernels on each Linux architecture, the browser interop scenarios against the
 # headless Chrome for Testing and Firefox versions the suite is validated with (Chrome on Linux and Windows) and,
 # without gating the change, Safari and the codec interop tests against FFmpeg and OpenH264, the JMH smoke benchmarks, then a release dry run that builds the sources and
-# javadoc jars, so a comment doclint rejects fails the change. nightly.yml runs the fuzz campaigns on new seeds and
+# javadoc jars, so a comment doclint rejects fails the change. No test is run again after a failure (pom.xml), so a
+# flaky test fails the change; every job that runs tests accounts for them (.github/scripts/test-accounting.py: what
+# was planned, run, skipped and blocked, the reports against the accounting and the Maven log, every skip by name),
+# uploads its reports whatever the result, and the skips job fails a test that every job skipped. The contention job
+# runs the tests that depend on timers under CPU contention. nightly.yml runs the fuzz campaigns on new seeds and
 # the interop scenarios against the current browser releases.
 name: CI
 
@@ -60,11 +64,23 @@ jobs:
       - name: Test and install the pinned dependencies
         run: bash .github/scripts/install-dependencies.sh --test
 
-      # The loopback end-to-end tests depend on timers and the runner's scheduler; one rerun absorbs a slow runner.
+      # The test accounting's own tests, against a captured surefire run
+      - name: Test the test accounting
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 .github/scripts/test-accounting.test.py
+
       # The tests of real-time pacing skip themselves on a host whose short sleeps overshoot (the macOS runners)
       # On Ubuntu the coverage profile also measures the suite with JaCoCo and fails below the pom's floors
       - name: Test
-        run: mvn -B -ntp verify -Dsurefire.rerunFailingTestsCount=1 ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dparley.forkTimeoutSeconds=4200
+        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dparley.forkTimeoutSeconds=4200 2>&1 | tee maven-test.log
+
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "test-${{ matrix.os }}" --log maven-test.log --out "target/test-outcomes/test-${{ matrix.os }}.tsv"
 
       - name: Upload the coverage report
         if: always() && matrix.os == 'ubuntu-latest'
@@ -76,11 +92,23 @@ jobs:
           retention-days: 14
 
       - name: Upload the test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: reports-${{ matrix.os }}
-          path: target/surefire-reports/
+          path: |
+            target/surefire-reports/
+            target/test-accounting/
+            maven-test.log
+          retention-days: 14
+
+      - name: Upload the test outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-test-${{ matrix.os }}
+          path: target/test-outcomes/
+          if-no-files-found: ignore
           retention-days: 14
 
       # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
@@ -126,14 +154,34 @@ jobs:
         run: bash .github/scripts/install-dependencies.sh
 
       - name: Test on the scalar kernels
-        run: mvn -B -ntp test -Dparley.vector=false -Dsurefire.rerunFailingTestsCount=1 -Dparley.forkTimeoutSeconds=3300
+        run: mvn -B -ntp test -Dparley.vector=false -Dparley.forkTimeoutSeconds=3300 2>&1 | tee maven-test.log
+
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "scalar-${{ matrix.os }}" --log maven-test.log --out "target/test-outcomes/scalar-${{ matrix.os }}.tsv"
 
       - name: Upload the test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: reports-scalar-${{ matrix.os }}
-          path: target/surefire-reports/
+          path: |
+            target/surefire-reports/
+            target/test-accounting/
+            maven-test.log
+          retention-days: 14
+
+      - name: Upload the test outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-scalar-${{ matrix.os }}
+          path: target/test-outcomes/
+          if-no-files-found: ignore
           retention-days: 14
 
       # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
@@ -250,18 +298,37 @@ jobs:
         env:
           PARLEY_CHROME: ${{ steps.chrome.outputs.chrome-path }}
         # windows-exclusive-bind adds a surefire execution of untagged tests, which -Dgroups=chrome leaves empty
-        run: mvn -B -ntp test -Dgroups=chrome '-P!windows-exclusive-bind' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1200
+        run: mvn -B -ntp test -Dgroups=chrome '-P!windows-exclusive-bind' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1200 2>&1 | tee maven-test.log
+
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "chrome-${{ matrix.os }}" --log maven-test.log --out "target/test-outcomes/chrome-${{ matrix.os }}.tsv"
 
       # The surefire reports and the diagnostics a failed interop test writes (thread dump, Parley's statistics,
       # the page's log and report, the browser's log)
       - name: Upload the test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: reports-chrome-${{ matrix.os }}
           path: |
             target/surefire-reports/
+            target/test-accounting/
+            maven-test.log
             ${{ runner.temp }}/interop-*.txt
+          retention-days: 14
+
+      - name: Upload the test outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-chrome-${{ matrix.os }}
+          path: target/test-outcomes/
+          if-no-files-found: ignore
           retention-days: 14
 
       # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
@@ -340,16 +407,35 @@ jobs:
           echo "PARLEY_FIREFOX_OPENH264=$directory" >> "$GITHUB_ENV"
 
       - name: Test against Firefox
-        run: mvn -B -ntp test -Dgroups=firefox -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}" -Dparley.forkTimeoutSeconds=900
+        run: mvn -B -ntp test -Dgroups=firefox -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}" -Dparley.forkTimeoutSeconds=900 2>&1 | tee maven-test.log
+
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "firefox" --log maven-test.log --out "target/test-outcomes/firefox.tsv"
 
       - name: Upload the test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: reports-firefox
           path: |
             target/surefire-reports/
+            target/test-accounting/
+            maven-test.log
             ${{ runner.temp }}/interop-*.txt
+          retention-days: 14
+
+      - name: Upload the test outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-firefox
+          path: target/test-outcomes/
+          if-no-files-found: ignore
           retention-days: 14
 
       # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
@@ -399,16 +485,35 @@ jobs:
       - name: Test against Safari
         env:
           PARLEY_SAFARI: /usr/bin/safaridriver
-        run: mvn -B -ntp test -Dgroups=safari -Dsurefire.failIfNoSpecifiedTests=false "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1500
+        run: mvn -B -ntp test -Dgroups=safari -Dsurefire.failIfNoSpecifiedTests=false "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1500 2>&1 | tee maven-test.log
+
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "safari" --log maven-test.log --out "target/test-outcomes/safari.tsv"
 
       - name: Upload the test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: reports-safari
           path: |
             target/surefire-reports/
+            target/test-accounting/
+            maven-test.log
             ${{ runner.temp }}/interop-*.txt
+          retention-days: 14
+
+      - name: Upload the test outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-safari
+          path: target/test-outcomes/
+          if-no-files-found: ignore
           retention-days: 14
 
       # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
@@ -470,14 +575,25 @@ jobs:
           echo "PARLEY_TEST_H264DEC=$RUNNER_TEMP/openh264-2.6.0/h264dec" >> "$GITHUB_ENV"
 
       - name: Test against FFmpeg and OpenH264
-        run: mvn -B -ntp test -Pinterop -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1500
+        run: mvn -B -ntp test -Pinterop -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1500 2>&1 | tee maven-test.log
+
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "codecs" --log maven-test.log --out "target/test-outcomes/codecs.tsv"
 
       - name: Upload the test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: reports-codecs
-          path: target/surefire-reports/
+          path: |
+            target/surefire-reports/
+            target/test-accounting/
+            maven-test.log
           retention-days: 14
 
       # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
@@ -496,6 +612,106 @@ jobs:
             target/lock-order/summary-*.txt
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Upload the test outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-codecs
+          path: target/test-outcomes/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The tests that depend on timers and on the runner's scheduler (every reader of it/RealtimeTimer, and the classes
+  # that failed now and then under load) under CPU contention: a JVM that believes it has two processors, twice as
+  # many busy loops as the runner has processors, three rounds; a failure in any round fails the change, with the
+  # message and every test's time in each round in the job summary (.github/scripts/contention.sh)
+  contention:
+    name: contention on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+          cache: maven
+
+      # srtp and sctp at the -SNAPSHOT versions pom.xml pins, which Maven Central does not serve, built from the
+      # commits .github/dependencies.txt names; a release version is left to Maven Central
+      - name: Install the pinned dependencies
+        run: bash .github/scripts/install-dependencies.sh
+
+      - name: Test under contention
+        run: bash .github/scripts/contention.sh "contention-${{ matrix.os }}" 3
+
+      - name: Upload the rounds
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contention-${{ matrix.os }}
+          path: target/contention/
+          retention-days: 14
+
+      - name: Upload the test outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-contention-${{ matrix.os }}
+          path: target/contention/outcomes/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # A test skipped (disabled, or by an assumption) in every job that planned it and passed in none runs nowhere: it
+  # fails here unless .github/test-accounting/approved-skips.tsv lists it with the owner's approval. The outcomes of
+  # every test job count, the browser and codec jobs included, since the tests of a browser skip themselves in the
+  # other jobs; the contention rounds are checked the same way among themselves. A job whose outcomes are missing
+  # fails it too, since its tests would look skipped everywhere else
+  skips:
+    name: tests skipped everywhere
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: always()
+    needs: [test, scalar, chrome, firefox, safari, codecs, contention]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the test outcomes
+        uses: actions/download-artifact@v4
+        with:
+          pattern: outcomes-*
+          path: outcomes
+          merge-multiple: true
+
+      - name: Fail the tests no job ran
+        # a missing file leaves its job out, which the check names
+        run: |
+          shopt -s nullglob
+          python3 .github/scripts/test-accounting.py cover --approved .github/test-accounting/approved-skips.tsv \
+            --jobs test-ubuntu-latest,test-ubuntu-24.04-arm,test-windows-latest,test-macos-latest,scalar-ubuntu-latest,scalar-ubuntu-24.04-arm,chrome-ubuntu-latest,chrome-windows-latest,firefox,safari,codecs \
+            outcomes/test-*.tsv outcomes/scalar-*.tsv outcomes/chrome-*.tsv outcomes/firefox*.tsv outcomes/safari*.tsv outcomes/codecs*.tsv
+
+      - name: Fail the tests no contention round ran
+        run: |
+          shopt -s nullglob
+          jobs=""
+          for os in ubuntu-latest windows-latest macos-latest; do
+            for round in 1 2 3; do
+              jobs="$jobs,contention-$os-round-$round"
+            done
+          done
+          python3 .github/scripts/test-accounting.py cover --approved .github/test-accounting/approved-skips.tsv \
+            --jobs "${jobs#,}" outcomes/contention-*.tsv
 
   # The JMH benchmarks of the packet paths (jmh/) with short iterations, so a benchmark that breaks fails the change
   # and the allocation per operation, which does not depend on the runner's speed, is checked against the recorded

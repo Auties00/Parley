@@ -1,0 +1,17 @@
+[INFO]   from pom.xml
+[INFO] Tests run: 0, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.048 s -- in com.github.auties00.parley.accounting.AccountingFixtures$BeforeAllAborts
+[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 0.001 s <<< FAILURE! -- in com.github.auties00.parley.accounting.AccountingFixtures$BeforeAllFails
+[WARNING] Tests run: 2, Failures: 0, Errors: 0, Skipped: 2, Time elapsed: 0.001 s -- in com.github.auties00.parley.accounting.AccountingFixtures$DisabledClass
+[ERROR] Tests run: 10, Failures: 2, Errors: 1, Skipped: 3, Time elapsed: 0.165 s <<< FAILURE! -- in com.github.auties00.parley.accounting.AccountingFixtures$Mixed
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.001 s -- in com.github.auties00.parley.accounting.AccountingFixtures$WithNested$Inner
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.007 s -- in com.github.auties00.parley.accounting.AccountingFixtures$WithNested
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.204 s -- in com.github.auties00.parley.accounting.TestAccountingListenerTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.015 s -- in com.github.auties00.parley.fuzz.FuzzInputsTest
+[INFO] Results:
+[ERROR] Failures: 
+[ERROR]   AccountingFixtures$Mixed.fails:37 planned failure
+[ERROR]   AccountingFixtures$Mixed.values:58 planned parameter failure ==> expected: <true> but was: <false>
+[ERROR] Errors: 
+[ERROR]   AccountingFixtures$BeforeAllFails.setUp:72 IllegalState planned container failure
+[ERROR]   AccountingFixtures$Mixed.throwsError:42 IllegalState planned error
+[ERROR] Tests run: 22, Failures: 2, Errors: 2, Skipped: 5

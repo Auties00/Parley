@@ -46,6 +46,7 @@
         <srtp.version>1.1.0</srtp.version>
         <sctp.version>1.1.0</sctp.version>
         <junit.version>5.11.4</junit.version>
+        <junit.platform.version>1.11.4</junit.platform.version>
         <bouncycastle.version>1.80</bouncycastle.version>
         <!-- The JMH of jmh/pom.xml, whose benchmark sources the test suite compiles against the library -->
         <jmh.version>1.37</jmh.version>
@@ -71,6 +72,11 @@
             src/test/resources/junit-platform.properties).
         -->
         <parley.forkTimeoutSeconds>4200</parley.forkTimeoutSeconds>
+        <!--
+            More options for the test JVMs, empty by default; the contention job of ci.yml passes
+            -XX:ActiveProcessorCount=2 through it.
+        -->
+        <parley.test.jvmArgs></parley.test.jvmArgs>
         <!-- The lowest visibility javadoc documents; -Djavadoc.show=private lints every member. -->
         <javadoc.show>protected</javadoc.show>
     </properties>
@@ -93,6 +99,13 @@
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
             <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- The launcher API the test accounting listener (test/.../accounting) implements -->
+        <dependency>
+            <groupId>org.junit.platform</groupId>
+            <artifactId>junit-platform-launcher</artifactId>
+            <version>${junit.platform.version}</version>
             <scope>test</scope>
         </dependency>
 
@@ -175,7 +188,7 @@
                         those tests run there too. The logging tests read java.util.logging, the allocation tests
                         jdk.management and the README test the compiler, which the module does not.
                     -->
-                    <argLine>@{jacoco.agent.argLine} --add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dsun.net.useExclusiveBind=false ${parley.harness.argLine}</argLine>
+                    <argLine>@{jacoco.agent.argLine} --add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dsun.net.useExclusiveBind=false ${parley.harness.argLine} ${parley.test.jvmArgs}</argLine>
                     <!--
                         A fork that hangs outside any test's budget (a class initializer, the JVM's exit) is killed here;
                         the hang watchdog writes its thread dump a minute earlier.
@@ -184,6 +197,12 @@
                     <systemPropertyVariables>
                         <parley.watchdog.forkDeadlineSeconds>${parley.forkTimeoutSeconds}</parley.watchdog.forkDeadlineSeconds>
                     </systemPropertyVariables>
+                    <!--
+                        A test that fails and then passes when run again is a failure: no rerun, whatever
+                        -Dsurefire.rerunFailingTestsCount says. .github/scripts/test-accounting.py also fails a build
+                        whose reports hold a rerun.
+                    -->
+                    <rerunFailingTestsCount>0</rerunFailingTestsCount>
                 </configuration>
                 <executions>
                     <!--
@@ -301,7 +320,7 @@
                                     <goal>test</goal>
                                 </goals>
                                 <configuration>
-                                    <argLine>--add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dparley.test.exclusiveBind=true ${parley.harness.argLine}</argLine>
+                                    <argLine>--add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dparley.test.exclusiveBind=true ${parley.harness.argLine} ${parley.test.jvmArgs}</argLine>
                                     <test>IceHardeningTest#secureStun*,SystemNetworkStackTest,IceLifecycleTest</test>
                                     <reportNameSuffix>exclusive-bind</reportNameSuffix>
                                 </configuration>

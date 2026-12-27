@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="com.github.auties00.parley.accounting.TestAccountingListenerTest" time="0.204" tests="4" errors="0" skipped="0" failures="0">
+  <properties>
+  </properties>
+  <testcase name="unfinishedSession(Path)" classname="com.github.auties00.parley.accounting.TestAccountingListenerTest" time="0.051"/>
+  <testcase name="rowContents(Path)" classname="com.github.auties00.parley.accounting.TestAccountingListenerTest" time="0.046"/>
+  <testcase name="agreesWithSummary(Path)" classname="com.github.auties00.parley.accounting.TestAccountingListenerTest" time="0.033"/>
+  <testcase name="handCounts(Path)" classname="com.github.auties00.parley.accounting.TestAccountingListenerTest" time="0.067"/>
+</testsuite>
