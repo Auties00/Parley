@@ -48,7 +48,9 @@ class WatchdogHarnessTest {
         classPath.add(Path.of(launcher.getProtectionDomain().getCodeSource().getLocation().toURI()).toString());
         var basedir = Path.of(System.getProperty("basedir", System.getProperty("user.dir")), "target",
                 "watchdog-probe");
+        // the probe runs its own launcher over fixtures that are not tests of the build, so it keeps no accounting
         var command = List.of(java, "-Djdk.attach.allowAttachSelf=true", "-XX:+EnableDynamicAgentLoading",
+                "-Dparley.test.accounting=off",
                 "-Dbasedir=" + basedir, "-cp", String.join(File.pathSeparator, classPath),
                 WatchdogProbe.class.getName(), mode);
         var process = new ProcessBuilder(command).redirectErrorStream(true).start();

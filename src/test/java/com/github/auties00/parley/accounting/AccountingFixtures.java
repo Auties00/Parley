@@ -2,6 +2,8 @@ package com.github.auties00.parley.accounting;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.DynamicContainer;
+import org.junit.jupiter.api.DynamicNode;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -9,6 +11,7 @@ import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.net.URI;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -120,6 +123,19 @@ final class AccountingFixtures {
             @Test
             void inner() {
             }
+        }
+    }
+
+    /// One container holding a dynamic test with a URI source, which surefire reports under the container's display
+    /// name, and one without a source of its own, which it reports under the factory's class; both pass.
+    static final class UriSourced {
+        @TestFactory
+        List<DynamicNode> factory() {
+            return List.of(DynamicContainer.dynamicContainer("Seeds.target", List.of(
+                    DynamicTest.dynamicTest("seed one.bin", URI.create("file:///seeds/one.bin"), () -> {
+                    }),
+                    DynamicTest.dynamicTest("no source", () -> {
+                    }))));
         }
     }
 }

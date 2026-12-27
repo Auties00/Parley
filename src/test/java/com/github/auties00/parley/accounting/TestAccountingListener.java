@@ -31,8 +31,9 @@ import java.util.concurrent.atomic.AtomicLong;
 /// file away. A `.started` file left behind is a session that never ended. `.github/scripts/test-accounting.py`
 /// reads both.
 ///
-/// Each row holds, tab-separated: the unique id, the top-level class, the test class, the reporting name, `static`
-/// or `dynamic`, the outcome (`passed`, `failed`, `aborted` for an assumption that did not hold, its own or its
+/// Each row holds, tab-separated: the unique id, the top-level class, the test class and the reporting name as
+/// surefire's reports name them, `static` or `dynamic`, the outcome (`passed`, `failed`, `aborted` for an assumption
+/// that did not hold, its own or its
 /// container's, `skipped` for a disabled test or one under a disabled container, `blocked` for a test that never
 /// started because its container failed, `not-run` for a test the launcher never reported at all), the duration in
 /// milliseconds (`-1` when it never started) and the reason, the first line of the exception or of the skip reason.
@@ -82,7 +83,7 @@ public final class TestAccountingListener implements TestExecutionListener {
             for (var root : testPlan.getRoots()) {
                 for (var descendant : testPlan.getDescendants(root)) {
                     if (descendant.isTest()) {
-                        rows.put(descendant.getUniqueId(), new Row(descendant, "static"));
+                        rows.put(descendant.getUniqueId(), new Row(descendant, "static", testPlan));
                     }
                 }
             }
@@ -101,7 +102,7 @@ public final class TestAccountingListener implements TestExecutionListener {
     public void dynamicTestRegistered(TestIdentifier testIdentifier) {
         if (testIdentifier.isTest()) {
             synchronized (lock) {
-                rows.putIfAbsent(testIdentifier.getUniqueId(), new Row(testIdentifier, "dynamic"));
+                rows.putIfAbsent(testIdentifier.getUniqueId(), new Row(testIdentifier, "dynamic", plan));
             }
         }
     }
@@ -150,7 +151,7 @@ public final class TestAccountingListener implements TestExecutionListener {
                 }
             }
             if (!testIdentifier.isTest() && result.getStatus() != TestExecutionResult.Status.SUCCESSFUL) {
-                var container = new Row(testIdentifier, "container");
+                var container = new Row(testIdentifier, "container", plan);
                 container.outcome = outcome;
                 container.reason = reason;
                 rows.put(testIdentifier.getUniqueId(), container);
@@ -245,12 +246,23 @@ public final class TestAccountingListener implements TestExecutionListener {
         private long startNanos = -1;
         private long millis = -1;
 
-        private Row(TestIdentifier identifier, String kind) {
+        /// Names the test as surefire's reports do: a test whose source is neither a method nor a class (a dynamic
+        /// test with a file or URI source) is reported under the display name of its parent, with its own display
+        /// name, and every other test under its class and reporting name.
+        private Row(TestIdentifier identifier, String kind, TestPlan plan) {
             this.id = identifier.getUniqueId();
-            this.testClass = testClass(identifier.getSource().orElse(null), identifier.getUniqueId());
+            var source = identifier.getSource().orElse(null);
+            var parent = source == null || source instanceof MethodSource || source instanceof ClassSource || plan == null
+                    ? null : plan.getParent(identifier).orElse(null);
+            if (parent != null) {
+                this.testClass = parent.getDisplayName();
+                this.name = identifier.getDisplayName();
+            } else {
+                this.testClass = testClass(source, identifier.getUniqueId());
+                this.name = identifier.getLegacyReportingName();
+            }
             var dollar = testClass.indexOf('$');
             this.topClass = dollar < 0 ? testClass : testClass.substring(0, dollar);
-            this.name = identifier.getLegacyReportingName();
             this.kind = kind;
         }
 

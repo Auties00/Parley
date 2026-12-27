@@ -136,6 +136,23 @@ class TestAccountingListenerTest {
     }
 
     @Test
+    @DisplayName("names a test with a URI source as surefire does, by its container's and its own display names")
+    void uriSourced(@TempDir Path directory) throws IOException {
+        var run = run(directory, AccountingFixtures.UriSourced.class);
+        var byName = new TreeMap<String, String[]>();
+        for (var row : run.tests()) {
+            byName.put(row[3], row);
+        }
+        assertEquals(2, byName.size(), byName.keySet().toString());
+        var seed = byName.get("seed one.bin");
+        assertEquals("Seeds.target", seed[2], "surefire's class of a test whose source is a URI");
+        assertEquals("Seeds.target", seed[1]);
+        assertEquals("passed", seed[5]);
+        var plain = byName.get("factory()[1][2]");
+        assertEquals(AccountingFixtures.UriSourced.class.getName(), plain[2], "a test without a source of its own");
+    }
+
+    @Test
     @DisplayName("leaves a start marker behind when the session never ends")
     void unfinishedSession(@TempDir Path directory) throws IOException {
         var listener = new TestAccountingListener(directory);
