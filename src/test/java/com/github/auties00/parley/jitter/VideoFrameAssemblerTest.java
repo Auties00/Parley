@@ -507,7 +507,10 @@ class VideoFrameAssemblerTest {
     @DisplayName("gives up after the wait budget, asks for a key frame, and resumes at it")
     void keyFrameRequest() throws Exception {
         var jfr = JfrCapture.of("parley.VideoAssembly");
-        var assembler = assembler(Codec.vp8());
+        // the event of this assembler alone: another assembler of the JVM may report key frame requests too
+        var connection = "key-frame-request-" + java.util.UUID.randomUUID();
+        var assembler = com.github.auties00.parley.diagnostics.LogContext.EMPTY.withConnection(connection)
+                .call(() -> assembler(Codec.vp8()));
         assembler.updateRtt(Duration.ofMillis(50));
         var packetizer = PayloadFormat.of(Codec.vp8()).packetizer(PacketizerConfig.defaults().withMaxPayloadSize(100));
         send(packetizer, vp8(0, true, 250, Vp8FrameMetadata.none())).forEach(packet -> assembler.insert(packet, now.get()));
@@ -532,7 +535,8 @@ class VideoFrameAssemblerTest {
         assertTrue(statistics.framesDropped() >= 1);
         assertEquals(1, statistics.keyFrameRequests());
         try (jfr) {
-            var event = jfr.await("parley.VideoAssembly", recorded -> recorded.getLong("keyFrameRequests") > 0);
+            var event = jfr.await("parley.VideoAssembly", recorded -> connection.equals(recorded.getString("connection"))
+                    && recorded.getLong("keyFrameRequests") > 0);
             assertEquals(1, event.getLong("keyFrameRequests"));
         }
     }
