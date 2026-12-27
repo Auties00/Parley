@@ -64,7 +64,9 @@ STRICT_PREFIXES = ("com.github.auties00.parley.rtp.session.ReceivePathBenchmark.
                    "com.github.auties00.parley.payload.CustomPayloadBenchmark.packetize[",
                    "com.github.auties00.parley.payload.CustomPayloadBenchmark.assemble[",
                    "com.github.auties00.parley.payload.CustomPayloadBenchmark.depacketize[format=customAudio]",
-                   "com.github.auties00.parley.payload.CustomPayloadBenchmark.depacketize[format=opus16k]")
+                   "com.github.auties00.parley.payload.CustomPayloadBenchmark.depacketize[format=opus16k]",
+                   "com.github.auties00.parley.payload.CustomPayloadBenchmark.assembleWithoutEscapeAnalysis[",
+                   "com.github.auties00.parley.payload.CustomPayloadBenchmark.depacketizeWithoutEscapeAnalysis[")
 ZERO_SLACK = 1
 ZERO_PREFIXES = ("com.github.auties00.parley.datachannel.SctpRtoBenchmark.observeAndUpdate",
                  "com.github.auties00.parley.net.DatagramDemuxBenchmark.",

@@ -25,6 +25,10 @@ import java.util.concurrent.TimeUnit;
 /// of a custom audio format on the public [AudioPacketizer] and [AudioDepacketizer] (`customAudio`); and a 160-byte
 /// Opus frame on a 16 kHz RTP clock through an [OpusRtpProfile] (`opus16k`). Run with `-prof gc`: the allocation is
 /// what the format's own code allocates on top of the built-in machinery.
+///
+/// `depacketizeWithoutEscapeAnalysis` and `assembleWithoutEscapeAnalysis` run `depacketize` and `assemble` with escape
+/// analysis off, so their allocation counts every object the paths create, whatever the JIT of a runner removes: the
+/// allocation check gates them strictly, where the figures of `depacketize` and `assemble` move with the runner's JIT.
 @State(Scope.Thread)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -212,5 +216,19 @@ public class CustomPayloadBenchmark {
     @Benchmark
     public EncodedFrame assemble() throws PayloadFormatException {
         return depacketizer.assemble(parsed);
+    }
+
+    /// Parses every packet of the frame and reassembles it, with escape analysis off.
+    @Benchmark
+    @Fork(value = 1, jvmArgsAppend = {"--add-modules=jdk.incubator.vector", "-XX:-DoEscapeAnalysis"})
+    public EncodedFrame depacketizeWithoutEscapeAnalysis() throws PayloadFormatException {
+        return depacketize();
+    }
+
+    /// Reassembles the frame from packets parsed before, with escape analysis off.
+    @Benchmark
+    @Fork(value = 1, jvmArgsAppend = {"--add-modules=jdk.incubator.vector", "-XX:-DoEscapeAnalysis"})
+    public EncodedFrame assembleWithoutEscapeAnalysis() throws PayloadFormatException {
+        return assemble();
     }
 }
