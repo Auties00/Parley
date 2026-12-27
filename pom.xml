@@ -60,6 +60,17 @@
         <jacoco.plugin.version>0.8.15</jacoco.plugin.version>
         <!-- The coverage agent of the coverage profile; empty otherwise, so the tests run uninstrumented. -->
         <jacoco.agent.argLine></jacoco.agent.argLine>
+        <!--
+            The hang watchdog of the tests (test/.../harness/watchdog) installs its lock-order checker by attaching to its
+            own JVM as an agent, which these options allow.
+        -->
+        <parley.harness.argLine>-Djdk.attach.allowAttachSelf=true -XX:+EnableDynamicAgentLoading</parley.harness.argLine>
+        <!--
+            The longest one surefire fork may run before surefire kills it, under the 75 minutes of a CI test job; the
+            hang watchdog dumps every thread a minute before. A test past its own budget fails long before this (see
+            src/test/resources/junit-platform.properties).
+        -->
+        <parley.forkTimeoutSeconds>4200</parley.forkTimeoutSeconds>
         <!-- The lowest visibility javadoc documents; -Djavadoc.show=private lints every member. -->
         <javadoc.show>protected</javadoc.show>
     </properties>
@@ -142,6 +153,11 @@
                                 <arg>java.logging,java.management,jdk.management,jdk.compiler</arg>
                                 <arg>--add-reads</arg>
                                 <arg>com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler</arg>
+                                <!-- The hang watchdog attaches its lock-order checker to the test JVM as an agent -->
+                                <arg>--add-modules</arg>
+                                <arg>java.instrument,jdk.attach</arg>
+                                <arg>--add-reads</arg>
+                                <arg>com.github.auties00.parley=java.instrument,jdk.attach</arg>
                             </compilerArgs>
                         </configuration>
                     </execution>
@@ -159,7 +175,15 @@
                         those tests run there too. The logging tests read java.util.logging, the allocation tests
                         jdk.management and the README test the compiler, which the module does not.
                     -->
-                    <argLine>@{jacoco.agent.argLine} --add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dsun.net.useExclusiveBind=false</argLine>
+                    <argLine>@{jacoco.agent.argLine} --add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dsun.net.useExclusiveBind=false ${parley.harness.argLine}</argLine>
+                    <!--
+                        A fork that hangs outside any test's budget (a class initializer, the JVM's exit) is killed here;
+                        the hang watchdog writes its thread dump a minute earlier.
+                    -->
+                    <forkedProcessTimeoutInSeconds>${parley.forkTimeoutSeconds}</forkedProcessTimeoutInSeconds>
+                    <systemPropertyVariables>
+                        <parley.watchdog.forkDeadlineSeconds>${parley.forkTimeoutSeconds}</parley.watchdog.forkDeadlineSeconds>
+                    </systemPropertyVariables>
                 </configuration>
                 <executions>
                     <!--
@@ -169,7 +193,7 @@
                     <execution>
                         <id>default-test</id>
                         <configuration>
-                            <excludedGroups>interop</excludedGroups>
+                            <excludedGroups>interop,hang</excludedGroups>
                         </configuration>
                     </execution>
                 </executions>
@@ -277,7 +301,7 @@
                                     <goal>test</goal>
                                 </goals>
                                 <configuration>
-                                    <argLine>--add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dparley.test.exclusiveBind=true</argLine>
+                                    <argLine>--add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dparley.test.exclusiveBind=true ${parley.harness.argLine}</argLine>
                                     <test>IceHardeningTest#secureStun*,SystemNetworkStackTest,IceLifecycleTest</test>
                                     <reportNameSuffix>exclusive-bind</reportNameSuffix>
                                 </configuration>
@@ -308,7 +332,7 @@
                             <execution>
                                 <id>default-test</id>
                                 <configuration>
-                                    <excludedGroups>heap,interop</excludedGroups>
+                                    <excludedGroups>heap,interop,hang</excludedGroups>
                                 </configuration>
                             </execution>
                             <execution>
@@ -370,6 +394,72 @@
                                 <configuration>
                                     <groups>interop</groups>
                                     <reportNameSuffix>interop</reportNameSuffix>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!--
+            Runs the hang tests: the tests tagged hang (test/.../harness/watchdog/HangReplayTest, the DTLS, DTLS-SRTP and
+            SCTP-over-DTLS pairs delivering on the sender's thread with both ends sending) and PathMigrationDtlsTest,
+            each in a JVM that sees two processors, under spinning CPU burners, the conditions in which the schedules
+            that deadlock are likely. The hang watchdog and the lock-order checker fail any of them that hangs or takes
+            two locks in both orders. Declared after the profiles whose executions it turns off:
+            mvn test -Phang [-Dparley.hang.burners=8] [-Dparley.hang.iterations=5]
+        -->
+        <profile>
+            <id>hang</id>
+            <properties>
+                <parley.hang.burners>8</parley.hang.burners>
+                <parley.hang.iterations>5</parley.hang.iterations>
+                <parley.hang.argLine>--add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler -Dsun.net.useExclusiveBind=false -XX:ActiveProcessorCount=2 -Dparley.hang.burners=${parley.hang.burners} -Dparley.hang.iterations=${parley.hang.iterations} ${parley.harness.argLine}</parley.hang.argLine>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>default-test</id>
+                                <configuration>
+                                    <skipTests>true</skipTests>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>heap</id>
+                                <configuration>
+                                    <skipTests>true</skipTests>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>exclusive-bind</id>
+                                <configuration>
+                                    <skipTests>true</skipTests>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>hang</id>
+                                <goals>
+                                    <goal>test</goal>
+                                </goals>
+                                <configuration>
+                                    <argLine>${parley.hang.argLine}</argLine>
+                                    <groups>hang</groups>
+                                    <reportNameSuffix>hang</reportNameSuffix>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>hang-known</id>
+                                <goals>
+                                    <goal>test</goal>
+                                </goals>
+                                <configuration>
+                                    <argLine>${parley.hang.argLine}</argLine>
+                                    <test>PathMigrationDtlsTest</test>
+                                    <reportNameSuffix>hang-known</reportNameSuffix>
                                 </configuration>
                             </execution>
                         </executions>

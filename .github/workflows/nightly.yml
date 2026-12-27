@@ -71,7 +71,7 @@ jobs:
           echo "fuzz campaign: -Dparley.fuzz.seed=$seed -Dparley.fuzz.scale=$scale"
 
       - name: Fuzz
-        run: mvn -B -ntp test "-Dtest=$FUZZ_TESTS" -Dsurefire.failIfNoSpecifiedTests=false "-Dparley.fuzz.seed=$FUZZ_SEED" "-Dparley.fuzz.scale=$FUZZ_SCALE"
+        run: mvn -B -ntp test "-Dtest=$FUZZ_TESTS" -Dsurefire.failIfNoSpecifiedTests=false "-Dparley.fuzz.seed=$FUZZ_SEED" "-Dparley.fuzz.scale=$FUZZ_SCALE" -Dparley.forkTimeoutSeconds=6900 -Djunit.jupiter.execution.timeout.default=60m
 
       - name: Print the command that replays the failure
         if: failure()
@@ -86,6 +86,23 @@ jobs:
           name: fuzz-reports-${{ matrix.os }}
           path: target/surefire-reports/
           retention-days: 30
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-thread-dumps-${{ matrix.os }}
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The interop scenarios against the current Chrome for Testing release; a failure here, with ci.yml green, means
   # a browser release changed something, and the pinned version in ci.yml and the README is due for an update
@@ -119,7 +136,7 @@ jobs:
           PARLEY_CHROME: ${{ steps.chrome.outputs.chrome-path }}
         run: |
           "$PARLEY_CHROME" --version || true
-          mvn -B -ntp test -Dgroups=chrome -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}"
+          mvn -B -ntp test -Dgroups=chrome -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1200
 
       - name: Upload the test reports
         if: failure()
@@ -129,6 +146,23 @@ jobs:
           path: |
             target/surefire-reports/
             ${{ runner.temp }}/interop-*.txt
+          retention-days: 14
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thread-dumps-chrome-latest
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
           retention-days: 14
 
   # The same against the current Firefox release, with the OpenH264 plugin its update service names
@@ -183,7 +217,7 @@ jobs:
           echo "PARLEY_FIREFOX_OPENH264=$directory" >> "$GITHUB_ENV"
 
       - name: Test against Firefox
-        run: mvn -B -ntp test -Dgroups=firefox -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}"
+        run: mvn -B -ntp test -Dgroups=firefox -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}" -Dparley.forkTimeoutSeconds=1200
 
       - name: Upload the test reports
         if: failure()
@@ -193,4 +227,21 @@ jobs:
           path: |
             target/surefire-reports/
             ${{ runner.temp }}/interop-*.txt
+          retention-days: 14
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thread-dumps-firefox-latest
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
           retention-days: 14
