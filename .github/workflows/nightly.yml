@@ -71,7 +71,7 @@ jobs:
           echo "fuzz campaign: -Dparley.fuzz.seed=$seed -Dparley.fuzz.scale=$scale"
 
       - name: Fuzz
-        run: mvn -B -ntp test "-Dtest=$FUZZ_TESTS" -Dsurefire.failIfNoSpecifiedTests=false "-Dparley.fuzz.seed=$FUZZ_SEED" "-Dparley.fuzz.scale=$FUZZ_SCALE"
+        run: mvn -B -ntp test "-Dtest=$FUZZ_TESTS" -Dsurefire.failIfNoSpecifiedTests=false "-Dparley.fuzz.seed=$FUZZ_SEED" "-Dparley.fuzz.scale=$FUZZ_SCALE" 2>&1 | tee maven-test.log
 
       - name: Print the command that replays the failure
         if: failure()
@@ -79,12 +79,24 @@ jobs:
           echo "::error::fuzz campaign failed with seed $FUZZ_SEED at scale $FUZZ_SCALE"
           echo "replay: mvn test -Dtest=<failing class> -Dparley.fuzz.seed=$FUZZ_SEED -Dparley.fuzz.scale=$FUZZ_SCALE"
 
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "fuzz-${{ matrix.os }}" --log maven-test.log --out "target/test-outcomes/fuzz-${{ matrix.os }}.tsv"
+
       - name: Upload the test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-reports-${{ matrix.os }}
-          path: target/surefire-reports/
+          path: |
+            target/surefire-reports/
+            target/test-accounting/
+            target/test-outcomes/
+            maven-test.log
           retention-days: 30
 
   # The interop scenarios against the current Chrome for Testing release; a failure here, with ci.yml green, means
@@ -119,15 +131,26 @@ jobs:
           PARLEY_CHROME: ${{ steps.chrome.outputs.chrome-path }}
         run: |
           "$PARLEY_CHROME" --version || true
-          mvn -B -ntp test -Dgroups=chrome -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}"
+          mvn -B -ntp test -Dgroups=chrome -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" 2>&1 | tee maven-test.log
+
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "chrome-latest" --log maven-test.log --out "target/test-outcomes/chrome-latest.tsv"
 
       - name: Upload the test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: reports-chrome-latest
           path: |
             target/surefire-reports/
+            target/test-accounting/
+            target/test-outcomes/
+            maven-test.log
             ${{ runner.temp }}/interop-*.txt
           retention-days: 14
 
@@ -183,14 +206,25 @@ jobs:
           echo "PARLEY_FIREFOX_OPENH264=$directory" >> "$GITHUB_ENV"
 
       - name: Test against Firefox
-        run: mvn -B -ntp test -Dgroups=firefox -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}"
+        run: mvn -B -ntp test -Dgroups=firefox -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}" 2>&1 | tee maven-test.log
+
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "firefox-latest" --log maven-test.log --out "target/test-outcomes/firefox-latest.tsv"
 
       - name: Upload the test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: reports-firefox-latest
           path: |
             target/surefire-reports/
+            target/test-accounting/
+            target/test-outcomes/
+            maven-test.log
             ${{ runner.temp }}/interop-*.txt
           retention-days: 14

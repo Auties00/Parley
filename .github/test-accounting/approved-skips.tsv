@@ -1,0 +1,3 @@
+# The tests the skips job of ci.yml lets every job skip (.github/scripts/test-accounting.py cover). A row needs the
+# owner's written approval: a test that runs nowhere tests nothing, so the row says why no runner can run it.
+# test class glob	test name glob	why no job runs it	approval (who, date)

@@ -13,6 +13,7 @@ import java.util.TreeSet;
 import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /// Checks the CI workflows for what the README promises about them: the gating interop jobs run the browser
@@ -204,6 +205,144 @@ class WorkflowConfigTest {
         var sameLine = List.of("    void parse() {", seeded + " " + SEED_NOTE + "the key material is irrelevant",
                 "    }");
         assertEquals(List.of(), fixedSeeds("X", sameLine));
+    }
+
+    @Test
+    @DisplayName("run no failed test again, so a test that fails once fails the change")
+    void noReruns() throws IOException {
+        for (var name : List.of("ci.yml", "nightly.yml")) {
+            assertFalse(read(name).contains("rerunFailingTestsCount"), name + " asks surefire for reruns");
+        }
+        var pom = Files.readString(Path.of("pom.xml"));
+        assertTrue(pom.contains("<rerunFailingTestsCount>0</rerunFailingTestsCount>"),
+                "the pom fixes the rerun count at 0, whatever the command line says");
+        assertFalse(Pattern.compile("<rerunFailingTestsCount>[1-9]").matcher(pom).find(), "a rerun in the pom");
+    }
+
+    @Test
+    @DisplayName("account for the tests of every job that runs them and upload its reports whatever the result")
+    void accounting() throws IOException {
+        for (var name : List.of("ci.yml", "nightly.yml")) {
+            var workflow = read(name);
+            for (var id : jobs(workflow)) {
+                var job = job(workflow, id);
+                for (var step : job.split("\n      - ")) {
+                    if (step.contains("actions/upload-artifact")) {
+                        assertTrue(step.contains("if: always()"), name + " " + id + " uploads only sometimes: " + step);
+                    }
+                }
+                if (id.equals("contention")) {
+                    assertTrue(job.contains("bash .github/scripts/contention.sh"), "the contention job runs the script");
+                    continue;
+                }
+                var runsTests = Pattern.compile("mvn -B -ntp (?:test|verify)(?![^\n]*-DskipTests)").matcher(job).find();
+                if (!runsTests) {
+                    continue;
+                }
+                assertTrue(job.contains("2>&1 | tee maven-test.log"), name + " " + id + " keeps the Maven log");
+                var check = Pattern.compile("- name: Account for the tests\n\\s+if: always\\(\\)\n\\s+run: \\|\n.*\n"
+                        + ".*test-accounting\\.py check --job \"[^\"]+\" --log maven-test\\.log --out").matcher(job);
+                assertTrue(check.find(), name + " " + id + " accounts for its tests whatever their result");
+                var upload = job.substring(job.indexOf("- name: Upload the test reports"));
+                assertTrue(upload.contains("target/surefire-reports/") && upload.contains("target/test-accounting/")
+                        && upload.contains("maven-test.log"), name + " " + id + " uploads reports, accounting and log");
+            }
+        }
+        var script = Files.readString(Path.of(".github", "scripts", "contention.sh"));
+        assertTrue(script.contains("test-accounting.py check") && script.contains("test-accounting.py rounds"),
+                "every contention round is accounted for");
+    }
+
+    @Test
+    @DisplayName("fail a test that every job skipped, over the outcomes of every job of ci.yml that runs tests")
+    void skippedEverywhere() throws IOException {
+        var ci = read("ci.yml");
+        var skips = job(ci, "skips");
+        assertTrue(skips.contains("    if: always()\n"), "the skips job runs whatever the other jobs did");
+        var needs = Pattern.compile("needs: \\[([^\\]]+)]").matcher(skips);
+        assertTrue(needs.find(), "the skips job waits for the test jobs");
+        var needed = Set.of(needs.group(1).split(",\\s*"));
+        var jobs = Pattern.compile("--jobs (\\S+)").matcher(skips);
+        assertTrue(jobs.find(), "the skips job names the jobs whose outcomes it needs");
+        var named = Set.of(jobs.group(1).split(","));
+        for (var id : jobs(ci)) {
+            var job = job(ci, id);
+            if (id.equals("contention")) {
+                assertTrue(needed.contains(id), "the skips job waits for the contention job");
+                continue;
+            }
+            var check = Pattern.compile("test-accounting\\.py check --job \"([^\"$]+)(\\$\\{\\{ matrix\\.os }})?\"")
+                    .matcher(job);
+            if (!check.find()) {
+                continue;
+            }
+            assertTrue(needed.contains(id), "the skips job waits for " + id);
+            if (check.group(2) == null) {
+                assertTrue(named.contains(check.group(1)), "the skips job counts " + check.group(1));
+                continue;
+            }
+            var systems = Pattern.compile("os: \\[([^\\]]+)]").matcher(job);
+            assertTrue(systems.find(), id + " has a matrix");
+            for (var system : systems.group(1).split(",\\s*")) {
+                assertTrue(named.contains(check.group(1) + system), "the skips job counts " + check.group(1) + system);
+            }
+        }
+        var approved = Files.readAllLines(Path.of(".github", "test-accounting", "approved-skips.tsv"));
+        for (var line : approved) {
+            if (!line.isBlank() && !line.startsWith("#")) {
+                assertEquals(4, line.split("\t").length, "an approved skip names the owner's approval: " + line);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("run every test that asks RealtimeTimer, and the classes that failed under load, under contention")
+    void contention() throws IOException {
+        var script = Files.readString(Path.of(".github", "scripts", "contention.sh")).replace("\r\n", "\n");
+        var tests = Pattern.compile("\nTESTS=\"([^\"]+)\"").matcher(script);
+        assertTrue(tests.find(), "the contention script lists its tests");
+        var listed = new TreeSet<>(List.of(tests.group(1).split(",")));
+        var expected = new TreeSet<>(List.of("ActiveTcpSourceAddressTest", "ReadmeSamplesTest",
+                "RedBlockPlacementCpuTest", "PeerContractsTest", "SctpTransportResetBoundsTest"));
+        // split, so this source does not match itself
+        var reader = Pattern.compile("RealtimeTimer" + "\\.(?:assumeRealtime|precise)\\(");
+        try (var sources = Files.walk(Path.of("src", "test", "java"))) {
+            for (var source : sources.filter(path -> path.toString().endsWith("Test.java")).toList()) {
+                if (reader.matcher(Files.readString(source)).find()) {
+                    expected.add(source.getFileName().toString().replace(".java", ""));
+                }
+            }
+        }
+        for (var name : listed) {
+            try (var sources = Files.walk(Path.of("src", "test", "java"))) {
+                assertTrue(sources.anyMatch(path -> path.getFileName().toString().equals(name + ".java")),
+                        "no test class " + name);
+            }
+        }
+        var missing = new TreeSet<>(expected);
+        missing.removeAll(listed);
+        assertEquals(Set.of(), missing, "the contention job runs these too");
+        assertTrue(script.contains("\"-Dparley.test.jvmArgs=-XX:ActiveProcessorCount=2\""), "two processors");
+        assertTrue(script.contains("burners=$((cores * 2))"), "twice as many busy loops as processors");
+        assertTrue(Files.readString(Path.of("pom.xml")).contains("-Dsun.net.useExclusiveBind=false ${parley.test.jvmArgs}"),
+                "the pom passes the options to the test JVMs");
+        var contention = job(read("ci.yml"), "contention");
+        assertTrue(contention.contains("os: [ubuntu-latest, windows-latest, macos-latest]"), "on every system");
+        assertFalse(contention.contains("continue-on-error"), "a failure under contention fails the change");
+    }
+
+    /// {@return the ids of the jobs of `workflow`, in order}
+    private static List<String> jobs(String workflow) {
+        var ids = new ArrayList<String>();
+        var start = workflow.indexOf("\njobs:\n");
+        assertTrue(start >= 0, "a jobs section");
+        var matcher = Pattern.compile("\n  ([a-z][a-z-]*):\n").matcher(workflow);
+        var at = start;
+        while (matcher.find(at)) {
+            ids.add(matcher.group(1));
+            at = matcher.end() - 1;
+        }
+        return ids;
     }
 
     /// {@return the lines of the test class `name`, whose source is `lines`, that seed a random source of their own

@@ -1,0 +1,451 @@
+"""Accounts for every test a build planned: what ran, failed, was skipped and why, and whether the totals add up.
+
+Usage:
+  python3 test-accounting.py check --job JOB [--log FILE] [--reports DIR] [--accounting DIR] [--out FILE]
+  python3 test-accounting.py cover --jobs JOB,JOB,... [--approved FILE] OUTCOMES...
+  python3 test-accounting.py rounds [--classes NAME,NAME,...] OUTCOMES...
+
+check reads three records of one build and fails unless they agree:
+- the accounting the test JVMs wrote (target/test-accounting, test/.../accounting/TestAccountingListener): one row
+  per planned test with its fate. Every planned test must have one (passed, failed, aborted, skipped or blocked; a
+  not-run row is a test the launcher planned and never reported), every session that started must have ended (a
+  .started file left behind is a JVM that died or was killed), and every row must parse, so that planned = run +
+  skipped + blocked, run counting the tests that started. The totals that can disagree are those of the three records
+  against each other, below.
+- the surefire reports (target/surefire-reports/TEST-*.xml): each suite's counts must equal its test cases, every
+  test case must match one accounting row of the same class, name and fate and every accounting row one test case,
+  except the tests surefire leaves out (those under a container that aborted, which it reports as nothing at all, and
+  those a failed container blocked, which it reports as one test case with an empty name). Any flakyFailure,
+  flakyError, rerunFailure or rerunError fails: a test that failed and then passed is a failure.
+- the Maven log, when given: the totals of every surefire execution's summary must equal the reports', and a forked
+  JVM that crashed or timed out fails.
+It lists every failed test, and every skipped test by name with its reason, on standard output and, on CI, in the
+job summary. It fails when a test failed, too, so a build that ignored test failures to finish (the contention job)
+fails here. --out writes one row per test (job, class, name, outcome, milliseconds, reason) for cover and rounds.
+
+cover reads the outcome files of every job of a matrix and fails when a test was skipped (disabled or by an
+assumption) in every job that planned it and passed in none, unless the approved file lists it (test class glob,
+test name glob, the reason, the owner's approval); it also fails when the outcome file of a job --jobs names is
+missing, since a missing job would make every test it ran look skipped elsewhere.
+
+rounds reads the outcome files of the rounds of one job (the contention job) and prints, per test, its outcome and
+duration in each round, failing when a test failed in any round, was missing from one, or when a test class --classes
+names (a simple name) planned no test in a round.
+"""
+import argparse
+import collections
+import fnmatch
+import glob
+import os
+import re
+import sys
+import xml.etree.ElementTree as ElementTree
+
+PASSED, FAILED, ABORTED, SKIPPED, BLOCKED, NOT_RUN = "passed", "failed", "aborted", "skipped", "blocked", "not-run"
+OUTCOMES = {PASSED, FAILED, ABORTED, SKIPPED, BLOCKED, NOT_RUN}
+KINDS = {"static", "dynamic", "container"}
+FLAKY_TAGS = ("flakyFailure", "flakyError", "rerunFailure", "rerunError")
+
+# The summary of one surefire execution, after its "Results:" header; the per-class lines carry " -- in " instead
+SUMMARY = re.compile(r"^\[(?:INFO|WARNING|ERROR)\] Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)"
+                     r"(?:, Flakes: (\d+))?\s*$")
+FORK_FAILURES = (
+    "The forked VM terminated without properly saying goodbye",
+    "There was a timeout in the fork",
+    "There was a timeout or other error in the fork",
+    "ExecutionException The forked VM terminated",
+    "Crashed tests:",
+    "SurefireBooterForkException",
+)
+
+REPORT_SUFFIX = re.compile(r"\([^()]*\)$")
+
+Row = collections.namedtuple("Row", "id top cls name kind outcome millis reason source")
+
+
+class Problems:
+    """The problems a command found; any one fails it."""
+
+    def __init__(self):
+        self.items = []
+
+    def add(self, text):
+        self.items.append(text)
+
+    def __bool__(self):
+        return bool(self.items)
+
+
+def surefire_name(name):
+    """Returns the name surefire gives a test JUnit reports as name: a method without parameters loses its "()"."""
+    return name[:-2] if name.endswith("()") else name
+
+
+def first_line(text):
+    text = (text or "").strip()
+    return text.splitlines()[0].strip() if text else ""
+
+
+def read_accounting(directory, problems):
+    """Returns the rows of every finished session under directory and the number of rows it rejected."""
+    rows = []
+    rejected = 0
+    if not os.path.isdir(directory):
+        problems.add("no accounting directory %s: the test JVMs wrote nothing (is the listener registered?)" % directory)
+        return rows, rejected
+    for started in sorted(glob.glob(os.path.join(directory, "*.started"))):
+        planned = ""
+        with open(started, encoding="utf-8") as file:
+            planned = file.read().strip()
+        problems.add("session %s started (%s) and never ended: its JVM died or was killed"
+                     % (os.path.basename(started)[:-len(".started")], planned))
+        rejected += 1
+    sessions = sorted(glob.glob(os.path.join(directory, "*.tsv")))
+    if not sessions and not rejected:
+        problems.add("no accounting session under %s" % directory)
+    for path in sessions:
+        with open(path, encoding="utf-8") as file:
+            for number, line in enumerate(file, 1):
+                line = line.rstrip("\n")
+                if not line:
+                    continue
+                fields = line.split("\t")
+                if len(fields) != 8 or fields[4] not in KINDS or fields[5] not in OUTCOMES \
+                        or not re.fullmatch(r"-?\d+", fields[6]):
+                    problems.add("%s:%d: malformed accounting row: %s" % (os.path.basename(path), number, line[:200]))
+                    rejected += 1
+                    continue
+                rows.append(Row(*fields[:6], int(fields[6]), fields[7], os.path.basename(path)))
+    return rows, rejected
+
+
+def read_reports(directory, problems):
+    """Returns (cases, totals): cases lists (class, name, fate, message) of every test case of every report under
+    directory, fate being passed, failed or skipped; totals the sum of the suites' counts."""
+    cases = []
+    totals = collections.Counter()
+    paths = sorted(glob.glob(os.path.join(directory, "TEST-*.xml")))
+    if not paths:
+        problems.add("no surefire report under %s" % directory)
+    for path in paths:
+        try:
+            suite = ElementTree.parse(path).getroot()
+        except ElementTree.ParseError as error:
+            problems.add("cannot parse %s: %s" % (os.path.basename(path), error))
+            continue
+        counted = collections.Counter()
+        testcases = list(suite.iter("testcase"))
+        for case in testcases:
+            # an execution with a reportNameSuffix reports its classes as "Class(suffix)"
+            cls = REPORT_SUFFIX.sub("", case.get("classname") or "")
+            name = case.get("name") or ""
+            for tag in FLAKY_TAGS:
+                for element in case.findall(tag):
+                    problems.add("%s %s.%s: failed, then passed when run again: %s"
+                                 % (tag, cls, name, first_line(element.get("message") or element.findtext("stackTrace")
+                                                                or element.text)))
+            failure, error, skipped = case.find("failure"), case.find("error"), case.find("skipped")
+            if failure is not None:
+                counted["failures"] += 1
+                cases.append((cls, name, FAILED, first_line(failure.get("message") or failure.text)))
+            elif error is not None:
+                counted["errors"] += 1
+                cases.append((cls, name, FAILED, first_line(error.get("message") or error.text)))
+            elif skipped is not None:
+                counted["skipped"] += 1
+                cases.append((cls, name, SKIPPED, first_line(skipped.get("message") or skipped.text)))
+            else:
+                cases.append((cls, name, PASSED, ""))
+        counted["tests"] = len(testcases)
+        for key in ("tests", "failures", "errors", "skipped"):
+            declared = int(suite.get(key) or 0)
+            if declared != counted[key]:
+                problems.add("%s declares %s=%d but holds %d" % (os.path.basename(path), key, declared, counted[key]))
+            totals[key] += counted[key]
+        flakes = int(suite.get("flakes") or 0)
+        if flakes:
+            problems.add("%s declares %d flaky tests" % (os.path.basename(path), flakes))
+    return cases, totals
+
+
+def fate_of(row):
+    """Returns the fate surefire reports for an accounting row, or None when surefire reports none of its own."""
+    if row.outcome in (PASSED, FAILED):
+        return row.outcome
+    if row.outcome == SKIPPED:
+        return SKIPPED
+    if row.outcome == ABORTED:
+        # a test that started and aborted is a skipped test case; one under an aborted container is reported nowhere
+        return SKIPPED if row.millis >= 0 else None
+    return None
+
+
+def cross_check(rows, cases, problems):
+    """Matches every test case of the reports to an accounting row and back."""
+    expected = collections.Counter()
+    for row in rows:
+        if row.kind == "container":
+            continue
+        fate = fate_of(row)
+        if fate is not None:
+            expected[(row.cls, surefire_name(row.name), fate)] += 1
+    failed_containers = collections.Counter(row.cls for row in rows if row.kind == "container" and row.outcome == FAILED)
+    reported = collections.Counter()
+    container_errors = collections.Counter()
+    for cls, name, fate, _ in cases:
+        if name == "" and fate == FAILED:
+            container_errors[cls] += 1
+        else:
+            reported[(cls, name, fate)] += 1
+    for key in sorted((reported - expected).keys()):
+        problems.add("surefire reported %s %s.%s %d time(s) more than the accounting holds"
+                     % (key[2], key[0], key[1], (reported - expected)[key]))
+    for key in sorted((expected - reported).keys()):
+        problems.add("the accounting holds %s %s.%s %d time(s) more than surefire reported"
+                     % (key[2], key[0], key[1], (expected - reported)[key]))
+    for cls in sorted((container_errors - failed_containers).keys()):
+        problems.add("surefire reported a container error of %s that the accounting does not hold" % cls)
+    for cls in sorted((failed_containers - container_errors).keys()):
+        problems.add("the accounting holds a failed container of %s that surefire did not report" % cls)
+
+
+def read_log(path, totals, problems):
+    """Checks the summaries of a Maven log against the reports' totals and looks for crashed forks."""
+    sums = collections.Counter()
+    executions = 0
+    after_results = False
+    with open(path, encoding="utf-8", errors="replace") as file:
+        for line in file:
+            line = line.rstrip("\r\n")
+            if re.match(r"^\[(?:INFO|WARNING|ERROR)\] Results:\s*$", line):
+                after_results = True
+                continue
+            if any(marker in line for marker in FORK_FAILURES):
+                problems.add("Maven log: %s" % line.strip()[:300])
+            match = SUMMARY.match(line)
+            if match and after_results:
+                after_results = False
+                executions += 1
+                for index, key in enumerate(("tests", "failures", "errors", "skipped"), 1):
+                    sums[key] += int(match.group(index))
+                if match.group(5) and int(match.group(5)):
+                    problems.add("Maven log: %s flaky test(s) in one execution" % match.group(5))
+    if executions == 0:
+        problems.add("Maven log %s holds no surefire summary: no test execution finished" % path)
+        return
+    for key in ("tests", "failures", "errors", "skipped"):
+        if sums[key] != totals[key]:
+            problems.add("Maven log totals %s=%d over %d execution(s), the reports %d"
+                         % (key, sums[key], executions, totals[key]))
+
+
+def summary_file():
+    return os.environ.get("GITHUB_STEP_SUMMARY")
+
+
+def escape(text):
+    return text.replace("|", "\\|")
+
+
+def check(arguments):
+    problems = Problems()
+    rows, rejected = read_accounting(arguments.accounting, problems)
+    tests = [row for row in rows if row.kind != "container"]
+    counts = collections.Counter(row.outcome for row in tests)
+    planned = len(tests)
+    run = counts[PASSED] + counts[FAILED]
+    skipped = counts[SKIPPED] + counts[ABORTED]
+    blocked = counts[BLOCKED]
+    if counts[NOT_RUN]:
+        for row in tests:
+            if row.outcome == NOT_RUN:
+                problems.add("planned and never reported: %s.%s" % (row.cls, row.name))
+    cases, totals = read_reports(arguments.reports, problems)
+    cross_check(rows, cases, problems)
+    if arguments.log:
+        read_log(arguments.log, totals, problems)
+    failed = [row for row in tests if row.outcome in (FAILED, BLOCKED)]
+    failed += [row for row in rows if row.kind == "container" and row.outcome == FAILED]
+    skips = sorted((row for row in tests if row.outcome in (SKIPPED, ABORTED)), key=lambda row: (row.cls, row.name))
+    for row in failed:
+        problems.add("%s %s.%s: %s" % (row.outcome, row.cls, row.name, row.reason))
+
+    line = ("%s: planned %d, run %d (passed %d, failed %d), skipped %d (disabled %d, assumption %d), blocked %d, "
+            "rejected %d; surefire %d test cases" % (arguments.job, planned, run, counts[PASSED], counts[FAILED],
+                                                       skipped, counts[SKIPPED], counts[ABORTED], blocked, rejected,
+                                                       totals["tests"]))
+    print(line)
+    print("skipped tests (%d):" % len(skips))
+    for row in skips:
+        print("  %s %s.%s: %s" % (row.outcome, row.cls, row.name, row.reason))
+    for problem in problems.items:
+        print("::error::%s" % problem if os.environ.get("GITHUB_ACTIONS") else "error: " + problem)
+    target = summary_file()
+    if target:
+        with open(target, "a", encoding="utf-8") as file:
+            file.write("### Test accounting: %s\n\n%s\n\n" % (arguments.job, line))
+            if problems:
+                file.write("**%d problem(s):**\n\n" % len(problems.items))
+                for problem in problems.items:
+                    file.write("- %s\n" % escape(problem))
+                file.write("\n")
+            file.write("<details><summary>%d skipped test(s)</summary>\n\n| class | test | kind | reason |\n|---|---|---|---|\n"
+                       % len(skips))
+            for row in skips:
+                file.write("| %s | %s | %s | %s |\n" % (escape(row.cls), escape(row.name),
+                                                         "disabled" if row.outcome == SKIPPED else "assumption",
+                                                         escape(row.reason)))
+            file.write("\n</details>\n\n")
+    if arguments.out:
+        os.makedirs(os.path.dirname(os.path.abspath(arguments.out)), exist_ok=True)
+        with open(arguments.out, "w", encoding="utf-8", newline="\n") as file:
+            file.write("# job\tclass\tname\toutcome\tmillis\treason\n")
+            for row in tests:
+                file.write("\t".join((arguments.job, row.cls, row.name, row.outcome, str(row.millis), row.reason))
+                           + "\n")
+    if problems:
+        sys.exit("test accounting of %s: %d problem(s)" % (arguments.job, len(problems.items)))
+
+
+def read_outcomes(path):
+    rows = []
+    with open(path, encoding="utf-8") as file:
+        for line in file:
+            line = line.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            if len(fields) != 6 or fields[3] not in OUTCOMES:
+                sys.exit("%s: malformed outcome row: %s" % (path, line[:200]))
+            rows.append(fields)
+    return rows
+
+
+def read_approved(path):
+    approved = []
+    if not path:
+        return approved
+    with open(path, encoding="utf-8") as file:
+        for number, line in enumerate(file, 1):
+            line = line.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            if len(fields) != 4 or not all(field.strip() for field in fields):
+                sys.exit("%s:%d: an approved row is class glob, name glob, reason and approval: %s"
+                         % (path, number, line))
+            approved.append(fields)
+    return approved
+
+
+def cover(arguments):
+    expected = [job for job in arguments.jobs.split(",") if job]
+    seen = collections.defaultdict(dict)
+    jobs = set()
+    for path in arguments.outcomes:
+        for job, cls, name, outcome, _, reason in read_outcomes(path):
+            jobs.add(job)
+            seen[(cls, name)].setdefault(job, []).append((outcome, reason))
+    problems = Problems()
+    for job in expected:
+        if job not in jobs:
+            problems.add("no outcomes of job %s: it did not finish or did not upload them" % job)
+    for job in sorted(jobs - set(expected)):
+        problems.add("outcomes of job %s, which --jobs does not name" % job)
+    approved = read_approved(arguments.approved)
+    used = set()
+    everywhere = 0
+    for (cls, name), by_job in sorted(seen.items()):
+        outcomes = [outcome for runs in by_job.values() for outcome, _ in runs]
+        if any(outcome in (PASSED, FAILED, BLOCKED) for outcome in outcomes):
+            continue
+        everywhere += 1
+        reasons = sorted({reason for runs in by_job.values() for _, reason in runs})
+        match = next((index for index, row in enumerate(approved)
+                      if fnmatch.fnmatchcase(cls, row[0]) and fnmatch.fnmatchcase(name, row[1])), None)
+        if match is not None:
+            used.add(match)
+            print("approved, skipped in every job (%s): %s.%s: %s" % (", ".join(sorted(by_job)), cls, name,
+                                                                        approved[match][2]))
+            continue
+        problems.add("skipped in every job that planned it (%s): %s.%s: %s"
+                     % (", ".join(sorted(by_job)), cls, name, " / ".join(reasons)))
+    for index, row in enumerate(approved):
+        if index not in used:
+            print("approved row matched nothing, remove it: %s" % "\t".join(row))
+    print("cover: %d job(s), %d test(s), %d skipped in every job, %d approved" % (len(jobs), len(seen), everywhere,
+                                                                               len(used)))
+    for problem in problems.items:
+        print("::error::%s" % problem if os.environ.get("GITHUB_ACTIONS") else "error: " + problem)
+    target = summary_file()
+    if target:
+        with open(target, "a", encoding="utf-8") as file:
+            file.write("### Skip coverage over %s\n\n" % ", ".join(sorted(jobs)))
+            for problem in problems.items:
+                file.write("- %s\n" % escape(problem))
+            file.write("\n")
+    if problems:
+        sys.exit("skip coverage: %d problem(s)" % len(problems.items))
+
+
+def rounds(arguments):
+    table = collections.OrderedDict()
+    names = []
+    for path in arguments.outcomes:
+        label = os.path.splitext(os.path.basename(path))[0]
+        names.append(label)
+        for _, cls, name, outcome, millis, reason in read_outcomes(path):
+            table.setdefault((cls, name), {})[label] = (outcome, int(millis), reason)
+    failed = []
+    lines = []
+    for (cls, name), by_round in table.items():
+        cells = []
+        for label in names:
+            outcome, millis, reason = by_round.get(label, ("absent", -1, ""))
+            cells.append("%s %dms" % (outcome, millis) if millis >= 0 else outcome)
+            if outcome in (FAILED, BLOCKED, "absent"):
+                failed.append("%s %s.%s in %s: %s" % (outcome, cls, name, label, reason))
+        lines.append("%s.%s\t%s" % (cls, name, "\t".join(cells)))
+    print("test\t" + "\t".join(names))
+    for line in lines:
+        print(line)
+    for cls in [name for name in (arguments.classes or "").split(",") if name]:
+        for label in names:
+            if not any(key[0].rsplit(".", 1)[-1].split("$")[0] == cls and label in by_round
+                       for key, by_round in table.items()):
+                failed.append("no test of %s in %s: the class was not found or planned nothing" % (cls, label))
+    for failure in failed:
+        print("::error::%s" % failure if os.environ.get("GITHUB_ACTIONS") else "error: " + failure)
+    target = summary_file()
+    if target:
+        with open(target, "a", encoding="utf-8") as file:
+            file.write("### Rounds under contention\n\n| test | %s |\n|---|%s\n" % (" | ".join(names), "---|" * len(names)))
+            for line in lines:
+                file.write("| %s |\n" % " | ".join(escape(cell) for cell in line.split("\t")))
+            file.write("\n")
+    if failed:
+        sys.exit("%d failure(s) over %d round(s)" % (len(failed), len(names)))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    checking = commands.add_parser("check")
+    checking.add_argument("--job", required=True)
+    checking.add_argument("--log")
+    checking.add_argument("--reports", default=os.path.join("target", "surefire-reports"))
+    checking.add_argument("--accounting", default=os.path.join("target", "test-accounting"))
+    checking.add_argument("--out")
+    covering = commands.add_parser("cover")
+    covering.add_argument("--jobs", required=True)
+    covering.add_argument("--approved")
+    covering.add_argument("outcomes", nargs="+")
+    rounding = commands.add_parser("rounds")
+    rounding.add_argument("--classes")
+    rounding.add_argument("outcomes", nargs="+")
+    arguments = parser.parse_args()
+    {"check": check, "cover": cover, "rounds": rounds}[arguments.command](arguments)
+
+
+if __name__ == "__main__":
+    main()
