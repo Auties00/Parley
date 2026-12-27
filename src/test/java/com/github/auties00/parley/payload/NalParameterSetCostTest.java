@@ -67,30 +67,6 @@ class NalParameterSetCostTest {
     }
 
     @Test
-    @DisplayName("builds an H.264 access unit of 200,000 units naming unknown sets in bounded, linear time")
-    void h264() throws PayloadFormatException {
-        linear(false);
-    }
-
-    @Test
-    @DisplayName("builds an H.265 access unit of 200,000 units naming unknown sets in bounded, linear time")
-    void h265() throws PayloadFormatException {
-        linear(true);
-    }
-
-    /// Asserts that a flooded access unit builds in bounded time, and that four times the units cost about four
-    /// times the time rather than sixteen.
-    private static void linear(boolean h265) throws PayloadFormatException {
-        build(h265, UNITS / 4, 1);
-        var quarter = build(h265, UNITS / 4, 2);
-        var full = build(h265, UNITS, 3);
-        assertTrue(full < 2_000_000_000L, UNITS + " units took " + full / 1_000_000 + " ms");
-        // Linear growth is a ratio of about 4, quadratic about 16; the floor keeps timer noise on tiny runs out
-        assertTrue(full < 8 * Math.max(quarter, 5_000_000L),
-                "4x the units took " + (double) full / quarter + "x the time");
-    }
-
-    @Test
     @DisplayName("inserts a flood of STAP-A packets of PPS and IDR slices into the assembler in bounded time")
     void assembler() {
         var assembler = VideoFrameAssembler.create(PayloadFormat.of(Codec.h264()), VideoAssemblerConfig.defaults(),

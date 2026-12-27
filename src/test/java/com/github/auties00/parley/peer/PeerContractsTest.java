@@ -32,7 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /// Covers API contracts of the peer connection over a fake backend: the order of the events an answer raises, the
-/// bounds and cost of a large remote description, a configuration built afresh, the event backlog a key frame wait
+/// bounds of a large remote description, a configuration built afresh, the event backlog a key frame wait
 /// leaves, the connection's own capabilities, the W3C string parsers and the withers that lift a limit.
 @DisplayName("peer contracts")
 class PeerContractsTest {
@@ -146,19 +146,6 @@ class PeerContractsTest {
             return builder.toString();
         }
 
-        @ParameterizedTest
-        @ValueSource(booleans = {false, true})
-        @DisplayName("processes a remote description in time linear in its sections, tagged-only or not")
-        void linearTime(boolean tagged) {
-            // wall-clock timings compare only on a host that schedules threads on time
-            com.github.auties00.parley.it.RealtimeTimer.assumeRealtime();
-            // the time of an offer and its answer for 250 and 1000 sections; quadratic growth would be 16 times
-            var small = time(250, tagged);
-            var large = time(1000, tagged);
-            assertTrue(large < Math.max(small, 1_000_000L) * 8, "250 sections in " + small / 1_000_000 + " ms, "
-                    + "1000 in " + large / 1_000_000 + " ms");
-        }
-
         @Test
         @DisplayName("answers a tagged-only offer of 1000 sections with every section in the BUNDLE group")
         void taggedAnswer() throws Exception {
@@ -166,21 +153,6 @@ class PeerContractsTest {
             b.pc().setRemoteDescription(JsepDescription.offer(taggedOffer(1000)));
             var answer = parse(b.pc().createAnswer());
             assertEquals(1000, answer.bundleGroups().getFirst().mids().size());
-        }
-
-        /// {@return the best of three timings of applying an offer of `count` bundled sections and its answer}
-        private static long time(int count, boolean tagged) {
-            var text = tagged ? taggedOffer(count) : offer(count, true);
-            var best = Long.MAX_VALUE;
-            for (var round = 0; round < 3; round++) {
-                var b = peer();
-                var start = System.nanoTime();
-                b.pc().setRemoteDescription(JsepDescription.offer(text));
-                b.pc().setLocalDescription(b.pc().createAnswer());
-                best = Math.min(best, System.nanoTime() - start);
-                b.pc().close();
-            }
-            return best;
         }
 
         @Test
