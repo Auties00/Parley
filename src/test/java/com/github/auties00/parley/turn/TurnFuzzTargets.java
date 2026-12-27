@@ -9,8 +9,80 @@ import com.github.auties00.parley.stun.StunMessage;
 import java.nio.ByteBuffer;
 
 /// The fuzz targets of the TURN framing a client reads from its server: ChannelData messages over UDP, and the
-/// framing of STUN and ChannelData messages on a TCP or TLS stream (`tools/fuzz/README.md`).
+/// framing of STUN and ChannelData messages on a TCP or TLS stream, and the client's handling of each message its
+/// server sends (`tools/fuzz/README.md`).
 class TurnFuzzTargets {
+    /// The [TestTurnServer] of this JVM, started on first use; each input gets a client of its own, closed after it.
+    private static TestTurnServer server;
+    private static final java.lang.reflect.Method ROUTE;
+    private static final java.lang.reflect.Field LINK;
+
+    static {
+        try {
+            ROUTE = java.util.Arrays.stream(TurnClient.class.getDeclaredMethods())
+                    .filter(method -> method.getName().equals("route")).findFirst().orElseThrow();
+            ROUTE.setAccessible(true);
+            LINK = TurnClient.class.getDeclaredField("link");
+            LINK.setAccessible(true);
+        } catch (NoSuchFieldException exception) {
+            throw new ExceptionInInitializerError(exception);
+        }
+    }
+
+    /// Messages separated by the packet marker, each handed to the client as one its server sent, through the method
+    /// below the catch that drops what its parsers fail on: ChannelData to the allocation (RFC 8656 section 12.4),
+    /// Data indications to it (section 11.6), responses to their transactions. Nothing the client's handling throws
+    /// may escape it: a datagram from a spoofed server address must not end its reading thread.
+    @FuzzTest
+    void route(byte[] data) throws Exception {
+        var run = Fuzz.start();
+        var input = FuzzBytes.of(data);
+        try (var routed = connected()) {
+            route(run, routed, input);
+        }
+    }
+
+    /// Hands each packet of `input` to `routed` as a message of its server.
+    private static void route(com.github.auties00.parley.fuzz.FuzzRun run, TurnClient routed, FuzzBytes input)
+            throws Exception {
+        var link = LINK.get(routed);
+        for (var packet : input.packets()) {
+            try {
+                ROUTE.invoke(routed, link, ByteBuffer.wrap(packet), System.nanoTime());
+            } catch (java.lang.reflect.InvocationTargetException exception) {
+                var cause = exception.getCause();
+                if (cause instanceof Exception checked) {
+                    throw checked;
+                }
+                throw (Error) cause;
+            }
+            run.accept();
+            run.output("Routed");
+        }
+    }
+
+    /// {@return a client for [#route(byte\[\])], connected with an allocation, a permission and channel `0x4000`}
+    private static TurnClient connected() throws Exception {
+        synchronized (TurnFuzzTargets.class) {
+            if (server == null) {
+                server = TestTurnServer.start();
+            }
+        }
+        var stack = com.github.auties00.parley.net.NetworkStack.system(Thread.ofVirtual().name("turn-fuzz-", 0)
+                .factory());
+        var client = TurnClient.connect(server.turnServer(TurnTransport.UDP), server.credentials(), stack,
+                com.github.auties00.parley.net.MonotonicClock.system(), java.time.Duration.ofSeconds(10));
+        try {
+            var allocation = client.allocate(TurnAllocationOptions.IPV4, java.time.Duration.ofSeconds(10));
+            var peer = new java.net.InetSocketAddress(java.net.InetAddress.getByAddress(
+                    new byte[]{(byte) 192, 0, 2, 7}), 4000);
+            allocation.bindChannel(peer, java.time.Duration.ofSeconds(10));
+            return client;
+        } catch (Exception exception) {
+            client.close();
+            throw exception;
+        }
+    }
     /// The channel numbers of RFC 8656 section 12: `0x4000` through `0x4FFF`.
     private static final int FIRST_CHANNEL = 0x4000;
     private static final int LAST_CHANNEL = 0x4FFF;
@@ -93,7 +165,14 @@ class TurnFuzzTargets {
                 000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74
                 002400046e0001ff80290008932ff9b151263b36000600096576746a3a6836765920202000080014
                 9aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf""");
+        // a Data indication (0x0017) from 192.0.2.7:4000, XOR-PEER-ADDRESS (0x0012) xored with the magic cookie
+        // (RFC 8489 section 14.2) and DATA (0x0013) of four bytes (RFC 8656 sections 11.4 and 18.4)
+        var indication = FuzzSeeds.hex("0017 0014 2112a442 000102030405060708090a0b"
+                + " 0012 0008 0001 2eb2 e112a645 0013 0004 01020304");
         return new FuzzSeeds()
+                .add("route", "valid-Routed-channel-data.bin", FuzzSeeds.hex("4000 0004 01020304"))
+                .add("route", "valid-Routed-data-indication.bin", indication)
+                .add("route", "unknown-response.bin", FuzzSeeds.hex("0101 0000 2112a442 ffffffffffffffffffffffff"))
                 .add("channelData", "valid-ChannelData.bin", FuzzSeeds.hex("00 4000 0004 01020304"))
                 .add("channelData", "valid-StreamFrame.bin", FuzzSeeds.concat(FuzzSeeds.u8(1), binding,
                         FuzzSeeds.hex("4001 0005 0102030405 000000")))

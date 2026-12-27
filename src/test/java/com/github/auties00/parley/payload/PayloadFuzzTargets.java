@@ -189,19 +189,21 @@ class PayloadFuzzTargets {
     }
 
     /// {@return the codec of a stream whose `a=fmtp` value is `fmtp`, or `null` when the codec model refuses the
-    /// parameters, which the remote description's reader would have refused before a depacketizer is made}
-    private static Codec codec(FuzzRun run, String mime, int clockRate, OptionalInt channels, byte[] fmtp) {
+    /// parameters}
+    ///
+    /// `Codec` documents [IllegalArgumentException] for parameters it refuses, which the target accepts as a
+    /// rejection only through the row `Codec.formatParameters:IllegalArgumentException` of `fuzz-differences.tsv`,
+    /// so the owner decides whether an unchecked refusal of remote parameters is right.
+    private static Codec codec(FuzzRun run, String mime, int clockRate, OptionalInt channels, byte[] fmtp)
+            throws Exception {
         var text = new String(fmtp, StandardCharsets.UTF_8);
         if (text.indexOf('\r') >= 0 || text.indexOf('\n') >= 0) {
             run.inapplicable("an a=fmtp value with a line break, which no SDP line holds");
             return null;
         }
-        try {
-            return new Codec(mime, clockRate, channels, Codec.parseFormatParameters(text));
-        } catch (IllegalArgumentException refused) {
-            run.inapplicable("format parameters the codec model refuses: " + refused.getMessage());
-            return null;
-        }
+        return run.documented("codec", "Codec.formatParameters:IllegalArgumentException",
+                IllegalArgumentException.class,
+                () -> new Codec(mime, clockRate, channels, Codec.parseFormatParameters(text))).orElse(null);
     }
 
     /// {@return the target method of an output kind}
@@ -265,7 +267,7 @@ class PayloadFuzzTargets {
         var parts = new ArrayList<byte[]>();
         parts.add(FuzzSeeds.utf8(fmtp));
         for (var packet : TestPackets.packets(payloads, 96, 100, 3000)) {
-            parts.add(FuzzSeeds.bytes(packet.buffer()));
+            parts.add(fixedPictureId(method, FuzzSeeds.bytes(packet.buffer())));
         }
         seeds.add(method, "valid-" + kindOf(method) + (fmtp.isEmpty() ? "" : "-" + fmtp.replaceAll("[^a-z0-9]", "")) + ".bin",
                 FuzzBytes.join(parts));
@@ -273,6 +275,40 @@ class PayloadFuzzTargets {
             // the frame without its first packet: a frame whose start is lost
             seeds.add(method, "frame-without-start.bin", FuzzBytes.join(List.of(parts.get(0), parts.get(2))));
         }
+    }
+
+    /// {@return `packet` with the picture ID of its VP8 (RFC 7741 section 4.2) or VP9 (RFC 9628 section 4.2)
+    /// payload descriptor set to `0x2345`, so the seed is the same bytes in every run: the packetizer starts its
+    /// picture IDs at a random value}
+    private static byte[] fixedPictureId(String method, byte[] packet) {
+        if (!method.equals("vp8") && !method.equals("vp9")) {
+            return packet;
+        }
+        var at = 12 + 4 * (packet[0] & 0x0F);
+        if ((packet[0] & 0x10) != 0) {
+            at += 4 + 4 * ((packet[at + 2] & 0xFF) << 8 | packet[at + 3] & 0xFF);
+        }
+        int id;
+        if (method.equals("vp8")) {
+            // X bit, then the I bit of the extension byte
+            if ((packet[at] & 0x80) == 0 || (packet[at + 1] & 0x80) == 0) {
+                return packet;
+            }
+            id = at + 2;
+        } else {
+            // the I bit of the first byte
+            if ((packet[at] & 0x80) == 0) {
+                return packet;
+            }
+            id = at + 1;
+        }
+        if ((packet[id] & 0x80) != 0) {
+            packet[id] = (byte) (0x80 | 0x23);
+            packet[id + 1] = 0x45;
+        } else {
+            packet[id] = 0x45;
+        }
+        return packet;
     }
 
     private static void audioSeed(FuzzSeeds seeds, int choice, String kind, String fmtp, byte[] payload) {

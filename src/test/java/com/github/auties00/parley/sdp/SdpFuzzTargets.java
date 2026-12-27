@@ -68,6 +68,10 @@ class SdpFuzzTargets {
         }
         var attribute = SdpAttribute.parse(text);
         attribute.toString();
+        if (attribute instanceof SdpAttribute.Invalid) {
+            // the parser keeps only the message of what it refused; the typed reading is run again for the exception
+            Fuzz.checkCaught("SdpFuzzTargets.attribute", refusal(text));
+        }
         if (attribute instanceof SdpAttribute.Invalid || attribute instanceof SdpAttribute.Other) {
             run.reject("attribute: " + attribute);
             return;
@@ -182,5 +186,19 @@ class SdpFuzzTargets {
     private static void attribute(FuzzSeeds seeds, String name, String kind, String value) {
         seeds.add("attribute", "valid-" + kind + ".bin", FuzzSeeds.concat(FuzzSeeds.u8(ATTRIBUTES.indexOf(name)),
                 FuzzSeeds.utf8(value)));
+    }
+
+    /// {@return the exception the typed reading of the attribute `text` throws, which [SdpAttribute#parse(String)]
+    /// turns into an invalid attribute, or `null` when it throws none}
+    private static Throwable refusal(String text) throws ReflectiveOperationException {
+        var line = new SdpLine('a', text);
+        var typed = SdpAttribute.class.getDeclaredMethod("parse", String.class, java.util.Optional.class);
+        typed.setAccessible(true);
+        try {
+            typed.invoke(null, line.attributeName(), line.attributeValue());
+            return null;
+        } catch (java.lang.reflect.InvocationTargetException exception) {
+            return exception.getCause();
+        }
     }
 }

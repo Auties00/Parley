@@ -44,12 +44,67 @@ class RtcpFuzzTargets {
         var count = headers;
         run.require(parsed.get().size() == count, () -> parsed.get().size() + " packets for " + count
                 + " headers");
+        var start = 0;
         for (var packet : parsed.get()) {
+            var offset = start;
+            start += 4 * (((data[offset + 2] & 0xFF) << 8 | data[offset + 3] & 0xFF) + 1);
+            switch (packet) {
+                case SenderReport report -> checkSenderReport(run, data, offset, report);
+                case ReceiverReport report -> checkReceiverReport(run, data, offset, report);
+                default -> {
+                }
+            }
             run.output(packet.getClass().getSimpleName());
             packet.toString();
         }
     }
 
+
+    /// Requires a sender report to hold the fixed fields of RFC 3550 section 6.4.1 at their offsets: the report count
+    /// in the first byte, the sender's SSRC, the 64-bit NTP timestamp, the RTP timestamp, the packet and octet
+    /// counts, then the reception report blocks.
+    private static void checkSenderReport(com.github.auties00.parley.fuzz.FuzzRun run, byte[] data, int at,
+                                          SenderReport report) {
+        var count = data[at] & 0x1F;
+        run.require(report.ssrc() == u32(data, at + 4), () -> "SR SSRC " + report.ssrc());
+        run.require(report.ntpTimestamp() == (u32(data, at + 8) << 32 | u32(data, at + 12)),
+                () -> "SR NTP timestamp " + Long.toHexString(report.ntpTimestamp()));
+        run.require(report.rtpTimestamp() == u32(data, at + 16), () -> "SR RTP timestamp " + report.rtpTimestamp());
+        run.require(report.packetCount() == u32(data, at + 20), () -> "SR packet count " + report.packetCount());
+        run.require(report.octetCount() == u32(data, at + 24), () -> "SR octet count " + report.octetCount());
+        checkBlocks(run, data, at + 28, count, report.reports(), "SR");
+    }
+
+    /// Requires a receiver report to hold the fixed fields of RFC 3550 section 6.4.2: the report count, the SSRC of
+    /// the packet's sender, then the reception report blocks.
+    private static void checkReceiverReport(com.github.auties00.parley.fuzz.FuzzRun run, byte[] data, int at,
+                                            ReceiverReport report) {
+        var count = data[at] & 0x1F;
+        run.require(report.ssrc() == u32(data, at + 4), () -> "RR SSRC " + report.ssrc());
+        checkBlocks(run, data, at + 8, count, report.reports(), "RR");
+    }
+
+    /// Requires the reception report blocks of RFC 3550 section 6.4.1: SSRC, fraction lost (8 bits), cumulative
+    /// lost (signed 24 bits), extended highest sequence, jitter, LSR and DLSR, 24 bytes each.
+    private static void checkBlocks(com.github.auties00.parley.fuzz.FuzzRun run, byte[] data, int at, int count,
+                                    List<ReceptionReport> blocks, String kind) {
+        run.require(blocks.size() == count, () -> kind + " with " + blocks.size() + " blocks for a count of " + count);
+        for (var index = 0; index < Math.min(count, blocks.size()); index++) {
+            var offset = at + 24 * index;
+            var block = blocks.get(index);
+            var lost = (data[offset + 5] & 0xFF) << 16 | (data[offset + 6] & 0xFF) << 8 | data[offset + 7] & 0xFF;
+            var signedLost = (lost & 0x800000) != 0 ? lost - 0x1000000 : lost;
+            var expected = new ReceptionReport(u32(data, offset), data[offset + 4] & 0xFF, signedLost,
+                    u32(data, offset + 8), u32(data, offset + 12), u32(data, offset + 16), u32(data, offset + 20));
+            var position = index;
+            run.require(block.equals(expected), () -> kind + " block " + position + " " + block + ", RFC 3550 reads "
+                    + expected);
+        }
+    }
+
+    private static long u32(byte[] data, int at) {
+        return ByteBuffer.wrap(data, at, 4).getInt() & 0xFFFF_FFFFL;
+    }
 
     /// {@return the seeds: one packet of each type Parley models, laid out by RFC 3550 section 6.4 (SR, RR, SDES, BYE,
     /// APP), RFC 3611 section 4.4 (XR), RFC 4585 section 6 (NACK, PLI), RFC 5104 section 4.3.1 (FIR) and the REMB

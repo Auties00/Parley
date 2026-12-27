@@ -18,16 +18,25 @@ import java.util.Set;
 /// layer, and hands one handshake message of it to a fuzz input on its way.
 ///
 /// The input does not replace the message outright: its first byte chooses the mode. In edit mode (even) the rest is
-/// a list of edits applied to the genuine message of this handshake, whose random values, keys and signatures are
-/// new every time, so that an input without edits is the genuine handshake, which must complete, and an input with
-/// edits is a peer that lies about one message. In raw mode (odd) the rest replaces the message body.
+/// a list of edits applied to the genuine message of this handshake, so that an input without edits is the genuine
+/// handshake, which must complete, and an input with edits is a peer that lies about one message. In raw mode (odd)
+/// the rest replaces the message body.
+///
+/// An input must reproduce in any JVM, the one that fuzzed it and the replay alike, so an edit's offset names the
+/// same byte of the genuine message wherever it runs: the certificates are fixed (resources under `fuzz-identities`,
+/// so every certificate message has the same bytes), and an offset is clamped to the message's length rather than
+/// taken modulo it, so a message whose length varies (a DER-encoded ECDSA signature takes 70 to 72 bytes) moves no
+/// edit that lies before the varying part. What is still new in every handshake, the random values, the ephemeral
+/// keys and the signatures over them, has the same length each time; an edit inside one of them changes other bytes
+/// in another run, with the same effect on the handshake (a value the peer cannot check, or a signature that no
+/// longer verifies).
 ///
 /// The handshake runs on a [DeterministicScheduler], so no timer thread starts, and both connections are closed at
 /// the end.
 final class DtlsFuzzHandshake {
-    /// The certificates of both sides, made once: a handshake verifies the peer by these fingerprints.
-    static final DtlsCertificate CLIENT_CERTIFICATE = DtlsCertificate.generateEcdsa();
-    static final DtlsCertificate SERVER_CERTIFICATE = DtlsCertificate.generateEcdsa();
+    /// The certificates of both sides, the same in every JVM: a handshake verifies the peer by these fingerprints.
+    static final DtlsCertificate CLIENT_CERTIFICATE = fixed("client");
+    static final DtlsCertificate SERVER_CERTIFICATE = fixed("server");
 
     /// The most edits one input applies.
     private static final int MAX_EDITS = 16;
@@ -42,6 +51,25 @@ final class DtlsFuzzHandshake {
 
     private DtlsFuzzHandshake() {
         throw new AssertionError("DtlsFuzzHandshake cannot be instantiated");
+    }
+
+    /// {@return the ECDSA P-256 identity `name` kept under `fuzz-identities`: a PKCS #8 key and its self-signed
+    /// certificate, made once by this library's own generator and committed}
+    private static DtlsCertificate fixed(String name) {
+        try (var key = DtlsFuzzHandshake.class.getResourceAsStream("fuzz-identities/" + name + "-key.der");
+             var certificate = DtlsFuzzHandshake.class.getResourceAsStream("fuzz-identities/" + name
+                     + "-certificate.der")) {
+            var privateKey = java.security.KeyFactory.getInstance("EC").generatePrivate(
+                    new java.security.spec.PKCS8EncodedKeySpec(key.readAllBytes()));
+            var x509 = (java.security.cert.X509Certificate) java.security.cert.CertificateFactory.getInstance("X.509")
+                    .generateCertificate(certificate);
+            var constructor = DtlsCertificate.class.getDeclaredConstructor(java.security.PrivateKey.class,
+                    java.security.cert.X509Certificate.class);
+            constructor.setAccessible(true);
+            return constructor.newInstance(privateKey, x509);
+        } catch (Exception exception) {
+            throw new ExceptionInInitializerError(exception);
+        }
     }
 
     /// Runs one handshake with the first message of `type` that `sender` sends changed by `data`.
@@ -61,6 +89,15 @@ final class DtlsFuzzHandshake {
     /// @param data         the fuzz input
     static void run(FuzzRun run, String kind, DtlsVersion version, Sender sender, int type, boolean cookies,
                     boolean inTranscript, byte[] data) throws Exception {
+        run(run, kind, version, sender, type, 1, cookies, inTranscript, data);
+    }
+
+    /// Runs one handshake with the `occurrence`-th message of `type` that `sender` sends changed by `data`: the
+    /// second `ClientHello`, which carries the cookie, for example.
+    ///
+    /// @param occurrence which message of `type` to change, from 1
+    static void run(FuzzRun run, String kind, DtlsVersion version, Sender sender, int type, int occurrence,
+                    boolean cookies, boolean inTranscript, byte[] data) throws Exception {
         var scheduler = DeterministicScheduler.startingAt(0);
         var clientConnection = new DtlsConnection(new Sink(), DtlsConfig.of(CLIENT_CERTIFICATE)
                 .withVersions(Set.of(version)).withScheduler(scheduler));
@@ -72,6 +109,7 @@ final class DtlsFuzzHandshake {
             var server = new ServerHandshake(serverConnection,
                     DtlsCertificateVerifier.fingerprints(CLIENT_CERTIFICATE.fingerprints()), true);
             var changed = new boolean[]{false, false};
+            var seen = new int[]{occurrence};
             var edits = FuzzBytes.of(data);
             var raw = edits.u8() % 2 == 1;
             var replacement = raw ? edits.rest() : null;
@@ -83,21 +121,22 @@ final class DtlsFuzzHandshake {
                     var clientFlight = flightObject(clientConnection);
                     if (clientFlight != null && clientFlight != lastClient) {
                         lastClient = clientFlight;
-                        deliver(items(clientFlight), server, sender == Sender.CLIENT, type, changed, edits,
+                        deliver(items(clientFlight), server, sender == Sender.CLIENT, type, seen, changed, edits,
                                 replacement);
                         continue;
                     }
                     var serverFlight = flightObject(serverConnection);
                     if (serverFlight != null && serverFlight != lastServer) {
                         lastServer = serverFlight;
-                        deliver(items(serverFlight), client, sender == Sender.SERVER, type, changed, edits,
+                        deliver(items(serverFlight), client, sender == Sender.SERVER, type, seen, changed, edits,
                                 replacement);
                         continue;
                     }
                     break;
                 }
             });
-            run.require(changed[0], () -> "the handshake sent no message of type " + type + " from the " + sender);
+            run.require(changed[0], () -> "the handshake sent no message " + occurrence + " of type " + type
+                    + " from the " + sender);
             var complete = client.complete && server.complete;
             if (completed && complete) {
                 run.require(!inTranscript || !changed[1], () -> "the handshake completed though the " + sender
@@ -113,11 +152,13 @@ final class DtlsFuzzHandshake {
         }
     }
 
-    /// Delivers the messages of one flight to a handshake, the first message of `type` changed when `mine`.
+    /// Delivers the messages of one flight to a handshake, the message of `type` that counts `seen` down to zero
+    /// changed when `mine`.
     ///
+    /// @param seen    the messages of `type` still to pass before the one to change, that one included
     /// @param changed holds whether the message was seen, then whether its body differs from the genuine one
-    private static void deliver(List<Object> items, Handshake receiver, boolean mine, int type, boolean[] changed,
-                                FuzzBytes edits, byte[] replacement) throws Exception {
+    private static void deliver(List<Object> items, Handshake receiver, boolean mine, int type, int[] seen,
+                                boolean[] changed, FuzzBytes edits, byte[] replacement) throws Exception {
         for (var item : items) {
             HandshakeMessage message;
             long epoch;
@@ -136,7 +177,7 @@ final class DtlsFuzzHandshake {
                     continue;
                 }
             }
-            if (mine && message.type() == type && !changed[0]) {
+            if (mine && message.type() == type && !changed[0] && --seen[0] == 0) {
                 changed[0] = true;
                 var body = replacement != null ? replacement : edit(message.body(), edits);
                 changed[1] = !Arrays.equals(body, message.body());
@@ -155,7 +196,7 @@ final class DtlsFuzzHandshake {
             if (operation == 0) {
                 break;
             }
-            var offset = edits.u16() % (current.length + 1);
+            var offset = Math.min(edits.u16(), current.length);
             var length = edits.u8();
             var out = new ByteArrayOutputStream();
             switch (operation % 4) {

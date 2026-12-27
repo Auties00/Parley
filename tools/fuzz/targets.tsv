@@ -2,10 +2,20 @@
 # realistic input of its format; the seconds one input may take before it is a finding, in a replay and while fuzzing
 # (-timeout); and the parsers it reaches, each of which needs a seed valid-<Parser>... the target accepts with an
 # output of that kind (tools/fuzz/README.md). A new target needs a row: the build fails without one.
+# The timeout is a bound against an input that never ends, not a cost check: how cost grows with the input is the
+# cost check's (CostLimitsTest, by counted work and allocation). 10 seconds is more than 25 times the slowest input
+# measured at its max_len (a 32 KB description, 250 to 380 ms under Jazzer on a developer machine), and 30 for the
+# DTLS targets, each of which runs a whole handshake with signatures. fuzz.py reports an input slower than a tenth of the timeout as a slow unit (-report_slow_units), apart
+# from the findings.
 # Columns, separated by tabs: target, max_len, timeout, covers, reason.
 StunFuzzTargets.message	1500	10	StunMessage,Integrity,XorMappedAddress	a STUN datagram stays under the path MTU (RFC 8489 section 6.1): 1500 bytes of Ethernet
 TurnFuzzTargets.channelData	4097	10	ChannelData,StreamFrame	a ChannelData datagram stays under the 1500-byte MTU; a read of a TURN stream holds a few messages
+TurnFuzzTargets.route	4097	10	Routed	a few messages from a TURN server, each under the 1500-byte MTU
 DtlsFuzzTargets.clientHello12	4096	30	ClientHello	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.helloRetryRequest13	4096	30	HelloRetryRequest	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.clientHelloWithCookie12	4096	30	ClientHello	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.clientHelloWithCookie13	4096	30	ClientHello	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.established	8192	30	Established12,Established13	a few records of an established association, each in a datagram under the 1500-byte MTU
 DtlsFuzzTargets.helloVerifyRequest12	4096	30	HelloVerifyRequest	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
 DtlsFuzzTargets.serverHello12	4096	30	ServerHello	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
 DtlsFuzzTargets.serverCertificate12	4096	30	Certificate	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB

@@ -49,11 +49,17 @@ TARGETS_FILE = Path(__file__).resolve().parent / 'targets.tsv'
 DIFFERENCES_FILE = TEST_RESOURCES / 'fuzz-differences.tsv'
 CLASSPATH_FILE = ROOT / 'target' / 'fuzz.classpath'
 DRIVER = 'com.code_intelligence.jazzer.Jazzer'
+# The suite's own checkers stay out of the fuzzing JVM: the hang watchdog's JUnit extension (registered by extension
+# autodetection, which junit-platform.properties turns on) would attach its lock-order agent to the JVM, which Jazzer
+# instruments too, and the test accounting would count the fuzz runs as tests of the build
 JVM_FLAGS = ['-XX:+EnableDynamicAgentLoading', '--add-modules', 'jdk.incubator.vector', '-XX:+UseSerialGC',
-             '-Dsun.net.useExclusiveBind=false']
-# Parley's classes, the targets with them; not the harness that judges them
+             '-Dsun.net.useExclusiveBind=false', '-Djunit.jupiter.extensions.autodetection.enabled=false',
+             '-Dparley.lockorder=false', '-Dparley.watchdog.stranded=false', '-Dparley.test.accounting=off']
+# Parley's classes, the targets with them; not the harness that judges them, nor the suite's own checkers. Jazzer
+# splits a list option at the platform's path separator
 INSTRUMENT = ['--instrumentation_includes=com.github.auties00.parley.**',
-              '--instrumentation_excludes=com.github.auties00.parley.fuzz.**']
+              '--instrumentation_excludes=' + os.pathsep.join(['com.github.auties00.parley.fuzz.**',
+                                                               'com.github.auties00.parley.harness.**'])]
 # The separator of the packets of an input (testkit FuzzBytes), a dictionary word for every target
 MARKER_DICTIONARY = '"FUZZ-PKT"\n'
 # libFuzzer's artifact prefixes; a slow-unit- artifact records an input slower than -report_slow_units, reported apart
@@ -286,7 +292,8 @@ def fuzz(target, seconds, memory, keep_going=1):
     arguments = [str(path) for path in corpus_dirs(target)] + [
         f'-max_len={target.max_len}', f'-max_total_time={longest}', f'-stop_file={stop}',
         f'-timeout={target.timeout}', f'-rss_limit_mb={memory + 1024}', f'-artifact_prefix={findings}{os.sep}',
-        f'-dict={dictionary}', '-print_final_stats=1', f'--keep_going={keep_going}']
+        f'-dict={dictionary}', '-print_final_stats=1', f'--keep_going={keep_going}',
+        f'-report_slow_units={max(1, target.timeout // 10)}']
     log = target.work / 'fuzz.log'
     started = time.monotonic()
     replaying = fuzzing = None

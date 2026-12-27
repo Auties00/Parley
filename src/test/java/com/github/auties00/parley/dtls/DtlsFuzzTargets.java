@@ -148,6 +148,27 @@ class DtlsFuzzTargets {
                 data);
     }
 
+    /// The DTLS 1.3 `HelloRetryRequest` (a `ServerHello` with the special random of RFC 8446 section 4.1.3) of a
+    /// server that asks for a cookie (RFC 9147 section 5.1), as the client parses it.
+    @FuzzTest
+    void helloRetryRequest13(byte[] data) throws Exception {
+        DtlsFuzzHandshake.run(Fuzz.start(), "HelloRetryRequest", V13, Sender.SERVER, SERVER_HELLO, 1, true, true, data);
+    }
+
+    /// The second DTLS 1.2 `ClientHello`, which echoes the cookie of the `HelloVerifyRequest` (RFC 6347 section
+    /// 4.2.1), as the server compares it.
+    @FuzzTest
+    void clientHelloWithCookie12(byte[] data) throws Exception {
+        DtlsFuzzHandshake.run(Fuzz.start(), "ClientHello", V12, Sender.CLIENT, CLIENT_HELLO, 2, true, true, data);
+    }
+
+    /// The second DTLS 1.3 `ClientHello`, which carries the cookie of the `HelloRetryRequest` (RFC 9147 section 5.1),
+    /// as the server opens it.
+    @FuzzTest
+    void clientHelloWithCookie13(byte[] data) throws Exception {
+        DtlsFuzzHandshake.run(Fuzz.start(), "ClientHello", V13, Sender.CLIENT, CLIENT_HELLO, 2, true, true, data);
+    }
+
     @FuzzTest
     void clientFinished13(byte[] data) throws Exception {
         DtlsFuzzHandshake.run(Fuzz.start(), "Finished", V13, Sender.CLIENT, FINISHED, false, true, data);
@@ -182,6 +203,43 @@ class DtlsFuzzTargets {
                 }
                 record.payload().remaining();
             }
+        }
+    }
+
+    /// Records the peer of an established association sends, to a Parley connection of the version and role the first
+    /// byte chooses (bit 0: DTLS 1.3, bit 1: the server receives): each packet of the input is a record of the kind
+    /// its first byte names ([DtlsFuzzConnection.Kind]: an alert, a post-handshake message, application data, an
+    /// `ACK`, a `ChangeCipherSpec`) holding the rest as its plaintext, sealed under the peer's real write keys, or
+    /// a raw datagram. Nothing the receive path throws may escape it, and an association it ends must end with an
+    /// alert other than `internal_error` (RFC 5246 section 7.2.2: no peer bytes cause one).
+    @FuzzTest
+    void established(byte[] data) throws Exception {
+        var run = Fuzz.start();
+        var input = FuzzBytes.of(data);
+        var flags = input.u8();
+        var version = (flags & 1) == 0 ? V12 : V13;
+        try (var pair = DtlsFuzzConnection.establish(version)) {
+            var victim = (flags & 2) == 0 ? pair.client : pair.server;
+            var peer = victim == pair.client ? pair.server : pair.client;
+            for (var packet : input.packets()) {
+                if (victim.state() != DtlsState.CONNECTED) {
+                    break;
+                }
+                var datagram = pair.datagram(peer, packet);
+                DtlsFuzzConnection.receive(victim, datagram);
+            }
+            var failure = victim.failure();
+            if (failure.isPresent()) {
+                Fuzz.check("DtlsFuzzTargets.established", failure.get());
+                run.reject("established: the association failed with " + failure.get());
+                return;
+            }
+            if (victim.state() != DtlsState.CONNECTED) {
+                run.reject("established: the association ended in " + victim.state());
+                return;
+            }
+            run.accept();
+            run.output(version == V13 ? "Established13" : "Established12");
         }
     }
 
@@ -272,6 +330,9 @@ class DtlsFuzzTargets {
     /// The handshake message targets and the output kind of each, for the seeds.
     private static final java.util.Map<String, String> MESSAGES = java.util.Map.ofEntries(
             java.util.Map.entry("clientHello12", "ClientHello"),
+            java.util.Map.entry("helloRetryRequest13", "HelloRetryRequest"),
+            java.util.Map.entry("clientHelloWithCookie12", "ClientHello"),
+            java.util.Map.entry("clientHelloWithCookie13", "ClientHello"),
             java.util.Map.entry("helloVerifyRequest12", "HelloVerifyRequest"),
             java.util.Map.entry("serverHello12", "ServerHello"),
             java.util.Map.entry("serverCertificate12", "Certificate"),
@@ -326,6 +387,18 @@ class DtlsFuzzTargets {
         seeds.add("records", "valid-Record13.bin", FuzzSeeds.concat(FuzzSeeds.u8(1), sealed13,
                 com.github.auties00.parley.fuzz.FuzzBytes.MARKER, sealed13b));
         seeds.add("records", "record13-in-one-datagram.bin", FuzzSeeds.concat(FuzzSeeds.u8(1), sealed13, sealed13b));
+        // established associations: application data (kind 2), then a warning alert of an unknown description (kind
+        // 0, RFC 5246 section 7.2), in DTLS 1.2 to the client and in DTLS 1.3 to the server, plus a KeyUpdate
+        // (handshake kind 1: type 24, length 1, message_seq 5, offset 0, fragment 1, update_not_requested, RFC 8446
+        // section 4.6.3) and an ACK of nothing (kind 3, an empty record_numbers vector, RFC 9147 section 7)
+        var application = FuzzSeeds.concat(FuzzSeeds.u8(2), FuzzSeeds.utf8("application data"));
+        seeds.add("established", "valid-Established12.bin", FuzzSeeds.concat(FuzzSeeds.u8(0), application));
+        seeds.add("established", "valid-Established13.bin", FuzzSeeds.concat(FuzzSeeds.u8(3), application));
+        seeds.add("established", "alert-warning-12.bin", FuzzSeeds.concat(FuzzSeeds.u8(0), FuzzSeeds.hex("00 01 ff")));
+        seeds.add("established", "key-update-13.bin", FuzzSeeds.concat(FuzzSeeds.u8(1),
+                FuzzSeeds.hex("01 18 000001 0005 000000 000001 00")));
+        seeds.add("established", "ack-empty-13.bin", FuzzSeeds.concat(FuzzSeeds.u8(1), FuzzSeeds.hex("03 0000")));
+        seeds.add("established", "raw-garbage-12.bin", FuzzSeeds.concat(FuzzSeeds.u8(0), FuzzSeeds.hex("05 17fefd0000")));
         // a ClientHello-typed message of ten bytes, message_seq 0, whole and in two fragments
         var whole = FuzzSeeds.hex("01 00000a 0000 000000 00000a 00010203040506070809");
         var first = FuzzSeeds.hex("01 00000a 0000 000000 000004 00010203");

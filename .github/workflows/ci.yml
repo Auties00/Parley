@@ -72,7 +72,7 @@ jobs:
       # The tests of real-time pacing skip themselves on a host whose short sleeps overshoot (the macOS runners)
       # On Ubuntu the coverage profile also measures the suite with JaCoCo and fails below the pom's floors
       - name: Test
-        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dparley.forkTimeoutSeconds=4200 2>&1 | tee maven-test.log
+        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dparley.forkTimeoutSeconds=4200 -Dparley.fuzz.strict=true 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -154,7 +154,7 @@ jobs:
         run: bash .github/scripts/install-dependencies.sh
 
       - name: Test on the scalar kernels
-        run: mvn -B -ntp test -Dparley.vector=false -Dparley.forkTimeoutSeconds=3300 2>&1 | tee maven-test.log
+        run: mvn -B -ntp test -Dparley.vector=false -Dparley.forkTimeoutSeconds=3300 -Dparley.fuzz.strict=true 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -829,6 +829,37 @@ jobs:
 
   # The findings of the latest fuzzing run of main (fuzz.yml) whose inputs this commit does not replay, as warnings on
   # the page of the run; the replay of every saved finding runs in the test job
+  # Fuzzes two targets for ten seconds each through tools/fuzz/fuzz.py, the way fuzz.yml does on every push, so a
+  # change that keeps Jazzer from starting a target (a checker of the test JVMs that does not belong in the fuzzing
+  # one, an option Jazzer refuses) fails here and not first in the fuzzing run
+  fuzz-smoke:
+    name: fuzzing starts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+          cache: maven
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install the pinned dependencies
+        run: bash .github/scripts/install-dependencies.sh
+
+      - name: Build the tests and record their class path
+        run: python tools/fuzz/fuzz.py build --online
+
+      - name: Fuzz two targets briefly
+        run: python tools/fuzz/fuzz.py budget --no-build --select StunFuzzTargets.message,DtlsFuzzTargets.clientHello12 --time 10
+
   fuzz-findings:
     name: open fuzzing findings
     runs-on: ubuntu-latest

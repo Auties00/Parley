@@ -2,3 +2,4 @@
 # accepted only with the owner's written approval; until then every replay and fuzzing run names it.
 # Columns, separated by tabs: id, approved (yes or no), reason.
 IceCandidate.parse:IllegalArgumentException	no	IceCandidate.parse documents IllegalArgumentException for a malformed a=candidate value; a remote candidate arrives as text through signaling, and the parser has no checked exception
+Codec.formatParameters:IllegalArgumentException	no	Codec and Codec.parseFormatParameters document IllegalArgumentException for format parameters they refuse; a remote a=fmtp value arrives as text through signaling, and neither has a checked exception

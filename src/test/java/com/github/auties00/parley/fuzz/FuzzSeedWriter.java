@@ -49,4 +49,35 @@ class FuzzSeedWriter {
             throw failure;
         }
     }
+
+    @Test
+    @DisplayName("the committed seeds are the bytes every fuzz target class declares")
+    void committed() throws Exception {
+        var problems = new java.util.ArrayList<String>();
+        var compared = 0;
+        for (var name : FuzzRegressionTest.CLASSES) {
+            var fuzzClass = Class.forName(name);
+            var method = fuzzClass.getDeclaredMethod("seeds");
+            method.setAccessible(true);
+            var seeds = (FuzzSeeds) method.invoke(null);
+            for (var target : seeds.seeds().entrySet()) {
+                var directory = FuzzTargets.seeds(fuzzClass, target.getKey());
+                for (var seed : target.getValue().entrySet()) {
+                    var file = directory.resolve(seed.getKey());
+                    compared++;
+                    if (!Files.isRegularFile(file)) {
+                        problems.add(fuzzClass.getSimpleName() + "." + target.getKey() + "/" + seed.getKey()
+                                + " is declared but not committed");
+                    } else if (!java.util.Arrays.equals(Files.readAllBytes(file), seed.getValue())) {
+                        problems.add(fuzzClass.getSimpleName() + "." + target.getKey() + "/" + seed.getKey()
+                                + " differs from the bytes seeds() declares");
+                    }
+                }
+            }
+        }
+        var total = compared;
+        org.junit.jupiter.api.Assertions.assertTrue(total > 0, "no seed was declared");
+        org.junit.jupiter.api.Assertions.assertTrue(problems.isEmpty(), () -> problems.size() + " of " + total
+                + " seeds; run FuzzSeedWriter with -Dparley.fuzz.writeSeeds=true:\n" + String.join("\n", problems));
+    }
 }

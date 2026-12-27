@@ -34,7 +34,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /// failed); it fails when these do not add up, so a replay that ran nothing, or only part, is never clean.
 public final class FuzzRegressions {
     /// The system property that turns the skip of an input rejected through a row of `fuzz-differences.tsv` the owner
-    /// has not approved into a failure, as CI should.
+    /// has not approved into a failure; the CI test jobs set it (ci.yml).
     public static final String STRICT_PROPERTY = "parley.fuzz.strict";
 
     private FuzzRegressions() {
