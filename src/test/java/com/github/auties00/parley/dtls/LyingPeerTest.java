@@ -21,10 +21,12 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/// Every forged-authentication case against a lying peer of this library ([LyingPeer]), in both versions and both
-/// roles: a wrong signing key, a signature over other content, a changed or reflected `Finished`, a certificate chain
-/// whose expected certificate is not the leaf, no certificate, no `CertificateVerify`, and a cookie that is not the
-/// server's. The victim must refuse each one with an alert the RFCs allow (alert codes are the RFC literals), or, for a
+/// Every forged-authentication case against a lying peer of this library ([LyingPeer]), in both versions, both roles
+/// and every key flavor ([LyingPeer.KeyFlavor]: ECDSA, RSASSA-PSS, and RSASSA-PKCS1-v1_5 in DTLS 1.2): a wrong signing
+/// key, a signature over other content, a signature vector that is empty, cut short, one byte too long or followed by
+/// a stray byte, a scheme the victim did not offer or of another key type, a changed or reflected `Finished`, a
+/// certificate chain whose expected certificate is not the leaf, no certificate, no `CertificateVerify`, and a cookie
+/// that is not the server's. The victim must refuse each one with an alert the RFCs allow (alert codes are the RFC literals), or, for a
 /// DTLS 1.2 cookie, answer as to a hello without one; it must not complete.
 ///
 /// Each lie that goes through a rewrite has a control: the same rewrite with the honest value, which must complete the
@@ -112,16 +114,36 @@ class LyingPeerTest {
         /// The liar answers with a cookie another server instance issued for the same hello.
         COOKIE_OF_ANOTHER_SERVER,
         /// The liar answers with the server's cookie in a hello with another random.
-        COOKIE_FOR_ANOTHER_RANDOM;
+        COOKIE_FOR_ANOTHER_RANDOM,
+        /// The liar's signature vector is empty.
+        SIGNATURE_EMPTY,
+        /// The liar's signed message ends one byte before its signature vector does.
+        SIGNATURE_TRUNCATED,
+        /// The liar's signature vector holds its signature and one byte more.
+        SIGNATURE_ONE_BYTE_LONG,
+        /// One stray byte follows the liar's signature vector, inside the message.
+        TRAILING_BYTE_AFTER_SIGNATURE,
+        /// The liar signs correctly, with its key, under a scheme that fits the key but that the victim did not offer.
+        SCHEME_NOT_OFFERED,
+        /// The liar names a scheme of another key type than its certificate's (RSA for ECDSA, ECDSA for RSA).
+        SCHEME_OF_ANOTHER_KEY_TYPE;
 
         /// {@return the case name}
         String id() {
             return name().toLowerCase(Locale.ROOT).replace('_', '-');
         }
 
-        /// {@return why the forgery does not apply to a version and role, or `null` when it does}
-        String notApplicable(DtlsVersion version, DtlsRole liarRole) {
+        /// {@return why the forgery does not apply to a flavor, version and role, or `null` when it does}
+        String notApplicable(LyingPeer.KeyFlavor flavor, DtlsVersion version, DtlsRole liarRole) {
+            var flavorReason = flavor.notApplicable(version);
+            if (flavorReason != null) {
+                return flavorReason;
+            }
             return switch (this) {
+                case SCHEME_NOT_OFFERED -> unofferedScheme(flavor, version) == null
+                        ? "RFC 8446 section 4.2.3 binds each ECDSA scheme to its curve, so in DTLS 1.3 only "
+                        + "ecdsa_secp256r1_sha256 fits a P-256 key and no other scheme can be left unoffered"
+                        : null;
                 case NO_CERTIFICATE_VERIFY -> version == DtlsVersion.DTLS_1_2 && liarRole == DtlsRole.SERVER
                         ? "a DTLS 1.2 ECDHE server proves its key in the ServerKeyExchange, which the key exchange "
                         + "cannot do without (RFC 8422 section 5.4); SIGNATURE_OVER_OTHER_CONTENT covers it"
@@ -169,6 +191,24 @@ class LyingPeerTest {
                         + "CertificateVerify, and a message out of order MUST be refused with unexpected_message"
                         : "RFC 5246 sections 7.3, 7.4.8 and 7.2.2: the client's CertificateVerify follows a "
                         + "certificate with signing capability; anything else is unexpected_message");
+                case SIGNATURE_EMPTY, SIGNATURE_ONE_BYTE_LONG -> new Expectation.Refuse(
+                        Set.of(DECRYPT_ERROR, DECODE_ERROR), v13
+                        ? "RFC 8446 section 4.4.3: a signature that does not verify MUST be refused with "
+                        + "decrypt_error; an implementation that reads the vector as malformed answers decode_error "
+                        + "(section 6)"
+                        : "RFC 5246 section 7.2.2: decrypt_error for a signature that does not verify, decode_error "
+                        + "for one that cannot be decoded");
+                case SIGNATURE_TRUNCATED, TRAILING_BYTE_AFTER_SIGNATURE -> new Expectation.Refuse(
+                        Set.of(DECODE_ERROR), v13
+                        ? "RFC 8446 section 6: decode_error, a message whose length is incorrect"
+                        : "RFC 5246 section 7.2.2: decode_error, a message whose length is incorrect");
+                case SCHEME_NOT_OFFERED, SCHEME_OF_ANOTHER_KEY_TYPE -> new Expectation.Refuse(
+                        Set.of(ILLEGAL_PARAMETER, HANDSHAKE_FAILURE, DECRYPT_ERROR), v13
+                        ? "RFC 8446 section 4.4.3: the scheme MUST be one the peer offered and fit the certificate's "
+                        + "key; the RFC names no alert, so illegal_parameter (a field inconsistent with others, "
+                        + "section 6), handshake_failure or decrypt_error"
+                        : "RFC 5246 section 7.4.8 and RFC 8422 section 5.4: the scheme MUST be one the peer offered and "
+                        + "fit the key; no alert is named, so illegal_parameter, handshake_failure or decrypt_error");
                 case COOKIE_CHANGED, COOKIE_OF_ANOTHER_SERVER, COOKIE_FOR_ANOTHER_RANDOM -> v13
                         ? new Expectation.Refuse(Set.of(ILLEGAL_PARAMETER),
                         "RFC 9147 section 5.1: a ClientHello with an invalid cookie MUST be refused with "
@@ -185,9 +225,9 @@ class LyingPeerTest {
             return switch (this) {
                 case WRONG_SIGNING_KEY -> new LyingPeer.Lie() {
                     @Override
-                    public DtlsCertificate liarCertificate(DtlsRole role) {
-                        return honestValue ? LyingPeer.honest(role)
-                                : LyingPeer.forged(LyingPeer.ATTACKER_KEY, LyingPeer.honest(role).certificate());
+                    public DtlsCertificate liarCertificate(LyingPeer.KeyFlavor flavor, DtlsRole role) {
+                        return honestValue ? flavor.honest(role)
+                                : LyingPeer.forged(flavor.attackerKey(), flavor.honest(role).certificate());
                     }
                 };
                 case SIGNATURE_OVER_OTHER_CONTENT -> new LyingPeer.Lie() {
@@ -233,36 +273,38 @@ class LyingPeerTest {
                 };
                 case HONEST_CERTIFICATE_NOT_LEAF -> new LyingPeer.Lie() {
                     @Override
-                    public DtlsCertificate liarCertificate(DtlsRole role) {
-                        return LyingPeer.ATTACKER;
+                    public DtlsCertificate liarCertificate(LyingPeer.KeyFlavor flavor, DtlsRole role) {
+                        return flavor.attacker();
                     }
 
                     @Override
-                    public DtlsCertificate victimExpects(DtlsRole role) {
-                        return honestValue ? LyingPeer.ATTACKER : LyingPeer.honest(role);
+                    public DtlsCertificate victimExpects(LyingPeer.KeyFlavor flavor, DtlsRole role) {
+                        return honestValue ? flavor.attacker() : flavor.honest(role);
                     }
 
                     @Override
                     public void rewrite(LyingPeer.Forger forger) {
                         if (forger.has(HandshakeMessage.CERTIFICATE)) {
+                            var flavor = forger.peer().flavor;
                             var role = forger.peer().liarRole;
                             forger.replace(HandshakeMessage.CERTIFICATE, certificateList(forger.peer().version,
-                                    LyingPeer.ATTACKER.encoded(), LyingPeer.honest(role).encoded()));
+                                    flavor.attacker().encoded(), flavor.honest(role).encoded()));
                         }
                     }
                 };
                 case ATTACKER_CERTIFICATE_SIGNS -> new LyingPeer.Lie() {
                     @Override
-                    public DtlsCertificate liarCertificate(DtlsRole role) {
-                        return LyingPeer.forged(LyingPeer.ATTACKER_KEY, LyingPeer.honest(role).certificate());
+                    public DtlsCertificate liarCertificate(LyingPeer.KeyFlavor flavor, DtlsRole role) {
+                        return LyingPeer.forged(flavor.attackerKey(), flavor.honest(role).certificate());
                     }
 
                     @Override
                     public void rewrite(LyingPeer.Forger forger) {
                         if (forger.has(HandshakeMessage.CERTIFICATE)) {
+                            var flavor = forger.peer().flavor;
                             var role = forger.peer().liarRole;
                             forger.replace(HandshakeMessage.CERTIFICATE, certificateList(forger.peer().version,
-                                    LyingPeer.honest(role).encoded(), LyingPeer.ATTACKER.encoded()));
+                                    flavor.honest(role).encoded(), flavor.attacker().encoded()));
                         }
                     }
                 };
@@ -279,8 +321,8 @@ class LyingPeerTest {
                 };
                 case NO_CERTIFICATE_VERIFY -> new LyingPeer.Lie() {
                     @Override
-                    public DtlsCertificate liarCertificate(DtlsRole role) {
-                        return LyingPeer.forged(LyingPeer.ATTACKER_KEY, LyingPeer.honest(role).certificate());
+                    public DtlsCertificate liarCertificate(LyingPeer.KeyFlavor flavor, DtlsRole role) {
+                        return LyingPeer.forged(flavor.attackerKey(), flavor.honest(role).certificate());
                     }
 
                     @Override
@@ -291,6 +333,8 @@ class LyingPeerTest {
                     }
                 };
                 case COOKIE_CHANGED, COOKIE_OF_ANOTHER_SERVER, COOKIE_FOR_ANOTHER_RANDOM -> new CookieLie(this, honestValue);
+                case SIGNATURE_EMPTY, SIGNATURE_TRUNCATED, SIGNATURE_ONE_BYTE_LONG, TRAILING_BYTE_AFTER_SIGNATURE,
+                     SCHEME_NOT_OFFERED, SCHEME_OF_ANOTHER_KEY_TYPE -> new SignatureLie(this, honestValue);
             };
         }
 
@@ -395,6 +439,88 @@ class LyingPeerTest {
         }
     }
 
+    /// {@return the scheme that fits the flavor's key in `version` but is not the one the liar signs with, which
+    /// [Forgery#SCHEME_NOT_OFFERED] leaves out of the victim's offer; `null` when the version allows no other}
+    static DtlsSignatureScheme unofferedScheme(LyingPeer.KeyFlavor flavor, DtlsVersion version) {
+        return switch (flavor) {
+            // DTLS 1.2 pairs any ECDSA scheme with any curve (RFC 8422 section 5.1.1); 1.3 binds them
+            case EC -> version == DtlsVersion.DTLS_1_3 ? null : DtlsSignatureScheme.ECDSA_SECP384R1_SHA384;
+            case RSA_PSS -> DtlsSignatureScheme.RSA_PSS_RSAE_SHA384;
+            case RSA_PKCS1 -> DtlsSignatureScheme.RSA_PKCS1_SHA384;
+        };
+    }
+
+    /// A liar whose signature, in its `ServerKeyExchange` (a DTLS 1.2 server) or its `CertificateVerify`, is made
+    /// again over the transcript the victim holds, then encoded wrongly. With the honest value the same path encodes it
+    /// rightly, under the scheme the forgery uses, and the victim offers that scheme.
+    private static final class SignatureLie implements LyingPeer.Lie {
+        /// The forgery.
+        private final Forgery forgery;
+
+        /// Whether to encode the signature rightly, for the control.
+        private final boolean honestValue;
+
+        /// Creates the lie.
+        private SignatureLie(Forgery forgery, boolean honestValue) {
+            this.forgery = forgery;
+            this.honestValue = honestValue;
+        }
+
+        @Override
+        public List<DtlsSignatureScheme> victimSchemes(LyingPeer.KeyFlavor flavor, DtlsVersion version) {
+            if (forgery != Forgery.SCHEME_NOT_OFFERED || honestValue) {
+                return null;
+            }
+            var left = unofferedScheme(flavor, version);
+            return java.util.Arrays.stream(DtlsSignatureScheme.values()).filter(scheme -> scheme != left).toList();
+        }
+
+        @Override
+        public void rewrite(LyingPeer.Forger forger) {
+            if (forger.has(HandshakeMessage.SERVER_KEY_EXCHANGE)) {
+                forger.rewrite(HandshakeMessage.SERVER_KEY_EXCHANGE, (liar, original) -> {
+                    var paramsLength = 4 + (original[3] & 0xFF);
+                    var params = java.util.Arrays.copyOf(original, paramsLength);
+                    var content = TlsPrf.concat(liar.clientRandom, liar.serverRandom, params);
+                    return TlsPrf.concat(params, signedPart(forger.peer(), liar, scheme(original, paramsLength),
+                            content));
+                });
+            } else if (forger.has(HandshakeMessage.CERTIFICATE_VERIFY)) {
+                forger.rewrite(HandshakeMessage.CERTIFICATE_VERIFY, (liar, original) -> signedPart(forger.peer(),
+                        liar, scheme(original, 0), LyingPeer.certificateVerifyContent(liar)));
+            }
+        }
+
+        /// {@return the scheme and signature vector of `content`, encoded as the forgery says}
+        private byte[] signedPart(LyingPeer peer, Handshake liar, DtlsSignatureScheme chosen, byte[] content)
+                throws Exception {
+            var scheme = forgery == Forgery.SCHEME_NOT_OFFERED ? unofferedScheme(peer.flavor, peer.version) : chosen;
+            var signature = scheme.sign(liar.localCertificate.privateKey(), content);
+            if (honestValue) {
+                return new TlsWriter(256).u16(scheme.id()).vector16(signature).toByteArray();
+            }
+            return switch (forgery) {
+                case SIGNATURE_EMPTY -> new TlsWriter(4).u16(scheme.id()).vector16(new byte[0]).toByteArray();
+                case SIGNATURE_TRUNCATED -> {
+                    var whole = new TlsWriter(256).u16(scheme.id()).vector16(signature).toByteArray();
+                    yield java.util.Arrays.copyOf(whole, whole.length - 1);
+                }
+                case SIGNATURE_ONE_BYTE_LONG -> new TlsWriter(256).u16(scheme.id())
+                        .vector16(java.util.Arrays.copyOf(signature, signature.length + 1)).toByteArray();
+                case TRAILING_BYTE_AFTER_SIGNATURE -> {
+                    var whole = new TlsWriter(256).u16(scheme.id()).vector16(signature).toByteArray();
+                    yield java.util.Arrays.copyOf(whole, whole.length + 1);
+                }
+                case SCHEME_NOT_OFFERED -> new TlsWriter(256).u16(scheme.id()).vector16(signature).toByteArray();
+                case SCHEME_OF_ANOTHER_KEY_TYPE -> new TlsWriter(256).u16(peer.flavor == LyingPeer.KeyFlavor.EC
+                                ? DtlsSignatureScheme.RSA_PSS_RSAE_SHA256.id()
+                                : DtlsSignatureScheme.ECDSA_SECP256R1_SHA256.id())
+                        .vector16(signature).toByteArray();
+                default -> throw new AssertionError(forgery);
+            };
+        }
+    }
+
     /// {@return a `Certificate` body listing `certificates` in order, in the layout of the version (RFC 5246 section
     /// 7.4.2, RFC 8446 section 4.4.2 with an empty request context and no entry extensions)}
     static byte[] certificateList(DtlsVersion version, byte[]... certificates) {
@@ -441,7 +567,7 @@ class LyingPeerTest {
         return TlsPrf.concat(params, LyingPeer.signed(liar, scheme(original, paramsLength), content));
     }
 
-    /// {@return the cases of every forgery, version and role, with `body` run on each that applies}
+    /// {@return the cases of every forgery, key flavor, version and role, with `body` run on each that applies}
     private static Stream<DynamicTest> cases(String kind, java.util.function.Predicate<Forgery> included,
                                              CaseBody body) {
         var tests = new ArrayList<DynamicTest>();
@@ -449,16 +575,19 @@ class LyingPeerTest {
             if (!included.test(forgery)) {
                 continue;
             }
-            for (var version : List.of(DtlsVersion.DTLS_1_2, DtlsVersion.DTLS_1_3)) {
-                for (var role : List.of(DtlsRole.CLIENT, DtlsRole.SERVER)) {
-                    var id = kind + "/" + forgery.id() + "/" + (version == DtlsVersion.DTLS_1_3 ? "dtls1.3" : "dtls1.2")
-                            + "/liar-" + role.name().toLowerCase(Locale.ROOT);
-                    var reason = forgery.notApplicable(version, role);
-                    if (reason != null) {
-                        LEDGER.reject(id, reason);
-                        continue;
+            for (var flavor : LyingPeer.KeyFlavor.values()) {
+                for (var version : List.of(DtlsVersion.DTLS_1_2, DtlsVersion.DTLS_1_3)) {
+                    for (var role : List.of(DtlsRole.CLIENT, DtlsRole.SERVER)) {
+                        var id = kind + "/" + forgery.id() + "/" + flavor.id + "/"
+                                + (version == DtlsVersion.DTLS_1_3 ? "dtls1.3" : "dtls1.2")
+                                + "/liar-" + role.name().toLowerCase(Locale.ROOT);
+                        var reason = forgery.notApplicable(flavor, version, role);
+                        if (reason != null) {
+                            LEDGER.reject(id, reason);
+                            continue;
+                        }
+                        tests.add(LEDGER.test(id, () -> body.run(forgery, flavor, version, role)));
                     }
-                    tests.add(LEDGER.test(id, () -> body.run(forgery, version, role)));
                 }
             }
         }
@@ -469,17 +598,18 @@ class LyingPeerTest {
     @FunctionalInterface
     private interface CaseBody {
         /// Runs a case.
-        void run(Forgery forgery, DtlsVersion version, DtlsRole liarRole) throws Exception;
+        void run(Forgery forgery, LyingPeer.KeyFlavor flavor, DtlsVersion version, DtlsRole liarRole)
+                throws Exception;
     }
 
     @TestFactory
     @DisplayName("the victim refuses every forgery as the RFCs require")
     Stream<DynamicTest> refusals() {
-        return cases("refuse", forgery -> true, (forgery, version, role) -> {
+        return cases("refuse", forgery -> true, (forgery, flavor, version, role) -> {
             if (forgery.hasControl()) {
-                control(forgery, version, role);
+                control(forgery, flavor, version, role);
             }
-            var peer = new LyingPeer(version, role, forgery.lie(false));
+            var peer = new LyingPeer(version, role, flavor, forgery.lie(false));
             var outcome = peer.run();
             assertFalse(outcome.victimComplete(), "the victim completed the handshake: " + outcome);
             switch (forgery.expectation(version, role)) {
@@ -499,12 +629,17 @@ class LyingPeerTest {
         });
     }
 
-    /// Runs the control of a forgery: the same rewrite with the honest value must complete on both sides.
-    private static void control(Forgery forgery, DtlsVersion version, DtlsRole role) throws Exception {
-        var outcome = new LyingPeer(version, role, forgery.lie(true)).run();
+    /// Runs the control of a forgery: the same rewrite with the honest value must complete on both sides, and the
+    /// liar must have signed with the scheme the case is about, so a flavor never tests a path it does not reach.
+    private static void control(Forgery forgery, LyingPeer.KeyFlavor flavor, DtlsVersion version, DtlsRole role)
+            throws Exception {
+        var peer = new LyingPeer(version, role, flavor, forgery.lie(true));
+        var outcome = peer.run();
         assertTrue(outcome.victimComplete() && outcome.liarComplete() && outcome.victimFailure() == null
                         && outcome.liarFailure() == null,
                 "the control failed, so the harness and not the victim broke the handshake: " + outcome);
+        var expected = forgery == Forgery.SCHEME_NOT_OFFERED ? unofferedScheme(flavor, version).id() : flavor.scheme;
+        assertEquals(List.of(expected), peer.liarSignatureSchemes(), "the schemes the liar signed with");
     }
 
     @TestFactory
@@ -517,27 +652,35 @@ class LyingPeerTest {
     @DisplayName("an honest peer completes and both sides export the same SRTP keys (RFC 5764 section 4.2)")
     Stream<DynamicTest> honest() {
         var tests = new ArrayList<DynamicTest>();
-        for (var version : List.of(DtlsVersion.DTLS_1_2, DtlsVersion.DTLS_1_3)) {
-            for (var cookies : List.of(false, true)) {
-                var id = "honest/" + (version == DtlsVersion.DTLS_1_3 ? "dtls1.3" : "dtls1.2")
-                        + (cookies ? "/cookie" : "/no-cookie");
-                tests.add(LEDGER.test(id, () -> {
-                    var peer = new LyingPeer(version, DtlsRole.CLIENT, new LyingPeer.Lie() {
-                        @Override
-                        public boolean cookieExchange() {
-                            return cookies;
-                        }
-                    });
-                    var outcome = peer.run();
-                    assertTrue(outcome.victimComplete() && outcome.liarComplete(), "not completed: " + outcome);
-                    var client = peer.client.srtpKeys();
-                    var server = peer.server.srtpKeys();
-                    assertEquals(client.profile(), server.profile());
-                    assertArrayEquals(client.localKey(), server.remoteKey(), "client write key");
-                    assertArrayEquals(client.localSalt(), server.remoteSalt(), "client write salt");
-                    assertArrayEquals(client.remoteKey(), server.localKey(), "server write key");
-                    assertArrayEquals(client.remoteSalt(), server.localSalt(), "server write salt");
-                }));
+        for (var flavor : LyingPeer.KeyFlavor.values()) {
+            for (var version : List.of(DtlsVersion.DTLS_1_2, DtlsVersion.DTLS_1_3)) {
+                for (var cookies : List.of(false, true)) {
+                    var id = "honest/" + flavor.id + "/" + (version == DtlsVersion.DTLS_1_3 ? "dtls1.3" : "dtls1.2")
+                            + (cookies ? "/cookie" : "/no-cookie");
+                    var reason = flavor.notApplicable(version);
+                    if (reason != null) {
+                        LEDGER.reject(id, reason);
+                        continue;
+                    }
+                    tests.add(LEDGER.test(id, () -> {
+                        var peer = new LyingPeer(version, DtlsRole.CLIENT, flavor, new LyingPeer.Lie() {
+                            @Override
+                            public boolean cookieExchange() {
+                                return cookies;
+                            }
+                        });
+                        var outcome = peer.run();
+                        assertTrue(outcome.victimComplete() && outcome.liarComplete(), "not completed: " + outcome);
+                        var client = peer.client.srtpKeys();
+                        var server = peer.server.srtpKeys();
+                        assertEquals(client.profile(), server.profile());
+                        assertArrayEquals(client.localKey(), server.remoteKey(), "client write key");
+                        assertArrayEquals(client.localSalt(), server.remoteSalt(), "client write salt");
+                        assertArrayEquals(client.remoteKey(), server.localKey(), "server write key");
+                        assertArrayEquals(client.remoteSalt(), server.localSalt(), "server write salt");
+                        assertEquals(List.of(flavor.scheme), peer.liarSignatureSchemes(), "the client signed with");
+                    }));
+                }
             }
         }
         return tests.stream();

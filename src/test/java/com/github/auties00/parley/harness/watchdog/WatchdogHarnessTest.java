@@ -3,6 +3,7 @@ package com.github.auties00.parley.harness.watchdog;
 import com.github.auties00.parley.dtls.DtlsCertificate;
 import com.github.auties00.parley.dtls.DtlsConfig;
 import com.github.auties00.parley.dtls.DtlsTransport;
+import com.github.auties00.parley.event.EventSource;
 import com.github.auties00.parley.harness.watchdog.lock.LockOrder;
 import com.github.auties00.parley.harness.watchdog.lock.LockOrderAgent;
 import com.github.auties00.parley.net.MemoryDatagramPath;
@@ -23,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -40,6 +42,11 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 class WatchdogHarnessTest {
     /// {@return the `RESULT` lines of [WatchdogProbe] run in `mode`, by name, in order}
     private static Map<String, List<String>> probe(String mode) throws Exception {
+        return probe(mode, 0);
+    }
+
+    /// {@return the `RESULT` lines of [WatchdogProbe] run in `mode` with `options`, which must exit with `exit`}
+    private static Map<String, List<String>> probe(String mode, int exit, String... options) throws Exception {
         var java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         var classPath = new ArrayList<String>();
         classPath.add(System.getProperty("java.class.path"));
@@ -49,17 +56,19 @@ class WatchdogHarnessTest {
         var basedir = Path.of(System.getProperty("basedir", System.getProperty("user.dir")), "target",
                 "watchdog-probe");
         // the probe runs its own launcher over fixtures that are not tests of the build, so it keeps no accounting
-        var command = List.of(java, "-Djdk.attach.allowAttachSelf=true", "-XX:+EnableDynamicAgentLoading",
-                "-Dparley.test.accounting=off",
-                "-Dbasedir=" + basedir, "-cp", String.join(File.pathSeparator, classPath),
-                WatchdogProbe.class.getName(), mode);
+        var command = new ArrayList<>(List.of(java, "-Djdk.attach.allowAttachSelf=true",
+                "-XX:+EnableDynamicAgentLoading", "-Dparley.test.accounting=off", "-Dbasedir=" + basedir));
+        command.addAll(List.of(options));
+        command.addAll(List.of("-cp", String.join(File.pathSeparator, classPath), WatchdogProbe.class.getName(), mode));
         var process = new ProcessBuilder(command).redirectErrorStream(true).start();
         var output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         assertTrue(process.waitFor(60, TimeUnit.SECONDS), "the probe did not exit");
-        assertEquals(0, process.exitValue(), output);
+        assertEquals(exit, process.exitValue(), output);
         var results = new HashMap<String, List<String>>();
         for (var line : output.lines().toList()) {
-            if (line.startsWith("RESULT ")) {
+            if (line.startsWith("[parley-hang-watchdog] ")) {
+                results.computeIfAbsent("watchdog", _ -> new ArrayList<>()).add(line);
+            } else if (line.startsWith("RESULT ")) {
                 var equals = line.indexOf('=');
                 results.computeIfAbsent(line.substring(7, equals), _ -> new ArrayList<>())
                         .add(line.substring(equals + 1));
@@ -127,6 +136,10 @@ class WatchdogHarnessTest {
             assertEquals("1", only(results, "monitors"));
             assertEquals("1", only(results, "locks"));
             assertEquals("1", only(results, "mixed"));
+            assertEquals("1", only(results, "subclass"), "an inversion through a subclass of ReentrantLock");
+            assertEquals("1", only(results, "writeLocks"), "an inversion through ReentrantReadWriteLock's write locks");
+            assertEquals("1", only(results, "lockInterface"), "an inversion through an interface that extends Lock");
+            assertEquals("0", only(results, "subclassThenPlain"));
             assertEquals("1", only(results, "threeLocks"));
             assertEquals("1", only(results, "synchronizedMethods"));
             assertEquals("1", only(results, "staticSynchronized"));
@@ -173,6 +186,24 @@ class WatchdogHarnessTest {
             assertTrue(Long.parseLong(only(results, "seconds")) < 30);
         }
 
+        @Test
+        @DisplayName("a fork hung outside any test is dumped, then halted before surefire's deadline")
+        void forkDeadline() throws Exception {
+            var started = System.nanoTime();
+            var results = probe("forkdeadline", HangWatchdog.FORK_DEADLINE_EXIT,
+                    "-Dparley.watchdog.forkDeadlineSeconds=6", "-Dparley.watchdog.forkDeadlineMarginSeconds=4",
+                    "-Dparley.watchdog.forkHaltMarginSeconds=2");
+            assertEquals("true", only(results, "started"));
+            var lines = results.get("watchdog");
+            assertTrue(lines != null && lines.size() == 2, String.valueOf(lines));
+            assertTrue(lines.get(0).contains("the fork nears its timeout; thread dump: "), lines.get(0));
+            var dump = lines.get(0).substring(lines.get(0).indexOf("thread dump: ") + 13).trim();
+            assertTrue(new File(dump).isFile(), dump);
+            assertTrue(lines.get(1).contains("halting the JVM with status " + HangWatchdog.FORK_DEADLINE_EXIT),
+                    lines.get(1));
+            assertTrue(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(30));
+        }
+
         @ParameterizedTest(name = "{0}")
         @CsvSource({"5 m, PT5M", "300, PT5M", "2s, PT2S", "90 S, PT1M30S", "1 h, PT1H", "250 ms, PT0.25S"})
         @DisplayName("reads a budget as JUnit's configuration writes one")
@@ -188,6 +219,96 @@ class WatchdogHarnessTest {
             watchdog.scanNow();
             assertTrue(watchdog.scans() > 0);
             assertNull(watchdog.scanFailure());
+        }
+
+        @Test
+        @DisplayName("a dynamic test's dump label names its class, factory and positions")
+        void dynamicLabel() {
+            assertEquals("CostLimitsTest-sdp()-1-12", WatchdogExtension.labelOf(
+                    "[engine:junit-jupiter]/[class:com.github.auties00.parley.harness.cost.CostLimitsTest]"
+                            + "/[test-factory:sdp()]/[dynamic-container:#1]/[dynamic-test:#12]"));
+            assertEquals("WatchdogHarnessTest-Timeouts-budgets(String, String)-3", WatchdogExtension.labelOf(
+                    "[engine:junit-jupiter]/[class:com.github.auties00.parley.harness.watchdog.WatchdogHarnessTest]"
+                            + "/[nested-class:Timeouts]/[test-template:budgets(String, String)]"
+                            + "/[test-template-invocation:#3]"));
+        }
+    }
+
+    @Nested
+    @DisplayName("stranded threads")
+    class Stranded {
+        @Test
+        @DisplayName("a thread left parked in Parley is found, one parked in test code or winding down is not")
+        void found() throws Exception {
+            var mark = StrandedThreads.mark();
+            var source = new EventSource<String>();
+            var stranded = source.open();
+            var parked = Thread.ofVirtual().name("stranded-in-parley").start(() -> {
+                try {
+                    stranded.next();
+                } catch (InterruptedException | RuntimeException _) {
+                }
+            });
+            var latch = new CountDownLatch(1);
+            var inTest = Thread.ofVirtual().name("parked-in-test").start(() -> {
+                try {
+                    latch.await();
+                } catch (InterruptedException _) {
+                }
+            });
+            var windingDown = source.open();
+            var ending = Thread.ofVirtual().name("winding-down").start(() -> {
+                try {
+                    windingDown.next();
+                } catch (InterruptedException | RuntimeException _) {
+                }
+            });
+            awaitWaiting(parked);
+            awaitWaiting(inTest);
+            awaitWaiting(ending);
+            // the third ends inside the grace, as a thread does after a close()
+            Thread.ofVirtual().start(() -> {
+                try {
+                    Thread.sleep(StrandedThreads.GRACE_MILLIS / 3);
+                } catch (InterruptedException _) {
+                }
+                windingDown.close();
+            });
+            try {
+                var found = StrandedThreads.since(mark);
+                assertEquals(List.of("stranded-in-parley"), found.stream().map(thread -> thread.thread().name())
+                        .toList(), found.toString());
+                assertTrue(found.getFirst().frame().contains("parley.event.EventStream"), found.getFirst().frame());
+                assertEquals(List.of(), StrandedThreads.since(mark), "a stranded thread is reported once");
+            } finally {
+                stranded.close();
+                latch.countDown();
+                parked.join(5000);
+                inTest.join(5000);
+                ending.join(5000);
+            }
+            assertFalse(parked.isAlive());
+        }
+
+        @Test
+        @DisplayName("frames of a JSON dump name their class with or without a module or loader")
+        void frames() {
+            assertEquals("com.github.auties00.parley.event.EventStream",
+                    StrandedThreads.className("com.github.auties00.parley.event.EventStream.next(EventStream.java:240)"));
+            assertEquals("jdk.internal.misc.Unsafe",
+                    StrandedThreads.className("java.base/jdk.internal.misc.Unsafe.park(Native Method)"));
+            assertEquals("com.github.auties00.parley.event.EventStream$1",
+                    StrandedThreads.className("app//com.github.auties00.parley.event.EventStream$1.next(EventStream.java:1)"));
+            assertTrue(StrandedThreads.isParleyMain("com.github.auties00.parley.event.EventStream"));
+            assertFalse(StrandedThreads.isParleyMain(WatchdogHarnessTest.class.getName()), "a test class is no main class");
+        }
+
+        private static void awaitWaiting(Thread thread) throws InterruptedException {
+            var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (thread.getState() != Thread.State.WAITING) {
+                assertTrue(System.nanoTime() < deadline, thread + " never waited");
+                Thread.sleep(10);
+            }
         }
     }
 }

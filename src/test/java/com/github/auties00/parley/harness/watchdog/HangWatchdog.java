@@ -26,7 +26,11 @@ import java.util.Set;
 /// the tests on a thread of their own (`SEPARATE_THREAD`), so a hung test fails and the run goes on.
 ///
 /// `parley.watchdog.forkDeadlineSeconds`, which the POM sets to surefire's `forkedProcessTimeoutInSeconds`, makes
-/// the watchdog dump every thread a minute before that deadline, since surefire kills the fork without one.
+/// the watchdog dump every thread a minute before that deadline (`parley.watchdog.forkDeadlineMarginSeconds`), and
+/// halt the JVM with exit status [#FORK_DEADLINE_EXIT] ten seconds before it (`parley.watchdog.forkHaltMarginSeconds`).
+/// The halt is the backstop: surefire's own timeout was seen to end a hung fork only once the test that hung passed its
+/// budget, and a hang with no budget (a class initializer, the JVM's exit) has none. Surefire then reports a fork that
+/// ended without saying goodbye, which fails the build and its accounting.
 /// `parley.hang.burners` starts that many spinning platform threads, the CPU load under which the hang tests run.
 final class HangWatchdog {
     /// A deadlock the watchdog found.
@@ -50,7 +54,15 @@ final class HangWatchdog {
     private static final long SCAN_NANOS = Duration.ofSeconds(Long.getLong("parley.watchdog.scanSeconds", 10)).toNanos();
 
     /// How long before surefire's fork timeout the last dump is written.
-    private static final long FORK_DEADLINE_MARGIN_MILLIS = 60_000;
+    private static final long FORK_DEADLINE_MARGIN_MILLIS = Long.getLong("parley.watchdog.forkDeadlineMarginSeconds",
+            60) * 1000;
+
+    /// How long before surefire's fork timeout the watchdog halts the JVM.
+    private static final long FORK_HALT_MARGIN_MILLIS = Long.getLong("parley.watchdog.forkHaltMarginSeconds", 10)
+            * 1000;
+
+    /// The exit status of a JVM the watchdog halted at its fork deadline.
+    static final int FORK_DEADLINE_EXIT = 86;
 
     private final Object lock = new Object();
     private final List<Deadlock> deadlocks = new ArrayList<>();
@@ -223,6 +235,15 @@ final class HangWatchdog {
                                 + deadline + " s; running: " + label).analysis();
                 System.err.println("[parley-hang-watchdog] the fork nears its timeout; thread dump: " + dump);
             }
+        }
+        if (deadline > 0 && forkDeadlineDumped
+                && ManagementFactory.getRuntimeMXBean().getUptime() >= deadline * 1000 - FORK_HALT_MARGIN_MILLIS) {
+            var label = current == null ? "between-tests" : current.label();
+            System.err.println("[parley-hang-watchdog] the fork reached its deadline of " + deadline
+                    + " s while running " + label + "; halting the JVM with status " + FORK_DEADLINE_EXIT);
+            System.err.flush();
+            System.out.flush();
+            Runtime.getRuntime().halt(FORK_DEADLINE_EXIT);
         }
     }
 

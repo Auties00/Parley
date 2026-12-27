@@ -39,6 +39,10 @@ import java.util.regex.Pattern;
 /// - A test during which the watchdog found a deadlock, or [LockOrder] a lock order inversion between two of
 ///   Parley's locks, fails, even if its own assertions passed: neither can be right. Something found between two tests
 ///   fails the next check, the end of the next test or of the class, and names the threads involved.
+/// - A class fails when it leaves a thread waiting forever in Parley's main code ([StrandedThreads]): created during
+///   the class, still `WAITING` without a timeout or `BLOCKED` at the same frame a second after the class ended. The
+///   failure carries a thread dump. A deadlock search cannot see such a thread, a lost wakeup for example, since it
+///   waits for no thread in particular.
 ///
 /// The extension checks itself, so a run that checked nothing cannot look clean: a class fails when the lock-order
 /// checker could not be installed, and a check fails while the watchdog thread is dead or cannot scan a dump, and when
@@ -60,8 +64,12 @@ public final class WatchdogExtension implements BeforeAllCallback, AfterAllCallb
         }
     }
 
+    private static final ExtensionContext.Namespace NAMESPACE = ExtensionContext.Namespace.create(
+            WatchdogExtension.class);
+
     @Override
     public void beforeAll(ExtensionContext context) {
+        context.getStore(NAMESPACE).put("threadMark", StrandedThreads.mark());
         var status = LockOrderAgent.install();
         if (status.enabled() && status.failure() != null) {
             throw new AssertionError(status.failure());
@@ -88,8 +96,38 @@ public final class WatchdogExtension implements BeforeAllCallback, AfterAllCallb
     }
 
     @Override
-    public void afterAll(ExtensionContext context) {
-        check("in " + context.getDisplayName() + ", outside its test methods");
+    public void afterAll(ExtensionContext context) throws IOException, InterruptedException {
+        try {
+            check("in " + context.getDisplayName() + ", outside its test methods");
+        } finally {
+            checkStranded(context);
+        }
+    }
+
+    /// Fails with the threads the class of `context` left waiting forever in Parley.
+    private static void checkStranded(ExtensionContext context) throws IOException, InterruptedException {
+        var mark = context.getStore(NAMESPACE).get("threadMark", Long.class);
+        if (mark == null || !StrandedThreads.enabled()) {
+            return;
+        }
+        var stranded = StrandedThreads.since(mark);
+        if (stranded.isEmpty()) {
+            return;
+        }
+        var message = new StringBuilder(context.getDisplayName()).append(" left ").append(stranded.size())
+                .append(" thread(s) waiting forever in Parley, ").append(StrandedThreads.GRACE_MILLIS)
+                .append(" ms after it ended");
+        try {
+            var dump = ThreadDumps.write(label(context) + "-stranded", message.toString());
+            message.append(" (dump: ").append(dump.analysis()).append(')');
+        } catch (IOException | RuntimeException exception) {
+            message.append(" (no thread dump could be written: ").append(exception).append(')');
+        }
+        message.append(":\n");
+        for (var thread : stranded) {
+            message.append(thread.describe());
+        }
+        throw new AssertionError(message.toString());
     }
 
     @Override
@@ -272,14 +310,41 @@ public final class WatchdogExtension implements BeforeAllCallback, AfterAllCallb
         });
     }
 
-    private static String label(ExtensionContext context) {
+    /// {@return a label for the dump files of the test of `context`}
+    ///
+    /// A dynamic test has no method of its own, so its label comes from its unique id: the class, the factory method
+    /// and the position of each container and test, for example `CostLimitsTest-sdp()-1-1`.
+    static String label(ExtensionContext context) {
+        if (context.getUniqueId().contains("[dynamic-")) {
+            return labelOf(context.getUniqueId());
+        }
         var parts = new ArrayList<String>();
         context.getTestClass().ifPresent(type -> parts.add(type.getSimpleName()));
         context.getTestMethod().ifPresent(method -> parts.add(method.getName()));
         if (context.getUniqueId().contains("invocation")) {
             parts.add(context.getDisplayName());
         }
-        return String.join("-", parts);
+        return parts.isEmpty() ? labelOf(context.getUniqueId()) : String.join("-", parts);
+    }
+
+    /// {@return a label built from a JUnit unique id, `[engine:x]/[class:a.B]/[test-factory:m()]/[dynamic-test:#1]`}
+    static String labelOf(String uniqueId) {
+        var parts = new ArrayList<String>();
+        var matcher = Pattern.compile("\\[([^:\\]]+):([^\\]]*)\\]").matcher(uniqueId);
+        while (matcher.find()) {
+            var kind = matcher.group(1);
+            var value = matcher.group(2);
+            if (kind.equals("engine")) {
+                continue;
+            }
+            if (kind.equals("class") || kind.equals("nested-class")) {
+                value = value.substring(value.lastIndexOf('.') + 1);
+            } else if (value.startsWith("#")) {
+                value = value.substring(1);
+            }
+            parts.add(value);
+        }
+        return parts.isEmpty() ? "unnamed" : String.join("-", parts);
     }
 
     /// Writes, when the JVM exits, what the checkers did: classes rewritten, acquisitions seen, distinct inversions
@@ -312,6 +377,17 @@ public final class WatchdogExtension implements BeforeAllCallback, AfterAllCallb
             summary.append("deadlocks found: ").append(watchdog.sequence()).append('\n');
             summary.append("thread dumps scanned: ").append(watchdog.scans()).append('\n');
             summary.append("last scan failure: ").append(watchdog.scanFailure()).append('\n');
+            try {
+                var stranded = StrandedThreads.all();
+                summary.append("threads waiting forever in Parley at the end of the run: ").append(stranded.size())
+                        .append('\n');
+                for (var thread : stranded) {
+                    summary.append(thread.describe());
+                }
+            } catch (IOException | RuntimeException exception) {
+                summary.append("threads waiting forever in Parley at the end of the run: unknown, ")
+                        .append(exception).append('\n');
+            }
             try {
                 var directory = Path.of(System.getProperty("basedir", System.getProperty("user.dir")), "target",
                         "lock-order");

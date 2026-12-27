@@ -27,18 +27,90 @@ import java.util.Set;
 ///
 /// The pump delivers each new flight of one side to the other, in order, until neither side sends anything new, one of
 /// them refuses a message, or a round limit is reached; it records every message each side sent.
+///
+/// Every identity of a run, honest or the attacker's, has the key type of its [KeyFlavor], so each forgery runs over
+/// each signature path the library verifies: ECDSA, RSASSA-PSS and, in DTLS 1.2, RSASSA-PKCS1-v1_5.
 final class LyingPeer {
-    /// The honest client identity, the one a victim server expects.
-    static final DtlsCertificate HONEST_CLIENT = DtlsCertificate.generateEcdsa();
+    /// The honest client identity of the ECDSA flavor, the one a victim server expects.
+    static final DtlsCertificate HONEST_CLIENT = KeyFlavor.EC.honest(DtlsRole.CLIENT);
 
-    /// The honest server identity, the one a victim client expects.
-    static final DtlsCertificate HONEST_SERVER = DtlsCertificate.generateEcdsa();
+    /// The honest server identity of the ECDSA flavor, the one a victim client expects.
+    static final DtlsCertificate HONEST_SERVER = KeyFlavor.EC.honest(DtlsRole.SERVER);
 
-    /// The attacker's own identity, whose key it holds.
-    static final DtlsCertificate ATTACKER = DtlsCertificate.generateEcdsa();
+    /// The attacker's own identity of the ECDSA flavor, whose key it holds.
+    static final DtlsCertificate ATTACKER = KeyFlavor.EC.attacker();
 
     /// A key the attacker holds that belongs to no certificate the victim knows.
     static final PrivateKey ATTACKER_KEY = ATTACKER.privateKey();
+
+    /// The key type of every identity of a run, and the signature scheme the liar signs with.
+    enum KeyFlavor {
+        /// ECDSA P-256 keys, signed with `ecdsa_secp256r1_sha256` (0x0403).
+        EC("ecdsa", 0x0403, null),
+        /// RSA-2048 keys, signed with `rsa_pss_rsae_sha256` (0x0804), the RSA scheme both versions allow.
+        RSA_PSS("rsa-pss", 0x0804, null),
+        /// RSA-2048 keys, signed with `rsa_pkcs1_sha256` (0x0401), which only DTLS 1.2 allows (RFC 8446 section
+        /// 4.2.3); the liar prefers it, so the victim's PKCS #1 v1.5 verification is the one under test.
+        RSA_PKCS1("rsa-pkcs1", 0x0401, List.of(DtlsSignatureScheme.RSA_PKCS1_SHA256,
+                DtlsSignatureScheme.RSA_PKCS1_SHA384, DtlsSignatureScheme.RSA_PKCS1_SHA512,
+                DtlsSignatureScheme.RSA_PSS_RSAE_SHA256, DtlsSignatureScheme.ECDSA_SECP256R1_SHA256));
+
+        /// The case name.
+        final String id;
+
+        /// The IANA code of the scheme the liar signs with (RFC 8446 section 4.2.3).
+        final int scheme;
+
+        /// The schemes the liar offers and signs with, in preference order, or `null` for the default.
+        final List<DtlsSignatureScheme> liarSchemes;
+
+        /// The honest client, the honest server and the attacker, made on first use.
+        private volatile DtlsCertificate[] identities;
+
+        KeyFlavor(String id, int scheme, List<DtlsSignatureScheme> liarSchemes) {
+            this.id = id;
+            this.scheme = scheme;
+            this.liarSchemes = liarSchemes;
+        }
+
+        /// {@return why the flavor does not apply to a version, or `null` when it does}
+        String notApplicable(DtlsVersion version) {
+            return this == RSA_PKCS1 && version == DtlsVersion.DTLS_1_3
+                    ? "RFC 8446 section 4.2.3: RSASSA-PKCS1-v1_5 signs no handshake message in (D)TLS 1.3" : null;
+        }
+
+        /// {@return the honest identity of a role}
+        DtlsCertificate honest(DtlsRole role) {
+            return identities()[role == DtlsRole.CLIENT ? 0 : 1];
+        }
+
+        /// {@return the attacker's own identity}
+        DtlsCertificate attacker() {
+            return identities()[2];
+        }
+
+        /// {@return a key of this flavor's type that belongs to no certificate the victim knows}
+        PrivateKey attackerKey() {
+            return attacker().privateKey();
+        }
+
+        private DtlsCertificate[] identities() {
+            var result = identities;
+            if (result == null) {
+                synchronized (this) {
+                    result = identities;
+                    if (result == null) {
+                        result = new DtlsCertificate[3];
+                        for (var index = 0; index < 3; index++) {
+                            result[index] = this == EC ? DtlsCertificate.generateEcdsa() : DtlsCertificate.generateRsa();
+                        }
+                        identities = result;
+                    }
+                }
+            }
+            return result;
+        }
+    }
 
     /// The most flights the pump delivers, far above the six of a handshake with a cookie exchange.
     private static final int MAX_FLIGHTS = 24;
@@ -48,6 +120,9 @@ final class LyingPeer {
 
     /// The role of the liar.
     final DtlsRole liarRole;
+
+    /// The key type of every identity.
+    final KeyFlavor flavor;
 
     /// The client's connection, whose lower transport discards everything.
     final DtlsConnection clientConnection;
@@ -75,20 +150,44 @@ final class LyingPeer {
     /// @param lie      the lie
     /// @throws Exception if the setup fails
     LyingPeer(DtlsVersion version, DtlsRole liarRole, Lie lie) throws Exception {
+        this(version, liarRole, KeyFlavor.EC, lie);
+    }
+
+    /// Creates a handshake whose identities all have the key type of `flavor`.
+    ///
+    /// @param version  the version both sides run
+    /// @param liarRole the role of the liar
+    /// @param flavor   the key type of every identity
+    /// @param lie      the lie
+    /// @throws Exception if the setup fails
+    LyingPeer(DtlsVersion version, DtlsRole liarRole, KeyFlavor flavor, Lie lie) throws Exception {
         this.version = version;
         this.liarRole = liarRole;
+        this.flavor = flavor;
         this.lie = lie;
-        var liarCertificate = lie.liarCertificate(liarRole);
-        var clientCertificate = liarRole == DtlsRole.CLIENT ? liarCertificate : HONEST_CLIENT;
-        var serverCertificate = liarRole == DtlsRole.SERVER ? liarCertificate : HONEST_SERVER;
-        var expected = lie.victimExpects(liarRole);
-        clientConnection = new DtlsConnection(new Sink(), DtlsConfig.of(clientCertificate).withVersions(Set.of(version)));
-        serverConnection = new DtlsConnection(new Sink(), DtlsConfig.of(serverCertificate).withVersions(Set.of(version))
-                .withCookieExchange(lie.cookieExchange()));
+        var liarCertificate = lie.liarCertificate(flavor, liarRole);
+        var honestClient = flavor.honest(DtlsRole.CLIENT);
+        var honestServer = flavor.honest(DtlsRole.SERVER);
+        var clientCertificate = liarRole == DtlsRole.CLIENT ? liarCertificate : honestClient;
+        var serverCertificate = liarRole == DtlsRole.SERVER ? liarCertificate : honestServer;
+        var expected = lie.victimExpects(flavor, liarRole);
+        var clientConfig = DtlsConfig.of(clientCertificate).withVersions(Set.of(version));
+        var serverConfig = DtlsConfig.of(serverCertificate).withVersions(Set.of(version))
+                .withCookieExchange(lie.cookieExchange());
+        var victimSchemes = lie.victimSchemes(flavor, version);
+        if (liarRole == DtlsRole.CLIENT) {
+            clientConfig = flavor.liarSchemes == null ? clientConfig : clientConfig.withSignatureSchemes(flavor.liarSchemes);
+            serverConfig = victimSchemes == null ? serverConfig : serverConfig.withSignatureSchemes(victimSchemes);
+        } else {
+            serverConfig = flavor.liarSchemes == null ? serverConfig : serverConfig.withSignatureSchemes(flavor.liarSchemes);
+            clientConfig = victimSchemes == null ? clientConfig : clientConfig.withSignatureSchemes(victimSchemes);
+        }
+        clientConnection = new DtlsConnection(new Sink(), clientConfig);
+        serverConnection = new DtlsConnection(new Sink(), serverConfig);
         client = new ClientHandshake(clientConnection, DtlsCertificateVerifier.fingerprints(
-                (liarRole == DtlsRole.CLIENT ? HONEST_SERVER : expected).fingerprints()), true);
+                (liarRole == DtlsRole.CLIENT ? honestServer : expected).fingerprints()), true);
         server = new ServerHandshake(serverConnection, DtlsCertificateVerifier.fingerprints(
-                (liarRole == DtlsRole.SERVER ? HONEST_CLIENT : expected).fingerprints()), true);
+                (liarRole == DtlsRole.SERVER ? honestClient : expected).fingerprints()), true);
         sent.put(client, new ArrayList<>());
         sent.put(server, new ArrayList<>());
     }
@@ -129,6 +228,30 @@ final class LyingPeer {
     /// {@return the messages the victim sent, in order}
     List<HandshakeMessage> victimSent() {
         return List.copyOf(sent.get(victim()));
+    }
+
+    /// {@return the messages the liar sent, in order, as the victim received them}
+    List<HandshakeMessage> liarSent() {
+        return List.copyOf(sent.get(liar()));
+    }
+
+    /// {@return the IANA codes of the signature schemes the liar's `CertificateVerify` and `ServerKeyExchange`
+    /// messages name, in order}
+    List<Integer> liarSignatureSchemes() {
+        var result = new ArrayList<Integer>();
+        for (var message : liarSent()) {
+            var body = message.body();
+            var offset = switch (message.type()) {
+                case HandshakeMessage.CERTIFICATE_VERIFY -> 0;
+                // ECParameters: curve_type(1) named_curve(2), then ECPoint<1..2^8-1> (RFC 8422 section 5.4)
+                case HandshakeMessage.SERVER_KEY_EXCHANGE -> body.length > 3 ? 4 + (body[3] & 0xFF) : -1;
+                default -> -1;
+            };
+            if (offset >= 0 && offset + 2 <= body.length) {
+                result.add(((body[offset] & 0xFF) << 8) | (body[offset + 1] & 0xFF));
+            }
+        }
+        return result;
     }
 
     /// What a run ended with.
@@ -529,17 +652,27 @@ final class LyingPeer {
     interface Lie {
         /// {@return the certificate the liar presents and signs with; by default the honest identity of its role}
         ///
-        /// @param role the liar's role
-        default DtlsCertificate liarCertificate(DtlsRole role) {
-            return honest(role);
+        /// @param flavor the key type of the run
+        /// @param role   the liar's role
+        default DtlsCertificate liarCertificate(KeyFlavor flavor, DtlsRole role) {
+            return flavor.honest(role);
         }
 
         /// {@return the certificate the victim expects the liar to present; by default the honest identity of the
         /// liar's role}
         ///
-        /// @param role the liar's role
-        default DtlsCertificate victimExpects(DtlsRole role) {
-            return honest(role);
+        /// @param flavor the key type of the run
+        /// @param role   the liar's role
+        default DtlsCertificate victimExpects(KeyFlavor flavor, DtlsRole role) {
+            return flavor.honest(role);
+        }
+
+        /// {@return the signature schemes the victim offers and accepts, or `null` for the default (every one)}
+        ///
+        /// @param flavor  the key type of the run
+        /// @param version the version of the run
+        default List<DtlsSignatureScheme> victimSchemes(KeyFlavor flavor, DtlsVersion version) {
+            return null;
         }
 
         /// {@return whether the server exchanges cookies}

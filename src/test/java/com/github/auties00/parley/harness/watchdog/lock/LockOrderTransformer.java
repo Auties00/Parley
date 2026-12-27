@@ -21,8 +21,12 @@ import java.lang.constant.MethodTypeDesc;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.reflect.AccessFlag;
 import java.security.ProtectionDomain;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -33,8 +37,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 /// - `monitorexit` becomes `LockOrder.releaseMonitor`, `monitorexit`;
 /// - a `synchronized` method calls `LockOrder.enterSynchronized` first and `LockOrder.releaseMonitor` before each
 ///   return and, through a handler of its own covering the whole body, before an exception leaves it;
-/// - a call of `lock`, `lockInterruptibly`, `tryLock` or `unlock` on a `Lock` or `ReentrantLock` becomes the
-///   `LockOrder` method of the same name, which makes the call.
+/// - a virtual or interface call of `lock`, `lockInterruptibly`, `tryLock` or `unlock` whose owner is assignable to
+///   `java.util.concurrent.locks.Lock` (the interface itself, `ReentrantLock`, the read and write locks of a
+///   `ReentrantReadWriteLock`, a subclass of any of them, Parley's own included) becomes the `LockOrder` method of the
+///   same name, which makes the call. The owner's hierarchy is read from the class files the defining loader finds, so
+///   no class is loaded to answer it; a `super.lock()` call (`invokespecial`) is left as it is.
 ///
 /// Each call carries the site, as a stack frame prints it, so a report names the line. Methods that take no lock are
 /// left as they are.
@@ -42,8 +49,7 @@ final class LockOrderTransformer implements ClassFileTransformer {
     private static final ClassDesc LOCK_ORDER = ClassDesc.of(LockOrder.class.getName());
     private static final ClassDesc LOCK = ClassDesc.of("java.util.concurrent.locks.Lock");
     private static final ClassDesc TIME_UNIT = ClassDesc.of("java.util.concurrent.TimeUnit");
-    private static final Set<String> LOCK_OWNERS = Set.of("java/util/concurrent/locks/Lock",
-            "java/util/concurrent/locks/ReentrantLock");
+    private static final String LOCK_NAME = "java/util/concurrent/locks/Lock";
     private static final MethodTypeDesc LOCK_SITE = MethodTypeDesc.of(ConstantDescs.CD_void, LOCK,
             ConstantDescs.CD_String);
     private static final MethodTypeDesc TRY_LOCK_SITE = MethodTypeDesc.of(ConstantDescs.CD_boolean, LOCK,
@@ -59,6 +65,8 @@ final class LockOrderTransformer implements ClassFileTransformer {
     private final AtomicInteger classes = new AtomicInteger();
     private final AtomicInteger sites = new AtomicInteger();
     private final List<String> failures = new CopyOnWriteArrayList<>();
+    /// Whether a class, by loader and internal name, is assignable to `Lock`.
+    private final Map<ClassLoader, Map<String, Boolean>> lockTypes = new ConcurrentHashMap<>();
 
     /// Creates a transformer of the classes whose code source location is `location`.
     LockOrderTransformer(String location) {
@@ -104,7 +112,8 @@ final class LockOrderTransformer implements ClassFileTransformer {
     byte[] instrument(byte[] bytes, ClassLoader loader) {
         var parser = ClassFile.of();
         var model = parser.parse(bytes);
-        if (model.methods().stream().noneMatch(LockOrderTransformer::takesLocks)) {
+        var definingLoader = loader == null ? ClassLoader.getSystemClassLoader() : loader;
+        if (model.methods().stream().noneMatch(method -> takesLocks(method, definingLoader))) {
             return null;
         }
         var source = model.findAttribute(Attributes.sourceFile()).map(file -> file.sourceFile().stringValue())
@@ -113,15 +122,16 @@ final class LockOrderTransformer implements ClassFileTransformer {
                 : loader).orElse(ClassHierarchyResolver.defaultResolver()).cached();
         var writer = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
         return writer.transformClass(model, (builder, element) -> {
-            if (element instanceof MethodModel method && takesLocks(method)) {
-                builder.transformMethod(method, MethodTransform.transformingCode(new Sites(model, method, source)));
+            if (element instanceof MethodModel method && takesLocks(method, definingLoader)) {
+                builder.transformMethod(method, MethodTransform.transformingCode(new Sites(model, method, source,
+                        definingLoader)));
             } else {
                 builder.with(element);
             }
         });
     }
 
-    private static boolean takesLocks(MethodModel method) {
+    private boolean takesLocks(MethodModel method, ClassLoader loader) {
         if (method.flags().has(AccessFlag.SYNCHRONIZED)) {
             return true;
         }
@@ -130,24 +140,73 @@ final class LockOrderTransformer implements ClassFileTransformer {
             return false;
         }
         for (var element : code.get()) {
-            if (element instanceof MonitorInstruction || element instanceof InvokeInstruction invoke && isLockCall(invoke)) {
+            if (element instanceof MonitorInstruction
+                    || element instanceof InvokeInstruction invoke && isLockCall(invoke, loader)) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean isLockCall(InvokeInstruction invoke) {
-        if (!LOCK_OWNERS.contains(invoke.owner().asInternalName())) {
+    private boolean isLockCall(InvokeInstruction invoke, ClassLoader loader) {
+        if (invoke.opcode() != Opcode.INVOKEVIRTUAL && invoke.opcode() != Opcode.INVOKEINTERFACE) {
             return false;
         }
         var name = invoke.name().stringValue();
         var type = invoke.type().stringValue();
-        return switch (name) {
+        var shape = switch (name) {
             case "lock", "lockInterruptibly", "unlock" -> type.equals("()V");
             case "tryLock" -> type.equals("()Z") || type.equals("(JLjava/util/concurrent/TimeUnit;)Z");
             default -> false;
         };
+        return shape && isLockType(invoke.owner().asInternalName(), loader);
+    }
+
+    /// {@return whether the class `internalName`, as `loader` finds it, is `Lock` or implements it}
+    boolean isLockType(String internalName, ClassLoader loader) {
+        if (internalName.equals(LOCK_NAME)) {
+            return true;
+        }
+        if (internalName.startsWith("[")) {
+            return false;
+        }
+        var known = lockTypes.computeIfAbsent(loader, _ -> new ConcurrentHashMap<>());
+        var cached = known.get(internalName);
+        if (cached != null) {
+            return cached;
+        }
+        var answer = false;
+        var parsed = readClass(internalName, loader);
+        if (parsed.isPresent()) {
+            var model = parsed.get();
+            var parents = new java.util.ArrayList<String>();
+            model.superclass().ifPresent(entry -> parents.add(entry.asInternalName()));
+            model.interfaces().forEach(entry -> parents.add(entry.asInternalName()));
+            for (var parent : parents) {
+                if (isLockType(parent, loader)) {
+                    answer = true;
+                    break;
+                }
+            }
+        }
+        known.put(internalName, answer);
+        return answer;
+    }
+
+    private static Optional<ClassModel> readClass(String internalName, ClassLoader loader) {
+        var resource = internalName + ".class";
+        try (InputStream input = loader.getResourceAsStream(resource)) {
+            if (input != null) {
+                return Optional.of(ClassFile.of().parse(input.readAllBytes()));
+            }
+        } catch (IOException | IllegalArgumentException _) {
+            return Optional.empty();
+        }
+        try (InputStream input = ClassLoader.getSystemResourceAsStream(resource)) {
+            return input == null ? Optional.empty() : Optional.of(ClassFile.of().parse(input.readAllBytes()));
+        } catch (IOException | IllegalArgumentException _) {
+            return Optional.empty();
+        }
     }
 
     /// The rewriting of one method's code.
@@ -156,10 +215,12 @@ final class LockOrderTransformer implements ClassFileTransformer {
         private final String prefix;
         private final boolean synchronizedMethod;
         private final boolean staticMethod;
+        private final ClassLoader loader;
         private int line;
         private Label start;
 
-        Sites(ClassModel model, MethodModel method, String source) {
+        Sites(ClassModel model, MethodModel method, String source, ClassLoader loader) {
+            this.loader = loader;
             this.owner = model.thisClass().asSymbol();
             this.prefix = model.thisClass().asInternalName().replace('/', '.') + "." + method.methodName().stringValue()
                     + "(" + source + ":";
@@ -215,7 +276,7 @@ final class LockOrderTransformer implements ClassFileTransformer {
                     builder.invokestatic(LOCK_ORDER, "releaseMonitor", MONITOR);
                     builder.with(element);
                 }
-                case InvokeInstruction invoke when isLockCall(invoke) -> {
+                case InvokeInstruction invoke when isLockCall(invoke, loader) -> {
                     var name = invoke.name().stringValue();
                     switch (name) {
                         case "unlock" -> builder.invokestatic(LOCK_ORDER, "unlock", UNLOCK);

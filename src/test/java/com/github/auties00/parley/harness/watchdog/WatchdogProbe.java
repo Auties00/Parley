@@ -17,8 +17,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /// The program [WatchdogHarnessTest] runs in a JVM of its own, so the deadlocks and inversions it makes on purpose
 /// stay out of the JVM of the suite, whose checkers would rightly fail on them. It prints one `RESULT name=value`
@@ -39,6 +41,7 @@ public final class WatchdogProbe {
             case "deadlocks" -> deadlocks();
             case "lockorder" -> lockOrder();
             case "timeout" -> timeout();
+            case "forkdeadline" -> forkDeadline();
             default -> throw new IllegalArgumentException(arguments[0]);
         }
         System.out.flush();
@@ -145,6 +148,88 @@ public final class WatchdogProbe {
         private final Object c = new Object();
         private final ReentrantLock lockA = new ReentrantLock();
         private final ReentrantLock lockB = new ReentrantLock();
+        private final GuardLock guardA = new GuardLock();
+        private final GuardLock guardB = new GuardLock();
+        private final ReentrantReadWriteLock.WriteLock writeA = new ReentrantReadWriteLock().writeLock();
+        private final ReentrantReadWriteLock.WriteLock writeB = new ReentrantReadWriteLock().writeLock();
+        private final OrderedLock orderedA = new OrderedReentrantLock();
+        private final OrderedLock orderedB = new OrderedReentrantLock();
+
+        /// A lock called through a subclass of `ReentrantLock`, so the call's owner is this class.
+        public static final class GuardLock extends ReentrantLock {
+            @Override
+            public void lock() {
+                super.lock();
+            }
+        }
+
+        /// A lock called through an interface of its own that extends `Lock`.
+        public interface OrderedLock extends Lock {
+        }
+
+        /// The implementation of [OrderedLock].
+        public static final class OrderedReentrantLock extends ReentrantLock implements OrderedLock {
+        }
+
+        public void guardsAB() {
+            guardA.lock();
+            try {
+                guardB.lock();
+                guardB.unlock();
+            } finally {
+                guardA.unlock();
+            }
+        }
+
+        public void guardsBA() {
+            guardB.lock();
+            try {
+                guardA.lock();
+                guardA.unlock();
+            } finally {
+                guardB.unlock();
+            }
+        }
+
+        public void writesAB() {
+            writeA.lock();
+            try {
+                writeB.lock();
+                writeB.unlock();
+            } finally {
+                writeA.unlock();
+            }
+        }
+
+        public void writesBA() {
+            writeB.lock();
+            try {
+                writeA.lock();
+                writeA.unlock();
+            } finally {
+                writeB.unlock();
+            }
+        }
+
+        public void orderedAB() {
+            orderedA.lock();
+            try {
+                orderedB.lock();
+                orderedB.unlock();
+            } finally {
+                orderedA.unlock();
+            }
+        }
+
+        public void orderedBA() {
+            orderedB.lock();
+            try {
+                orderedA.lock();
+                orderedA.unlock();
+            } finally {
+                orderedB.unlock();
+            }
+        }
 
         public void monitorsAB() {
             synchronized (a) {
@@ -319,6 +404,10 @@ public final class WatchdogProbe {
         scenario("locks", type, constructor.newInstance(), "locksAB", "locksBA");
         scenario("mixed", type, constructor.newInstance(), "monitorThenLock", "lockThenMonitor");
         scenario("tryLock", type, constructor.newInstance(), "locksAB", "tryLocksBA");
+        scenario("subclass", type, constructor.newInstance(), "guardsAB", "guardsBA");
+        scenario("writeLocks", type, constructor.newInstance(), "writesAB", "writesBA");
+        scenario("lockInterface", type, constructor.newInstance(), "orderedAB", "orderedBA");
+        scenario("subclassThenPlain", type, constructor.newInstance(), "guardsAB", "locksAB");
         scenario("consistent", type, constructor.newInstance(), "monitorsAB", "monitorsAB", "locksAB");
         scenario("reentrant", type, constructor.newInstance(), "reentrantAThenB", "monitorsAB");
         scenario("threeLocks", type, constructor.newInstance(), "monitorsAB", "monitorsBC", "monitorsCA");
@@ -443,6 +532,20 @@ public final class WatchdogProbe {
         launcherType.getMethod("execute", Class.forName("org.junit.platform.launcher.LauncherDiscoveryRequest"),
                 listeners.getClass()).invoke(launcher, request, listeners);
         result("seconds", (System.nanoTime() - started) / 1_000_000_000);
+    }
+
+    /// Hangs past a fork deadline the arguments of the probe JVM set, outside any test, as a class initializer or the
+    /// JVM's exit would: the watchdog must dump the threads and then halt the JVM.
+    private static void forkDeadline() throws InterruptedException {
+        HangWatchdog.instance();
+        result("started", true);
+        System.out.flush();
+        var lock = new Object();
+        synchronized (lock) {
+            while (true) {
+                lock.wait();
+            }
+        }
     }
 
     private static boolean dumpExists(String text) {

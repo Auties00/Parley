@@ -246,6 +246,41 @@ class SFrameLiarTest {
             assertNull(scene.open(held), "a frame " + 4 * WINDOW + " counters older than the newest");
             assertNull(scene.open(last), "a replay of the newest");
         });
+        // A held frame whose slot of the window's ring no accepted counter shares, so only the age refuses it: the
+        // window remembers just the WINDOW counters below the newest (RFC 3711 section 3.3.2), and a counter older
+        // than that MUST be dropped whatever its bit says.
+        add(tests, "older-than-window-after-loss", (suite, state) -> {
+            var scene = new Scene(suite);
+            var frames = new ArrayList<byte[]>();
+            for (var index = 0; index <= WINDOW + 6; index++) {
+                frames.add(scene.seal(frame(index)));
+            }
+            // counter 5 is held back, and counter 5 + WINDOW, the one counter whose slot it shares, is lost
+            for (var index = 0; index <= WINDOW + 6; index++) {
+                if (index != 5 && index != 5 + WINDOW) {
+                    assertArrayEquals(frame(index), scene.open(frames.get(index)), "genuine frame " + index);
+                }
+            }
+            scene.enter(state);
+            assertNull(scene.open(frames.get(5)), "a frame " + (WINDOW + 1) + " counters older than the newest");
+        });
+        add(tests, "older-than-window-after-jump", (suite, state) -> {
+            var scene = new Scene(suite);
+            var frames = new ArrayList<byte[]>();
+            for (var index = 0; index <= 2 * WINDOW + 2; index++) {
+                frames.add(scene.seal(frame(index)));
+            }
+            // counter 1 is held back; 2 to WINDOW arrive, then the window jumps past its whole width
+            for (var index = 2; index <= WINDOW; index++) {
+                assertArrayEquals(frame(index), scene.open(frames.get(index)), "genuine frame " + index);
+            }
+            var newest = 2 * WINDOW + 2;
+            assertArrayEquals(frame(newest), scene.open(frames.get(newest)), "genuine frame " + newest);
+            scene.enter(state);
+            assertNull(scene.open(frames.get(1)), "a frame " + (newest - 1) + " counters older than the newest");
+            assertArrayEquals(frame(newest - 1), scene.open(frames.get(newest - 1)),
+                    "a frame just below the newest, within the window and never seen");
+        });
         for (var suite : SFrameCipherSuite.Standard.values()) {
             var id = "after-grace/" + suite.name().toLowerCase(Locale.ROOT);
             tests.add(LEDGER.test(id, () -> {
