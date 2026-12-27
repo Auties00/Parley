@@ -1,0 +1,51 @@
+# The fuzz targets: the largest input of each, in bytes, which libFuzzer mutates up to (-max_len), and the size of a
+# realistic input of its format; the seconds one input may take before it is a finding, in a replay and while fuzzing
+# (-timeout); and the parsers it reaches, each of which needs a seed valid-<Parser>... the target accepts with an
+# output of that kind (tools/fuzz/README.md). A new target needs a row: the build fails without one.
+# Columns, separated by tabs: target, max_len, timeout, covers, reason.
+StunFuzzTargets.message	1500	10	StunMessage,Integrity,XorMappedAddress	a STUN datagram stays under the path MTU (RFC 8489 section 6.1): 1500 bytes of Ethernet
+TurnFuzzTargets.channelData	4097	10	ChannelData,StreamFrame	a ChannelData datagram stays under the 1500-byte MTU; a read of a TURN stream holds a few messages
+DtlsFuzzTargets.clientHello12	4096	30	ClientHello	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.helloVerifyRequest12	4096	30	HelloVerifyRequest	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.serverHello12	4096	30	ServerHello	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.serverCertificate12	4096	30	Certificate	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.serverKeyExchange12	4096	30	ServerKeyExchange	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.certificateRequest12	4096	30	CertificateRequest	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.serverHelloDone12	4096	30	ServerHelloDone	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.clientCertificate12	4096	30	Certificate	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.clientKeyExchange12	4096	30	ClientKeyExchange	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.certificateVerify12	4096	30	CertificateVerify	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.clientFinished12	4096	30	Finished	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.serverFinished12	4096	30	Finished	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.clientHello13	4096	30	ClientHello	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.serverHello13	4096	30	ServerHello	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.encryptedExtensions13	4096	30	EncryptedExtensions	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.certificateRequest13	4096	30	CertificateRequest	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.serverCertificate13	4096	30	Certificate	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.serverCertificateVerify13	4096	30	CertificateVerify	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.serverFinished13	4096	30	Finished	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.clientCertificate13	4096	30	Certificate	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.clientCertificateVerify13	4096	30	CertificateVerify	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.clientFinished13	4096	30	Finished	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
+DtlsFuzzTargets.records	8192	10	Plaintext,Record12,Record13	a few datagrams of one flight, each under the 1500-byte MTU
+DtlsFuzzTargets.reassembler	8192	10	Reassembled	the fragments of one flight: a certificate message cut at the MTU, and its neighbours
+RtpFuzzTargets.packet	1501	10	RtpPacket,OneByteExtension,TwoByteExtension	one RTP packet under the 1500-byte MTU, after the layout byte
+RtcpFuzzTargets.compound	1500	10	SenderReport,ReceiverReport,SourceDescription,Bye,App,ExtendedReport,Nack,PictureLossIndication,FullIntraRequest,Remb,TransportFeedback,CongestionControlFeedback,UnknownRtcp	one compound RTCP packet under the 1500-byte MTU
+ExtensionFuzzTargets.extension	256	10	Mid,RtpStreamId,RepairedRtpStreamId,AbsSendTime,TransportSequenceNumber,AudioLevel,CsrcAudioLevels,TransmissionTimeOffset,VideoOrientation,AbsCaptureTime,PlayoutDelay,VideoContentType,VideoTiming,ColorSpace,VideoLayersAllocation	the choice byte and an element value, at most 255 bytes in the two-byte form of RFC 8285
+ExtensionFuzzTargets.dependencyDescriptor	2048	10	DependencyDescriptor	the descriptors of a few packets, a key frame's with its template structure taking up to 255 bytes
+FecFuzzTargets.repair	1501	10	Red,Ulpfec,Flexfec,Flexfec03,Rtx,FlexfecRetransmission	the choice byte and one repair payload under the 1500-byte MTU
+FecFuzzTargets.fecDecoder	16384	10	Recovered	an FEC block of about a dozen media packets of 1200 bytes and its parity packets
+PayloadFuzzTargets.h264	32768	10	H264	a video frame of about 25 packets of 1200 bytes; a larger key frame repeats the same packet code
+PayloadFuzzTargets.h265	32768	10	H265	a video frame of about 25 packets of 1200 bytes; a larger key frame repeats the same packet code
+PayloadFuzzTargets.vp8	32768	10	Vp8	a video frame of about 25 packets of 1200 bytes; a larger key frame repeats the same packet code
+PayloadFuzzTargets.vp9	32768	10	Vp9	a video frame of about 25 packets of 1200 bytes; a larger key frame repeats the same packet code
+PayloadFuzzTargets.av1	32768	10	Av1	a video frame of about 25 packets of 1200 bytes; a larger key frame repeats the same packet code
+PayloadFuzzTargets.genericVideo	32768	10	Generic	a video frame of about 25 packets of 1200 bytes; a larger key frame repeats the same packet code
+PayloadFuzzTargets.audio	8192	10	Opus,Pcmu,Pcma,G722,TelephoneEvent,ComfortNoise	a few audio packets; an Opus packet of 120 ms at 510 kbit/s is under 8 KB
+SdpFuzzTargets.description	32768	10	SessionDescription,MediaDescription	a browser offer with several media sections and simulcast is 5 to 20 KB
+SdpFuzzTargets.attribute	2048	10	Rtpmap,Fmtp,RtcpFb,Extmap,Ssrc,SsrcGroup,Msid,Group,Rid,Simulcast,Fingerprint,Setup,Rtcp,SctpPort,MaxMessageSize,Crypto,Ptime,IcePacing,RemoteCandidates,Candidate,IceOptions	one attribute line; an a=fmtp with H.264 parameter sets is under 1 KB
+IceFuzzTargets.candidate	512	10	IceCandidate	one a=candidate value with its extensions is under 200 bytes
+DcepFuzzTargets.message	1024	10	Open,Ack	a DATA_CHANNEL_OPEN with a label and a protocol of a few hundred bytes
+MdnsFuzzTargets.message	9000	10	MdnsMessage,Question,Answer	RFC 6762 section 17: a multicast DNS message is at most 9000 bytes
+SFrameFuzzTargets.decrypt	8192	10	Plaintext	a few encrypted audio or video frames of a few kilobytes
+SFrameFuzzTargets.header	32	10	Header	an SFrame header is at most 17 bytes (RFC 9605 section 4.3)
