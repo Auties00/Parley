@@ -294,7 +294,7 @@ class DataChannelEdgesTest {
     @DisplayName("a remote description without a=max-message-size limits sends to 64 KiB, and 0 lifts the limit")
     void remoteMaxMessageSize() throws Exception {
         var absent = connect(SctpConfig.defaults(), 65535, OptionalLong.empty());
-        assertEquals(SctpTransport.DEFAULT_REMOTE_MAX_MESSAGE_SIZE, absent.parley().maxMessageSize());
+        assertEquals(65_536L, /* RFC 8841 section 6: 64K without a=max-message-size */ absent.parley().maxMessageSize());
         assertEquals(65536, absent.parley().maxMessageSize());
         var limited = absent.parley().createDataChannel("limited", DataChannelInit.reliable());
         assertThrows(IllegalArgumentException.class, () -> limited.send(ByteBuffer.allocate(65537)));
@@ -302,7 +302,7 @@ class DataChannelEdgesTest {
         closeAll();
         opened.clear();
         var unlimited = connect(SctpConfig.defaults(), 65535, OptionalLong.of(0));
-        assertEquals(SctpConfig.DEFAULT_MAX_BUFFERED_AMOUNT, unlimited.parley().maxMessageSize(),
+        assertEquals(16L * 1024 * 1024, /* README: 16 MiB by default */ unlimited.parley().maxMessageSize(),
                 "0 lifts the peer's limit, leaving the most a channel can buffer");
         var channel = unlimited.parley().createDataChannel("big", DataChannelInit.reliable());
         receiveOpen(unlimited.peer());

@@ -251,7 +251,8 @@ class MdnsTest {
             querier.send(query.encode(), MdnsChannel.IPV4_GROUP);
             var answer = receiveAnnouncement(bystander, Duration.ofSeconds(2));
             assertEquals(name, answer.answers().getFirst().name());
-            assertEquals(MdnsResponder.TTL, answer.answers().getFirst().ttl());
+            // RFC 6762 section 10: a host name record lives 120 seconds
+            assertEquals(120, answer.answers().getFirst().ttl());
             querier.close();
         }
         bystander.close();
@@ -280,12 +281,12 @@ class MdnsTest {
             var other = new MdnsMessage(0, false, question,
                     List.of(MdnsMessage.Answer.address(name, InetAddress.ofLiteral("192.168.1.6"), MdnsResponder.TTL, false)));
             querier.send(other.encode(), MdnsChannel.IPV4_GROUP);
-            assertEquals(MdnsMessage.Answer.address(name, address, MdnsResponder.TTL, true),
+            assertEquals(MdnsMessage.Answer.address(name, address, 120, true),
                     receiveAnnouncement(bystander, Duration.ofSeconds(2)).answers().getFirst());
             var stale = new MdnsMessage(0, false, question,
                     List.of(MdnsMessage.Answer.address(name, address, MdnsResponder.TTL / 2 - 1, false)));
             querier.send(stale.encode(), MdnsChannel.IPV4_GROUP);
-            assertEquals(MdnsMessage.Answer.address(name, address, MdnsResponder.TTL, true),
+            assertEquals(MdnsMessage.Answer.address(name, address, 120, true),
                     receiveAnnouncement(bystander, Duration.ofSeconds(3)).answers().getFirst());
             querier.close();
         }

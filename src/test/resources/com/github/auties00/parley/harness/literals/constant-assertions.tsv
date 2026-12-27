@@ -1,0 +1,169 @@
+# The assertions of main b152c4f8 that compare a value with a production constant (CRITIC 2.1), classified.
+# class: spec (the value comes from an RFC, W3C or WHATWG text), doc (from the README), internal (a bound of
+# Parley's own with no outside source: the assertion checks wiring only and stays), jdk (a JDK constant, no production
+# constant). action: replaced (the assertion now compares with the literal), pinned (a row of literals.tsv observes
+# the value), kept (internal or jdk).
+# file:line	constant	class	action	rows	source
+cc/BlockParametersTest.java:80	TrendlineEstimator.Parameters.DEFAULT	internal	kept		Parley bound; no outside source
+cc/BlockParametersTest.java:210	AlrDetector.Parameters.DEFAULT	internal	kept		Parley bound; no outside source
+cc/CongestionExtensionPointsTest.java:107	ProbeCluster.MIN_PACKETS	internal	kept		Parley bound; no outside source
+cc/CongestionRobustnessTest.java:87	Pacer.MAX_CONSECUTIVE_FAILURES	internal	kept		Parley bound; no outside source
+cc/CongestionRobustnessTest.java:295	GoogleCongestionController.MAX_REPORTED_SSRCS	internal	kept		Parley bound; no outside source
+cc/CongestionRobustnessTest.java:356	CongestionControlFeedbackGenerator.MAX_SSRCS	internal	kept		Parley bound; no outside source
+cc/EstimatorComponentsTest.java:140	OveruseDetector.Parameters.DEFAULT	spec	replaced	gcc.overuse.min-threshold gcc.overuse.max-threshold	draft-ietf-rmcat-gcc-02 5.4
+cc/EstimatorComponentsTest.java:141	OveruseDetector.Parameters.DEFAULT	spec	replaced	gcc.overuse.min-threshold gcc.overuse.max-threshold	draft-ietf-rmcat-gcc-02 5.4
+cc/FeedbackGeneratorsTest.java:309	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+cc/FeedbackGeneratorsTest.java:431	CongestionControlFeedbackGenerator.MAX_REORDER	internal	kept		Parley bound; no outside source
+cc/FeedbackGeneratorsTest.java:432	CongestionControlFeedbackGenerator.MAX_REORDER	internal	kept		Parley bound; no outside source
+cc/FeedbackGeneratorsTest.java:746	CongestionControlFeedbackGenerator.MAX_SSRCS	internal	kept		Parley bound; no outside source
+cc/FeedbackGeneratorsTest.java:770	CongestionControlFeedbackGenerator.MAX_RING_SLOTS	internal	kept		Parley bound; no outside source
+cc/FeedbackGeneratorsTest.java:834	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+cc/FeedbackGeneratorsTest.java:855	RembGenerator.MAX_SSRCS	internal	kept		Parley bound; no outside source
+cc/FeedbackGeneratorsTest.java:856	RembGenerator.MAX_SSRCS	internal	kept		Parley bound; no outside source
+cc/PacerBuilderTest.java:70	CongestionConfig.DEFAULT_START_BITRATE_BPS	doc	replaced	cc.default.start-bitrate peer.default.bitrate.start	README Congestion control
+cc/PacerBuilderTest.java:167	Pacer.MAX_CONSECUTIVE_FAILURES	internal	kept		Parley bound; no outside source
+cc/PacerInlineAudioTest.java:116	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+cc/PacerTest.java:265	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+cc/PacerTest.java:309	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+cc/PacerTest.java:314	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+cc/PacerTest.java:318	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+cc/SendHistoryTest.java:90	SendHistory.MAX_SSRCS	internal	kept		Parley bound; no outside source
+cc/SendHistoryTest.java:92	SendHistory.MAX_SSRCS	internal	kept		Parley bound; no outside source
+cc/SendHistoryTest.java:119	SendHistory.ReceivedResult.ABSENT	internal	kept		Parley bound; no outside source
+datachannel/DataChannelDatagramTransportTest.java:366	ComposedController.BUFFER_LIMIT	internal	kept		Parley bound; no outside source
+datachannel/DataChannelDatagramTransportTest.java:396	ComposedController.BUFFER_LIMIT	internal	kept		Parley bound; no outside source
+datachannel/DataChannelEdgesTest.java:297	SctpTransport.DEFAULT_REMOTE_MAX_MESSAGE_SIZE	spec	replaced	sdp.max-message-size.absent	RFC 8841 6
+datachannel/DataChannelEdgesTest.java:305	SctpConfig.DEFAULT_MAX_BUFFERED_AMOUNT	doc	replaced	datachannel.max-buffered-amount.default	README Data channels
+datachannel/DataChannelFlowTest.java:349	Integer.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+datachannel/DataChannelFlowTest.java:706	SctpTransport.DEFAULT_REMOTE_MAX_MESSAGE_SIZE	spec	replaced	sdp.max-message-size.absent	RFC 8841 6
+datachannel/DataChannelValuesTest.java:307	DataChannelInit.MAX_RELIABILITY_VALUE	spec	replaced	datachannel.max-retransmits.max datachannel.max-packet-lifetime.max	W3C webrtc RTCDataChannelInit
+datachannel/DataChannelValuesTest.java:309	DataChannelInit.MAX_RELIABILITY_VALUE	spec	replaced	datachannel.max-retransmits.max datachannel.max-packet-lifetime.max	W3C webrtc RTCDataChannelInit
+datachannel/DataChannelValuesTest.java:338	DataChannelInit.MAX_RELIABILITY_VALUE	spec	replaced	datachannel.max-retransmits.max datachannel.max-packet-lifetime.max	W3C webrtc RTCDataChannelInit
+datachannel/DataChannelValuesTest.java:340	DataChannelInit.MAX_RELIABILITY_VALUE	spec	replaced	datachannel.max-retransmits.max datachannel.max-packet-lifetime.max	W3C webrtc RTCDataChannelInit
+datachannel/DataChannelValuesTest.java:342	DataChannelInit.MAX_RELIABILITY_VALUE	spec	replaced	datachannel.max-retransmits.max datachannel.max-packet-lifetime.max	W3C webrtc RTCDataChannelInit
+datachannel/DataChannelValuesTest.java:543	DatagramChannelAdapter.EARLY_CAPACITY	internal	kept		Parley bound; no outside source
+datachannel/SctpConfigInitTest.java:180	SctpIdentity.DEFAULT	internal	kept		Parley bound; no outside source
+datachannel/SctpConfigInitTest.java:206	SctpConfig.MIN_MTU	internal	kept		Parley bound; no outside source
+datachannel/SctpConfigInitTest.java:218	SctpIdentity.DEFAULT	internal	kept		Parley bound; no outside source
+datachannel/SctpTransportLifecycleTest.java:565	SctpTransport.DEFAULT_REMOTE_MAX_MESSAGE_SIZE	spec	replaced	sdp.max-message-size.absent	RFC 8841 6
+datachannel/SctpTransportLifecycleTest.java:572	SctpConfig.DEFAULT_MAX_BUFFERED_AMOUNT	doc	replaced	datachannel.max-buffered-amount.default	README Data channels
+datachannel/SctpTransportTest.java:78	SctpConfig.DEFAULT_MAX_MESSAGE_SIZE	internal	kept		Parley bound; no outside source
+datachannel/SctpTransportTest.java:645	SctpTransport.SHUTDOWN_TIMEOUT	internal	kept		Parley bound; no outside source
+datachannel/SctpTransportTest.java:729	SctpTransport.DEFAULT_REMOTE_MAX_MESSAGE_SIZE	spec	replaced	sdp.max-message-size.absent	RFC 8841 6
+datachannel/SctpTransportTest.java:730	SctpConfig.DEFAULT_PORT	internal	kept		Parley bound; no outside source
+datachannel/SctpTransportTest.java:739	SctpTransport.DEFAULT_REMOTE_MAX_MESSAGE_SIZE	spec	replaced	sdp.max-message-size.absent	RFC 8841 6
+dtls/DtlsFlightTest.java:555	RecordLayer.MAX_RECORDS_12	spec	replaced		RFC 6347 4.1 (48-bit sequence); replaced in place
+dtls/DtlsValuesTest.java:240	DtlsConfig.DEFAULT_INITIAL_RETRANSMIT	internal	kept		Parley bound; no outside source
+dtls/HandshakeReassemblerTest.java:122	HandshakeReassembler.MAX_RETAINED_BYTES	internal	kept		Parley bound; no outside source
+dtls/HandshakeReassemblerTest.java:135	HandshakeReassembler.MAX_RETAINED_BYTES	internal	kept		Parley bound; no outside source
+dtls/RecordCodecTest.java:544	HandshakeReassembler.MAX_MESSAGE_LENGTH	internal	kept		Parley bound; no outside source
+fuzz/FuzzInputsTest.java:41	Integer.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+ice/IceHardeningTest.java:71	IceAgent.MAX_REMOTE_CANDIDATES	internal	kept		Parley bound; no outside source
+ice/IceHardeningTest.java:94	IceAgent.MAX_PENDING_RESOLUTIONS	internal	kept		Parley bound; no outside source
+ice/IceHardeningTest.java:96	IceAgent.MAX_PENDING_RESOLUTIONS	internal	kept		Parley bound; no outside source
+ice/IceHardeningTest.java:584	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+ice/IceHardeningTest.java:654	IceAgent.MAX_ROLE_CONFLICTS	internal	kept		Parley bound; no outside source
+ice/IceLifecycleTest.java:454	IceAgent.MAX_UNCLAIMED_TCP	internal	kept		Parley bound; no outside source
+ice/IceLifecycleTest.java:484	IceAgent.MAX_UNCLAIMED_TCP_PER_ADDRESS	internal	kept		Parley bound; no outside source
+ice/IceLifecycleTest.java:506	IceAgent.MAX_REMOTE_CANDIDATES	internal	kept		Parley bound; no outside source
+ice/IceLifecycleTest.java:507	IceAgent.MAX_REMOTE_CANDIDATES	internal	kept		Parley bound; no outside source
+ice/IceMuxHardeningTest.java:224	IceUdpMux.MAX_REMOTES_PER_SHARE	internal	kept		Parley bound; no outside source
+ice/IceMuxHardeningTest.java:356	IceUdpMux.QUEUE_CAPACITY	internal	kept		Parley bound; no outside source
+ice/IceReplayTest.java:300	IceAgent.MAX_PEER_REFLEXIVE_CANDIDATES	internal	kept		Parley bound; no outside source
+it/H264DecoderInteropTest.java:146	PacketizerConfig.DEFAULT_PAYLOAD_SIZE	internal	kept		Parley bound; no outside source
+jitter/AssemblerFuzzTest.java:95	VideoFrameAssembler.MAX_MISSING	internal	kept		Parley bound; no outside source
+jitter/AssemblerFuzzTest.java:111	VideoFrameAssembler.MAX_MISSING	internal	kept		Parley bound; no outside source
+jitter/AssemblerFuzzTest.java:149	VideoFrameAssembler.MAX_SPAN	internal	kept		Parley bound; no outside source
+jitter/VideoFrameAssemblerTest.java:884	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+mdns/MdnsHardeningTest.java:237	MdnsResponder.MULTICAST_INTERVAL	spec	replaced	mdns.announce.gap	RFC 6762 6 and 8.3
+mdns/MdnsHardeningTest.java:378	MdnsResolver.CACHE_CAPACITY	internal	kept		Parley bound; no outside source
+mdns/MdnsTest.java:254	MdnsResponder.TTL	spec	replaced	mdns.ttl.announcement mdns.ttl.multicast-answer	RFC 6762 10
+mdns/MdnsTest.java:283	MdnsResponder.TTL	spec	replaced	mdns.ttl.announcement mdns.ttl.multicast-answer	RFC 6762 10
+mdns/MdnsTest.java:288	MdnsResponder.TTL	spec	replaced	mdns.ttl.announcement mdns.ttl.multicast-answer	RFC 6762 10
+net/PacketClassifierTest.java:89	PacketClassifier.MAX_CLASS	internal	kept		Parley bound; no outside source
+net/SchedulerTest.java:247	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+payload/AudioPacketizerSizeTest.java:71	PacketizerConfig.AUDIO_PAYLOAD_SIZE	internal	kept		Parley bound; no outside source
+payload/AudioPacketizerSizeTest.java:72	PacketizerConfig.DEFAULT_PAYLOAD_SIZE	internal	kept		Parley bound; no outside source
+payload/NalParameterSetIdTest.java:183	NalParameterSets.MAX_TOTAL_BYTES	internal	kept		Parley bound; no outside source
+payload/NalParameterSetIdTest.java:257	NalParameterSets.MAX_TOTAL_BYTES	internal	kept		Parley bound; no outside source
+payload/NalParameterSetIdTest.java:260	NalParameterSets.MAX_TOTAL_BYTES	internal	kept		Parley bound; no outside source
+payload/TelephoneEventTest.java:147	DtmfToneSequence.DEFAULT_DURATION	spec	replaced		W3C webrtc insertDTMF (duration default 100 ms); no wire row yet
+peer/AudioRedSendTest.java:139	PacketizerConfig.AUDIO_PAYLOAD_SIZE	internal	kept		Parley bound; no outside source
+peer/CodecReportStatsTest.java:47	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+peer/DtmfGapTest.java:27	DtmfSender.MAX_GAP	spec	replaced	dtmf.gap.max	W3C webrtc insertDTMF
+peer/DtmfGapTest.java:28	DtmfSender.MAX_GAP	spec	pinned	dtmf.gap.max	W3C webrtc insertDTMF
+peer/DtmfGapTest.java:30	DtmfSender.MIN_GAP	spec	replaced	dtmf.gap.min	W3C webrtc insertDTMF
+peer/JsepTest.java:1169	JsepEngine.MAX_TRICKLED_CANDIDATES	internal	kept		Parley bound; no outside source
+peer/JsepTest.java:1202	JsepEngine.AUDIO_PACKETS_PER_SECOND	internal	kept		Parley bound; no outside source
+peer/NegotiationTest.java:707	JsepEngine.PACKET_OVERHEAD_BYTES	internal	kept		Parley bound; no outside source
+peer/PeerApiTest.java:881	TransportBackend.MAX_CLOSED_CHANNELS	internal	kept		Parley bound; no outside source
+peer/PeerConformanceTest.java:428	RemoteTrack.BACKLOG_CAPACITY	internal	kept		Parley bound; no outside source
+peer/PeerConformanceTest.java:429	RemoteTrack.BACKLOG_CAPACITY	internal	kept		Parley bound; no outside source
+peer/PeerContractsTest.java:111	JsepEngine.MAX_TRANSPORTS	internal	kept		Parley bound; no outside source
+peer/PeerContractsTest.java:112	JsepEngine.MAX_TRANSPORTS	internal	kept		Parley bound; no outside source
+peer/PeerCustomizersTest.java:160	SrtpOptions.DEFAULT	internal	kept		options record; replayWindow literals already in SrtpTransportTest:969-973 (RFC 3711 3.3.2 minimum 64)
+peer/SourceTrackingTest.java:118	RtpReceiver.MAX_CONTRIBUTING_SOURCES	internal	kept		Parley bound; no outside source
+peer/SourceTrackingTest.java:121	RtpReceiver.MAX_CONTRIBUTING_SOURCES	internal	kept		Parley bound; no outside source
+rtp/fec/FecTest.java:128	Red.MAX_TIMESTAMP_OFFSET	spec	replaced	red.timestamp-offset.max	RFC 2198 3
+rtp/fec/FecTest.java:141	Red.MAX_TIMESTAMP_OFFSET	spec	replaced	red.timestamp-offset.max	RFC 2198 3
+rtp/fec/FecTest.java:566	FecDecoder.MEDIA_WINDOW	internal	kept		Parley bound; no outside source
+rtp/fec/FecTest.java:637	RtpPacket.FIXED_HEADER_LENGTH	spec	replaced	rtp.fixed-header.length	RFC 3550 5.1
+rtp/rtcp/RtcpBoundsTest.java:47	TransportFeedback.MAX_STATUS_COUNT	internal	kept		Parley bound; no outside source
+rtp/rtcp/RtcpBoundsTest.java:81	TransportFeedback.MAX_STATUS_COUNT	internal	kept		Parley bound; no outside source
+rtp/rtcp/RtcpBoundsTest.java:99	TransportFeedback.MAX_STATUS_COUNT	internal	kept		Parley bound; no outside source
+rtp/rtcp/RtcpBoundsTest.java:114	TransportFeedback.MAX_STATUS_COUNT	internal	kept		Parley bound; no outside source
+rtp/rtcp/RtcpBoundsTest.java:538	Nack.MAX_ITEMS	spec	kept		RFC 4585 / RFC 3550 length field; RtcpBoundsTest:538 already pins 65533
+rtp/rtcp/RtcpBoundsTest.java:544	Nack.MAX_ITEMS	spec	kept		RFC 4585 / RFC 3550 length field; RtcpBoundsTest:538 already pins 65533
+rtp/rtcp/RtcpBoundsTest.java:552	Nack.MAX_ITEMS	spec	kept		RFC 4585 / RFC 3550 length field; RtcpBoundsTest:538 already pins 65533
+rtp/SequenceAndTimeTest.java:83	NtpTime.UNIX_EPOCH_OFFSET_SECONDS	spec	replaced	ntp.unix-epoch-offset ntp.unix-epoch-offset.calendar	RFC 5905 6
+rtp/SequenceAndTimeTest.java:94	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+rtp/SequenceAndTimeTest.java:96	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+rtp/SequenceAndTimeTest.java:106	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+rtp/session/CongestionControllerSessionTest.java:165	ComposedController.Tuning.DEFAULT	spec	pinned	gcc.aimd.beta	draft-ietf-rmcat-gcc-02 5.5 (assertion already compares with the literal 0.85)
+rtp/session/LossPolicySessionTest.java:146	NackPolicy.DEFAULT	internal	kept		Parley bound; no outside source
+rtp/session/LossPolicySessionTest.java:147	NackPolicy.DEFAULT	internal	kept		Parley bound; no outside source
+rtp/session/LossPolicySessionTest.java:148	NackPolicy.DEFAULT	internal	kept		Parley bound; no outside source
+rtp/session/LossPolicySessionTest.java:151	NackPolicy.DEFAULT	internal	kept		Parley bound; no outside source
+rtp/session/LossPolicySessionTest.java:152	NackPolicy.DEFAULT	internal	kept		Parley bound; no outside source
+rtp/session/NackSplittingTest.java:70	RtpSession.MAX_COMPOUND_BYTES	internal	kept		Parley bound; no outside source
+rtp/session/PacketHistoryTest.java:88	PacketHistory.MAX_ROUND_TRIP_AGE_NANOS	internal	kept		Parley bound; no outside source
+rtp/session/RetransmissionPolicySessionTest.java:120	RetransmissionPolicy.DEFAULT	internal	kept		Parley bound; no outside source
+rtp/session/RetransmissionPolicySessionTest.java:121	RetransmissionPolicy.DEFAULT	internal	kept		Parley bound; no outside source
+rtp/session/RetransmissionPolicySessionTest.java:122	RetransmissionPolicy.DEFAULT	internal	kept		Parley bound; no outside source
+rtp/session/RetransmissionPolicySessionTest.java:123	RetransmissionPolicy.DEFAULT	internal	kept		Parley bound; no outside source
+rtp/session/RetransmissionPolicySessionTest.java:128	RetransmissionPolicy.DEFAULT	internal	kept		Parley bound; no outside source
+rtp/session/RtpSessionMembershipTest.java:149	RtpSession.MAX_DLRR_ENTRIES	internal	kept		Parley bound; no outside source
+rtp/session/RtpSessionMembershipTest.java:162	RtpSendStream.MAX_FIR_REQUESTERS	internal	kept		Parley bound; no outside source
+rtp/session/RtpSessionMembershipTest.java:208	RtpSession.MAX_COLLISION_CHANGES	internal	kept		Parley bound; no outside source
+rtp/session/RtpSessionMembershipTest.java:209	RtpSession.MAX_COLLISION_CHANGES	internal	kept		Parley bound; no outside source
+rtp/session/RtpSessionMembershipTest.java:414	RtpSession.MAX_COMPOUND_BYTES	internal	kept		Parley bound; no outside source
+rtp/session/SessionComponentsTest.java:355	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+rtp/session/SessionComponentsTest.java:423	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+sdp/BandwidthBeyondLongTest.java:33	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+sdp/BandwidthBeyondLongTest.java:39	Bandwidth.AS	internal	kept		Parley bound; no outside source
+sdp/BandwidthBeyondLongTest.java:40	Bandwidth.AS	internal	kept		Parley bound; no outside source
+sdp/BandwidthBeyondLongTest.java:41	Bandwidth.AS	internal	kept		Parley bound; no outside source
+sdp/SdesWindowSizeHintRangeTest.java:23	Integer.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+sdp/SdpAttributeTest.java:308	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+sdp/SdpModelTest.java:61	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+sframe/SFrameContextTest.java:796	SFrameContext.MAX_REPLAY_WINDOW	internal	kept		Parley bound; no outside source
+stun/StunRetransmissionScheduleTest.java:43	Integer.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+timeout/SettingRangesTest.java:90	Timeouts.MAX_SETTING	internal	kept		Parley bound; no outside source
+timeout/TimeoutsTest.java:89	Timeouts.MAX_NANOS	internal	kept		Parley bound; no outside source
+timeout/TimeoutsTest.java:90	Timeouts.MAX_NANOS	internal	kept		Parley bound; no outside source
+timeout/TimeoutsTest.java:91	Long.MAX_VALUE	jdk	kept		JDK MAX_VALUE
+transport/DtlsInitialRetransmitUpperBoundTest.java:27	Timeouts.MAX_SETTING	internal	kept		Parley bound; no outside source
+transport/SrtpClassifierTest.java:79	SrtpOptions.DEFAULT	internal	kept		options record; replayWindow literals already in SrtpTransportTest:969-973 (RFC 3711 3.3.2 minimum 64)
+transport/SrtpKeyedTest.java:448	SrtpOptions.DEFAULT	internal	kept		options record; replayWindow literals already in SrtpTransportTest:969-973 (RFC 3711 3.3.2 minimum 64)
+transport/SrtpKeyedTest.java:451	SrtpOptions.DEFAULT	internal	kept		options record; replayWindow literals already in SrtpTransportTest:969-973 (RFC 3711 3.3.2 minimum 64)
+transport/SrtpKeyedTest.java:452	SrtpOptions.DEFAULT	internal	kept		options record; replayWindow literals already in SrtpTransportTest:969-973 (RFC 3711 3.3.2 minimum 64)
+transport/SrtpPacketHookTest.java:299	SrtpOptions.DEFAULT	internal	kept		options record; replayWindow literals already in SrtpTransportTest:969-973 (RFC 3711 3.3.2 minimum 64)
+transport/SrtpTransportTest.java:506	SrtpTransport.MAX_INBOUND_SOURCES	internal	kept		Parley bound; no outside source
+transport/SrtpTransportTest.java:969	SrtpOptions.DEFAULT	internal	kept		options record; replayWindow literals already in SrtpTransportTest:969-973 (RFC 3711 3.3.2 minimum 64)
+transport/SrtpTransportTest.java:970	SrtpOptions.DEFAULT	internal	kept		options record; replayWindow literals already in SrtpTransportTest:969-973 (RFC 3711 3.3.2 minimum 64)
+transport/SrtpTransportTest.java:971	SrtpOptions.DEFAULT	internal	kept		options record; replayWindow literals already in SrtpTransportTest:969-973 (RFC 3711 3.3.2 minimum 64)
+transport/SrtpTransportTest.java:972	SrtpOptions.DEFAULT	internal	kept		options record; replayWindow literals already in SrtpTransportTest:969-973 (RFC 3711 3.3.2 minimum 64)
+transport/SrtpTransportTest.java:973	SrtpOptions.DEFAULT	internal	kept		options record; replayWindow literals already in SrtpTransportTest:969-973 (RFC 3711 3.3.2 minimum 64)
+turn/TurnClientTest.java:936	StunAttribute.ErrorCode.INSUFFICIENT_CAPACITY	spec	replaced	stun.error.508	RFC 8656 6.4
+turn/TurnClientTest.java:952	StunAttribute.ErrorCode.INSUFFICIENT_CAPACITY	spec	replaced	stun.error.508	RFC 8656 6.4
+turn/TurnClientTest.java:1150	TurnAllocation.MAX_DATA	internal	kept		Parley bound; no outside source

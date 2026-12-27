@@ -137,8 +137,9 @@ class EstimatorComponentsTest {
             for (var sample = 0; sample < FuzzInputs.iterations(5_000); sample++) {
                 arrival += random.nextInt(1, 50) * MS;
                 trendline.update(10 * MS, (long) ((10 + random.nextGaussian() * 30) * MS), arrival);
-                assertTrue(trendline.thresholdMs() >= OveruseDetector.Parameters.DEFAULT.minThresholdMs());
-                assertTrue(trendline.thresholdMs() <= OveruseDetector.Parameters.DEFAULT.maxThresholdMs());
+                // draft-ietf-rmcat-gcc-02 section 5.4: the threshold is clamped to [6, 600] ms
+                assertTrue(trendline.thresholdMs() >= 6);
+                assertTrue(trendline.thresholdMs() <= 600);
             }
         }
     }

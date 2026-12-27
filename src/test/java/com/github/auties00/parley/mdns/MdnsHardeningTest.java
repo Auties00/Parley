@@ -234,7 +234,8 @@ class MdnsHardeningTest {
                 assertTrue(times.size() <= bound, record + " multicast " + times.size() + " times in " + elapsed);
                 for (var index = 1; index < times.size(); index++) {
                     var gap = Duration.ofNanos(times.get(index) - times.get(index - 1));
-                    assertTrue(gap.compareTo(MdnsResponder.MULTICAST_INTERVAL.minusMillis(50)) >= 0,
+                    // RFC 6762 section 6: a record is multicast again only after at least one second
+                    assertTrue(gap.compareTo(Duration.ofSeconds(1).minusMillis(50)) >= 0,
                             record + " multicast again after " + gap);
                 }
             });

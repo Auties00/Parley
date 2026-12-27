@@ -24,10 +24,11 @@ class DtmfGapTest {
         var dtmf = sender.dtmf().orElseThrow();
         assertTrue(dtmf.canInsertDtmf());
         dtmf.insertDtmf("1", Duration.ofMillis(100), Duration.ofHours(1));
-        assertEquals(DtmfSender.MAX_GAP, dtmf.interToneGap());
+        // W3C insertDTMF: the gap is clamped to at least 30 ms and at most 6000 ms
+        assertEquals(Duration.ofMillis(6000), dtmf.interToneGap());
         assertEquals(Duration.ofMillis(6000), DtmfSender.MAX_GAP);
         dtmf.insertDtmf("1", Duration.ofMillis(100), Duration.ofMillis(1));
-        assertEquals(DtmfSender.MIN_GAP, dtmf.interToneGap());
+        assertEquals(Duration.ofMillis(30), dtmf.interToneGap());
         dtmf.insertDtmf("1", Duration.ofMillis(100), Duration.ofMillis(500));
         assertEquals(Duration.ofMillis(500), dtmf.interToneGap());
         dtmf.insertDtmf("");

@@ -125,7 +125,7 @@ class FecTest {
             assertEquals(2, blocks.size());
             assertEquals(0, blocks.getFirst().timestamp());
             assertThrows(IllegalArgumentException.class, () -> new Red.Redundant(0, -1, data));
-            assertThrows(IllegalArgumentException.class, () -> new Red.Redundant(0, Red.MAX_TIMESTAMP_OFFSET + 1, data));
+            assertThrows(IllegalArgumentException.class, () -> new Red.Redundant(0, 1 << 14, data)); // RFC 2198: a 14-bit offset
             assertThrows(NullPointerException.class, () -> new Red.Redundant(0, 0, null));
         }
 
@@ -133,12 +133,12 @@ class FecTest {
         @DisplayName("reads back every payload type the encoders accept, at the edges of the 7-bit field")
         void payloadTypeEdges() throws RtpFormatException {
             for (var payloadType : new int[]{0, 1, 63, 64, 126, 127}) {
-                var payload = Red.encode(List.of(new Red.Redundant(payloadType, Red.MAX_TIMESTAMP_OFFSET,
+                var payload = Red.encode(List.of(new Red.Redundant(payloadType, (1 << 14) - 1,
                         ByteBuffer.wrap(new byte[]{9}))), 127 - payloadType, ByteBuffer.wrap(new byte[]{7}));
                 var blocks = Red.decode(payload, 1L << 20);
                 assertEquals(2, blocks.size());
                 assertEquals(payloadType, blocks.get(0).payloadType());
-                assertEquals((1L << 20) - Red.MAX_TIMESTAMP_OFFSET, blocks.get(0).timestamp());
+                assertEquals((1L << 20) - ((1 << 14) - 1), blocks.get(0).timestamp());
                 assertEquals(127 - payloadType, blocks.get(1).payloadType());
                 assertArrayEquals(new byte[]{7}, bytes(blocks.get(1).data()));
             }
@@ -634,7 +634,7 @@ class FecTest {
                     try {
                         for (var recovered : decoder.addFec(ByteBuffer.wrap(data))) {
                             recovered.payload();
-                            assertTrue(recovered.length() >= RtpPacket.FIXED_HEADER_LENGTH);
+                            assertTrue(recovered.length() >= 12); // RFC 3550 section 5.1: the fixed header
                         }
                     } catch (RtpFormatException expected) {
                         // malformed payloads are reported, never anything else

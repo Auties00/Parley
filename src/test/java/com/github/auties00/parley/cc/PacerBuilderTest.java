@@ -67,7 +67,7 @@ class PacerBuilderTest {
         var pacer = Pacer.builder(runtime).build();
         try {
             assertEquals(1, threads.get());
-            assertEquals((long) (CongestionConfig.DEFAULT_START_BITRATE_BPS * CongestionConfig.DEFAULT_PACING_FACTOR),
+            assertEquals((long) (300_000 /* README: 300 kbit/s start */ * CongestionConfig.DEFAULT_PACING_FACTOR),
                     pacer.pacingRate());
         } finally {
             pacer.close();
