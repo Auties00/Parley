@@ -703,7 +703,7 @@ class DataChannelFlowTest {
         opened.add(client);
         opened.add(server);
         var channel = client.createDataChannel("events", DataChannelInit.reliable());
-        assertEquals(SctpTransport.DEFAULT_REMOTE_MAX_MESSAGE_SIZE, channel.maxMessageSize());
+        assertEquals(65_536L, /* RFC 8841 section 6: 64K without a=max-message-size */ channel.maxMessageSize());
         var stream = channel.events();
         var thread = Thread.ofVirtual().start(() -> assertDoesNotThrow(() ->
                 server.start(DtlsRole.SERVER, 5000, TIMEOUT)));

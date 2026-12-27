@@ -726,7 +726,7 @@ class SctpTransportTest {
         assertThrows(NullPointerException.class, () -> transport.createDataChannel(null, DataChannelInit.reliable()));
         assertThrows(IllegalArgumentException.class,
                 () -> transport.createDataChannel("x".repeat(70_000), DataChannelInit.reliable()));
-        assertEquals(SctpTransport.DEFAULT_REMOTE_MAX_MESSAGE_SIZE, transport.maxMessageSize());
+        assertEquals(65_536L, /* RFC 8841 section 6: 64K without a=max-message-size */ transport.maxMessageSize());
         assertEquals(SctpConfig.DEFAULT_PORT, transport.localPort());
     }
 
@@ -736,7 +736,7 @@ class SctpTransportTest {
         var transport = SctpTransport.overDatagrams(LoopbackDatagramTransport.pair()[0], SctpConfig.defaults());
         opened.add(transport);
         transport.negotiate(DtlsRole.CLIENT);
-        assertEquals(SctpTransport.DEFAULT_REMOTE_MAX_MESSAGE_SIZE, transport.maxMessageSize());
+        assertEquals(65_536L, /* RFC 8841 section 6: 64K without a=max-message-size */ transport.maxMessageSize());
         transport.negotiate(DtlsRole.CLIENT, 1000);
         assertEquals(1000, transport.maxMessageSize());
         assertThrows(IllegalArgumentException.class, () -> transport.negotiate(DtlsRole.CLIENT, -1));

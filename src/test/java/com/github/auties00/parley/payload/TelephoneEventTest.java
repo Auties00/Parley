@@ -144,7 +144,7 @@ class TelephoneEventTest {
             var long_ = new DtmfToneSequence("1", Duration.ofSeconds(9), Duration.ofSeconds(9));
             assertEquals(Duration.ofMillis(6000), long_.duration());
             assertEquals(Duration.ofMillis(6000), long_.interToneGap());
-            assertEquals(DtmfToneSequence.DEFAULT_DURATION, DtmfToneSequence.of("1").duration());
+            assertEquals(Duration.ofMillis(100), DtmfToneSequence.of("1").duration()); // W3C insertDTMF: 100 ms by default
         }
 
         @ParameterizedTest

@@ -552,7 +552,7 @@ class DtlsFlightTest {
             assertEquals(7, plaintextSequence(echoed.bytes()));
             assertEquals(0, records.encode(RecordLayer.HANDSHAKE, 0, new byte[]{2}, 0xFEFD).sequence());
             var last = records.encodePlaintextAt(RecordLayer.HANDSHAKE, new byte[]{3}, 0xFEFF, RecordLayer.MAX_RECORDS_12 - 1);
-            assertEquals(RecordLayer.MAX_RECORDS_12 - 1, plaintextSequence(last.bytes()));
+            assertEquals((1L << 48) - 1, plaintextSequence(last.bytes())); // RFC 6347 section 4.1: a 48-bit sequence number
             assertEquals(1, records.encode(RecordLayer.HANDSHAKE, 0, new byte[]{4}, 0xFEFD).sequence());
         }
 

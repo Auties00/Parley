@@ -562,14 +562,14 @@ class SctpTransportLifecycleTest {
             opened.add(server);
             var early = client.createDataChannel("early", DataChannelInit.reliable());
             assertTrue(early.id().isEmpty());
-            assertEquals(SctpTransport.DEFAULT_REMOTE_MAX_MESSAGE_SIZE, client.maxMessageSize());
+            assertEquals(65_536L, /* RFC 8841 section 6: 64K without a=max-message-size */ client.maxMessageSize());
             client.negotiate(DtlsRole.CLIENT, 262_144);
             assertEquals(OptionalInt.of(0), early.id());
             assertEquals(262_144, client.maxMessageSize());
             var later = client.createDataChannel("later", DataChannelInit.reliable());
             assertEquals(OptionalInt.of(2), later.id());
             client.negotiate(DtlsRole.CLIENT, 0);
-            assertEquals(SctpConfig.DEFAULT_MAX_BUFFERED_AMOUNT, client.maxMessageSize(),
+            assertEquals(16L * 1024 * 1024, /* README: 16 MiB by default */ client.maxMessageSize(),
                     "0 means the peer accepts any size, leaving the most a channel can buffer");
             var serverThread = Thread.ofVirtual().start(() -> {
                 try {

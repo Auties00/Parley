@@ -933,7 +933,7 @@ class TurnClientTest {
         server.failRelayBinds(StunAddressFamily.IPV4, Integer.MAX_VALUE);
         try (var client = connect(TurnTransport.UDP)) {
             var failure = assertThrows(TurnException.class, () -> client.allocate(TurnAllocationOptions.IPV4, TIMEOUT));
-            assertEquals(OptionalInt.of(StunAttribute.ErrorCode.INSUFFICIENT_CAPACITY), failure.errorCode());
+            assertEquals(OptionalInt.of(508), failure.errorCode()); // RFC 8656 section 6.4: Insufficient Capacity
             assertTrue(failure.getMessage().contains("BindException"), failure.getMessage());
         }
         assertEquals(3, server.relayFailures().size());
@@ -949,7 +949,7 @@ class TurnClientTest {
             assertEquals(List.of(allocation.relayedAddress()), allocation.relayedAddresses());
             var error = allocation.addressError().orElseThrow();
             assertEquals(StunAddressFamily.IPV6, error.family());
-            assertEquals(StunAttribute.ErrorCode.INSUFFICIENT_CAPACITY, error.code());
+            assertEquals(508, error.code());
         }
     }
 

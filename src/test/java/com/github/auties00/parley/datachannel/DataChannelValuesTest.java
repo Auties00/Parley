@@ -304,9 +304,9 @@ class DataChannelValuesTest {
         @DisplayName("clamps a packet lifetime too long for toMillis() to 65,535 ms instead of overflowing")
         void foreverLifetime() {
             var forever = java.time.temporal.ChronoUnit.FOREVER.getDuration();
-            assertEquals(Optional.of(Duration.ofMillis(DataChannelInit.MAX_RELIABILITY_VALUE)),
+            assertEquals(Optional.of(Duration.ofMillis(65_535)), /* W3C: an unsigned short */
                     DataChannelInit.reliable().withMaxPacketLifeTime(forever).maxPacketLifeTime());
-            assertEquals(Optional.of(Duration.ofMillis(DataChannelInit.MAX_RELIABILITY_VALUE)),
+            assertEquals(Optional.of(Duration.ofMillis(65_535)), /* W3C: an unsigned short */
                     DataChannelInit.reliable().withMaxPacketLifeTime(Duration.ofMillis(65_536)).maxPacketLifeTime());
             assertEquals(Optional.of(Duration.ofMillis(65_535)),
                     DataChannelInit.reliable().withMaxPacketLifeTime(Duration.ofMillis(65_535)).maxPacketLifeTime());
@@ -335,11 +335,11 @@ class DataChannelValuesTest {
                     DataChannelInit.reliable().withMaxPacketLifeTime(Duration.ofHours(1)).maxPacketLifeTime().orElseThrow());
             assertEquals(65535, DataChannelInit.reliable().withMaxRetransmits(1_000_000).maxRetransmits().getAsInt());
             // the documented ceiling: kept at the bound, clamped one above it and through the canonical constructor
-            assertEquals(OptionalInt.of(DataChannelInit.MAX_RELIABILITY_VALUE),
+            assertEquals(OptionalInt.of(65_535), /* W3C: an unsigned short */
                     DataChannelInit.reliable().withMaxRetransmits(DataChannelInit.MAX_RELIABILITY_VALUE).maxRetransmits());
-            assertEquals(OptionalInt.of(DataChannelInit.MAX_RELIABILITY_VALUE),
+            assertEquals(OptionalInt.of(65_535), /* W3C: an unsigned short */
                     DataChannelInit.reliable().withMaxRetransmits(70_000).maxRetransmits());
-            assertEquals(OptionalInt.of(DataChannelInit.MAX_RELIABILITY_VALUE), new DataChannelInit(true,
+            assertEquals(OptionalInt.of(65_535), /* W3C: an unsigned short */ new DataChannelInit(true,
                     OptionalInt.of(65_536), Optional.empty(), "", false, OptionalInt.empty(), Priority.LOW).maxRetransmits());
             var swapped = DataChannelInit.reliable().withMaxRetransmits(2).withMaxPacketLifeTime(Duration.ofMillis(10));
             assertTrue(swapped.maxRetransmits().isEmpty());

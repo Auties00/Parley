@@ -80,7 +80,8 @@ class SequenceAndTimeTest {
     void ntp() {
         var instant = Instant.parse("2026-11-21T10:15:30.123456789Z");
         var ntp = NtpTime.fromInstant(instant);
-        assertEquals(instant.getEpochSecond() + NtpTime.UNIX_EPOCH_OFFSET_SECONDS, ntp >>> 32);
+        // RFC 5905 section 6: 1 January 1970 is NTP second 2,208,988,800
+        assertEquals(instant.getEpochSecond() + 2_208_988_800L, ntp >>> 32);
         var back = NtpTime.toInstant(ntp);
         assertTrue(Duration.between(back, instant).abs().toNanos() <= 1);
         assertEquals((ntp >>> 16) & 0xFFFFFFFFL, NtpTime.compact(ntp));
