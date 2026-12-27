@@ -49,6 +49,10 @@
         <bouncycastle.version>1.80</bouncycastle.version>
         <!-- The JMH of jmh/pom.xml, whose benchmark sources the test suite compiles against the library -->
         <jmh.version>1.37</jmh.version>
+        <!-- The coverage-guided fuzzer of the fuzz targets (tools/fuzz/README.md), Apache-2.0 -->
+        <jazzer.version>0.30.0</jazzer.version>
+        <!-- The JUnit Platform release of junit.version; Jazzer's standalone driver runs a @FuzzTest through its launcher -->
+        <junit.platform.version>1.11.4</junit.platform.version>
         <maven.compiler.plugin.version>3.15.0</maven.compiler.plugin.version>
         <maven.surefire.plugin.version>3.5.2</maven.surefire.plugin.version>
         <maven.source.plugin.version>3.3.1</maven.source.plugin.version>
@@ -96,6 +100,33 @@
             <groupId>org.bouncycastle</groupId>
             <artifactId>bctls-jdk18on</artifactId>
             <version>${bouncycastle.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!--
+            The fuzz targets are Jazzer @FuzzTest methods. A normal build replays their seeds and saved findings
+            without Jazzer's agent (FuzzRegressionTest); tools/fuzz/fuzz.py fuzzes them with Jazzer's standalone
+            driver. JUnit comes from junit.version, not the older release jazzer-junit was built against.
+        -->
+        <dependency>
+            <groupId>com.code-intelligence</groupId>
+            <artifactId>jazzer-junit</artifactId>
+            <version>${jazzer.version}</version>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.junit.jupiter</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.junit.platform</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.platform</groupId>
+            <artifactId>junit-platform-launcher</artifactId>
+            <version>${junit.platform.version}</version>
             <scope>test</scope>
         </dependency>
         <!-- The benchmark annotations, so the suite compiles jmh/src and an API change that breaks it fails here -->

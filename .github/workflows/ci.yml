@@ -434,3 +434,22 @@ jobs:
       # Every member, private ones included, so doclint sees every comment
       - name: Build the release artifacts without signing
         run: mvn -B -ntp -Prelease -Dgpg.skip -DskipTests -Djavadoc.show=private verify
+
+  # The findings of the latest fuzzing run of main (fuzz.yml) whose inputs this commit does not replay, as warnings on
+  # the page of the run; the replay of every saved finding runs in the test job
+  fuzz-findings:
+    name: open fuzzing findings
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Name the findings no test replays
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/fuzz-findings.sh fuzz-findings
