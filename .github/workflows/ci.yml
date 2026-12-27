@@ -64,7 +64,7 @@ jobs:
       # The tests of real-time pacing skip themselves on a host whose short sleeps overshoot (the macOS runners)
       # On Ubuntu the coverage profile also measures the suite with JaCoCo and fails below the pom's floors
       - name: Test
-        run: mvn -B -ntp verify -Dsurefire.rerunFailingTestsCount=1 ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }}
+        run: mvn -B -ntp verify -Dsurefire.rerunFailingTestsCount=1 ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dparley.forkTimeoutSeconds=4200
 
       - name: Upload the coverage report
         if: always() && matrix.os == 'ubuntu-latest'
@@ -81,6 +81,23 @@ jobs:
         with:
           name: reports-${{ matrix.os }}
           path: target/surefire-reports/
+          retention-days: 14
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thread-dumps-${{ matrix.os }}
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
           retention-days: 14
 
   # The same suite on the scalar byte kernels (the test job runs the vectorized ones, surefire resolving
@@ -109,7 +126,7 @@ jobs:
         run: bash .github/scripts/install-dependencies.sh
 
       - name: Test on the scalar kernels
-        run: mvn -B -ntp test -Dparley.vector=false -Dsurefire.rerunFailingTestsCount=1
+        run: mvn -B -ntp test -Dparley.vector=false -Dsurefire.rerunFailingTestsCount=1 -Dparley.forkTimeoutSeconds=3300
 
       - name: Upload the test reports
         if: failure()
@@ -117,6 +134,77 @@ jobs:
         with:
           name: reports-scalar-${{ matrix.os }}
           path: target/surefire-reports/
+          retention-days: 14
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thread-dumps-scalar-${{ matrix.os }}
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The hang tests (-Phang): the DTLS, DTLS-SRTP and SCTP-over-DTLS pairs delivering on the sender's thread with both
+  # ends sending (harness/watchdog/HangReplayTest) and PathMigrationDtlsTest, in JVMs that see two processors, under
+  # spinning CPU burners. The hang watchdog fails a test that deadlocks or passes its budget, with a thread dump, and
+  # the lock-order checker one that takes two of Parley's locks in both orders, even when no deadlock formed
+  hang:
+    name: hang tests on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+          cache: maven
+
+      - name: Install the pinned dependencies
+        run: bash .github/scripts/install-dependencies.sh
+
+      - name: Run the hang tests
+        run: mvn -B -ntp test -Phang -Dparley.hang.iterations=10 -Dparley.forkTimeoutSeconds=2400
+
+      - name: Upload the test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-hang-${{ matrix.os }}
+          path: target/surefire-reports/
+          retention-days: 14
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thread-dumps-hang-${{ matrix.os }}
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
           retention-days: 14
 
   # The browser interop scenarios (it/BrowserInterop: calls in both offer directions and both DTLS versions, H.264,
@@ -162,7 +250,7 @@ jobs:
         env:
           PARLEY_CHROME: ${{ steps.chrome.outputs.chrome-path }}
         # windows-exclusive-bind adds a surefire execution of untagged tests, which -Dgroups=chrome leaves empty
-        run: mvn -B -ntp test -Dgroups=chrome '-P!windows-exclusive-bind' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}"
+        run: mvn -B -ntp test -Dgroups=chrome '-P!windows-exclusive-bind' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1200
 
       # The surefire reports and the diagnostics a failed interop test writes (thread dump, Parley's statistics,
       # the page's log and report, the browser's log)
@@ -174,6 +262,23 @@ jobs:
           path: |
             target/surefire-reports/
             ${{ runner.temp }}/interop-*.txt
+          retention-days: 14
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thread-dumps-chrome-${{ matrix.os }}
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
           retention-days: 14
 
   # The same scenarios against headless Firefox (tagged firefox, skipped when no Firefox is configured), pinned like
@@ -235,7 +340,7 @@ jobs:
           echo "PARLEY_FIREFOX_OPENH264=$directory" >> "$GITHUB_ENV"
 
       - name: Test against Firefox
-        run: mvn -B -ntp test -Dgroups=firefox -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}"
+        run: mvn -B -ntp test -Dgroups=firefox -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}" -Dparley.forkTimeoutSeconds=900
 
       - name: Upload the test reports
         if: failure()
@@ -245,6 +350,23 @@ jobs:
           path: |
             target/surefire-reports/
             ${{ runner.temp }}/interop-*.txt
+          retention-days: 14
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thread-dumps-firefox
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
           retention-days: 14
 
   # The same scenarios against Safari, driven through safaridriver (W3C WebDriver over plain HTTP, no Selenium);
@@ -277,7 +399,7 @@ jobs:
       - name: Test against Safari
         env:
           PARLEY_SAFARI: /usr/bin/safaridriver
-        run: mvn -B -ntp test -Dgroups=safari -Dsurefire.failIfNoSpecifiedTests=false "-Djava.io.tmpdir=${{ runner.temp }}"
+        run: mvn -B -ntp test -Dgroups=safari -Dsurefire.failIfNoSpecifiedTests=false "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1500
 
       - name: Upload the test reports
         if: failure()
@@ -287,6 +409,23 @@ jobs:
           path: |
             target/surefire-reports/
             ${{ runner.temp }}/interop-*.txt
+          retention-days: 14
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thread-dumps-safari
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
           retention-days: 14
 
   # The codec interop tests (tagged interop, run by the interop profile): the VP8, VP9, AV1 and H.264 payload formats
@@ -331,7 +470,7 @@ jobs:
           echo "PARLEY_TEST_H264DEC=$RUNNER_TEMP/openh264-2.6.0/h264dec" >> "$GITHUB_ENV"
 
       - name: Test against FFmpeg and OpenH264
-        run: mvn -B -ntp test -Pinterop -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}"
+        run: mvn -B -ntp test -Pinterop -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1500
 
       - name: Upload the test reports
         if: failure()
@@ -339,6 +478,23 @@ jobs:
         with:
           name: reports-codecs
           path: target/surefire-reports/
+          retention-days: 14
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thread-dumps-codecs
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
           retention-days: 14
 
   # The JMH benchmarks of the packet paths (jmh/) with short iterations, so a benchmark that breaks fails the change
