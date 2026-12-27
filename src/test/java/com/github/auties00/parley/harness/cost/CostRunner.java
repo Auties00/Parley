@@ -7,15 +7,16 @@ import java.util.List;
 import java.util.stream.IntStream;
 
 /// Runs a [CostWorkload] inside the [CountingLoader] and writes what each step cost at each size: the work the counter
-/// saw and the bytes the measuring thread allocated. Every size runs twice and the second run is measured, so class
+/// saw, the bytes the measuring thread allocated and the JDK work of the library's calls ([JdkWork]). Every size runs twice and the second run is measured, so class
 /// initialization, lambda linkage and lazily built tables fall in the first.
 ///
 /// The report is plain text, one fact per line, because it crosses from the counting loader to the test's own:
 ///
 /// ```text
 /// UNITS <size> <units>
-/// STEP <step> <size> <work> <allocated bytes>
+/// STEP <step> <size> <work> <allocated bytes> <jdk work>
 /// METHOD <step> <size> <ticks> <method>
+/// JDKMETHOD <step> <size> <jdk work> <method>
 /// ```
 public final class CostRunner {
     /// The methods listed per step and size, the busiest first.
@@ -57,16 +58,25 @@ public final class CostRunner {
                 step.action().run();
                 var after = threads.getCurrentThreadAllocatedBytes();
                 var ticks = WorkCounter.stop();
+                var jdk = WorkCounter.jdkWork();
                 var work = 0L;
                 for (var count : ticks) {
                     work += count;
                 }
+                var jdkWork = 0L;
+                for (var count : jdk) {
+                    jdkWork += count;
+                }
                 var allocated = Math.max(0, after - before - overhead);
                 report.append("STEP ").append(step.name()).append(' ').append(size).append(' ').append(work)
-                        .append(' ').append(allocated).append('\n');
+                        .append(' ').append(allocated).append(' ').append(jdkWork).append('\n');
                 for (var id : busiest(ticks)) {
                     report.append("METHOD ").append(step.name()).append(' ').append(size).append(' ')
                             .append(ticks[id]).append(' ').append(methods.get(id)).append('\n');
+                }
+                for (var id : busiest(jdk)) {
+                    report.append("JDKMETHOD ").append(step.name()).append(' ').append(size).append(' ')
+                            .append(jdk[id]).append(' ').append(methods.get(id)).append('\n');
                 }
             }
             run.close().run();

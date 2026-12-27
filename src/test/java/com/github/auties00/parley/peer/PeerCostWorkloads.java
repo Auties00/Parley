@@ -238,7 +238,8 @@ public final class PeerCostWorkloads {
             }
             var offer = new JsepDescription[1];
             var answer = new JsepDescription[1];
-            return new Run(a.getTransceivers().size(), List.of(
+            // the units are the addTransceiver calls made, counted from the input, not read back from the connection
+            return new Run(size, List.of(
                     new Step("offererCreateOffer", () -> offer[0] = a.createOffer()),
                     new Step("offererSetLocal", () -> a.setLocalDescription(offer[0])),
                     new Step("answererSetRemote", () -> b.setRemoteDescription(offer[0])),
@@ -266,6 +267,83 @@ public final class PeerCostWorkloads {
                     }),
                     new Step("createOffer", () -> a.createOffer())),
                     () -> a.close());
+        }
+    }
+
+    /// An offer of one video section with `size` header extensions (RFC 8285 section 5), `a=extmap-allow-mixed` so
+    /// every id from 1 to 255 may be used (section 4.1.2), each with a URI of its own.
+    public static final class Extmaps implements CostWorkload {
+        @Override
+        public Run prepare(int size) {
+            var builder = session(1).append("a=extmap-allow-mixed\r\n")
+                    .append("m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n").append(transport(0))
+                    .append("a=mid:0\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:96 VP8/90000\r\n");
+            for (var index = 0; index < size; index++) {
+                builder.append("a=extmap:").append(index + 1).append(" urn:example:parley:extension:").append(index)
+                        .append("\r\n");
+            }
+            var sdp = builder.toString();
+            return answering(sdp, count(sdp, "a=extmap:"));
+        }
+    }
+
+    /// A bundled offer of 32 video sections in the tagged form and `size` header extensions at the session level,
+    /// which every section takes (RFC 8285 section 5): each section's work is linear in them, so the whole is too.
+    public static final class SessionExtmaps implements CostWorkload {
+        @Override
+        public Run prepare(int size) {
+            var sections = 32;
+            var builder = session(sections).append("a=extmap-allow-mixed\r\n");
+            for (var index = 0; index < size; index++) {
+                builder.append("a=extmap:").append(index + 1).append(" urn:example:parley:extension:").append(index)
+                        .append("\r\n");
+            }
+            for (var index = 0; index < sections; index++) {
+                if (index == 0) {
+                    builder.append("m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n").append(transport(0));
+                } else {
+                    builder.append("m=video 0 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=bundle-only\r\n");
+                }
+                builder.append("a=mid:").append(index).append("\r\na=sendrecv\r\na=rtcp-mux\r\n")
+                        .append("a=rtpmap:96 VP8/90000\r\n");
+            }
+            var sdp = builder.toString();
+            return answering(sdp, count(sdp, "a=extmap:"));
+        }
+    }
+
+    /// An offer of one video section sending `size` simulcast streams (RFC 8853 section 5.1), each an `a=rid` line
+    /// (RFC 8851 section 4) named in `a=simulcast`; the answer receives at most the layers its bound allows.
+    public static final class Rids implements CostWorkload {
+        @Override
+        public Run prepare(int size) {
+            var builder = session(1).append("m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n")
+                    .append(transport(0)).append("a=mid:0\r\na=sendonly\r\na=rtcp-mux\r\n")
+                    .append("a=rtpmap:96 VP8/90000\r\n")
+                    .append("a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\n");
+            var names = new ArrayList<String>();
+            for (var index = 0; index < size; index++) {
+                builder.append("a=rid:r").append(index).append(" send\r\n");
+                names.add("r" + index);
+            }
+            builder.append("a=simulcast:send ").append(String.join(";", names)).append("\r\n");
+            var sdp = builder.toString();
+            return answering(sdp, count(sdp, "a=rid:"));
+        }
+    }
+
+    /// A connection with `size` local tracks, each on a transceiver of its own, whose statistics are read: one media
+    /// source object per track (W3C webrtc-stats section 8.9). The backend reports no stream of its own, so this
+    /// measures the connection's part of `getStats`.
+    public static final class StatsSources implements CostWorkload {
+        @Override
+        public Run prepare(int size) {
+            var a = peer();
+            for (var index = 0; index < size; index++) {
+                a.addTrack(index % 2 == 0 ? LocalTrack.audio("a" + index) : LocalTrack.video("v" + index),
+                        List.of("s"));
+            }
+            return new Run(size, List.of(new Step("getStats", a::getStats)), () -> a.close());
         }
     }
 }

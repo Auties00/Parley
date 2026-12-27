@@ -1,5 +1,6 @@
 package com.github.auties00.parley.harness.cost;
 
+import com.github.auties00.parley.event.EventCostWorkloads;
 import com.github.auties00.parley.jitter.JitterCostWorkloads;
 import com.github.auties00.parley.payload.PayloadCostWorkloads;
 import com.github.auties00.parley.peer.PeerCostWorkloads;
@@ -20,6 +21,15 @@ import java.util.stream.Stream;
 class CostLimitsTest {
     private static final String[] ANSWER = {"setRemoteDescription", "createAnswer", "setLocalDescription"};
 
+    /// The most one redundant block of a RED packet may cost, in ordinary packets, with the slack of the growth rule:
+    /// RFC 2198 section 3 makes each block the encoding of an earlier packet, so placing it may cost what receiving a
+    /// packet does, never more.
+    private static final double RED_BLOCK_CEILING = CostCheck.SLACK;
+    private static final String RED_CEILING_SOURCE = "RFC 2198 section 3: each redundant block is an earlier packet's "
+            + "encoding, so a packet of k blocks costs at most k ordinary packets";
+    /// The blocks of the RED packets whose distance grows ([RtpCostWorkloads]).
+    private static final int RED_BLOCKS = 288;
+
     @TestFactory
     @DisplayName("applying and answering remote descriptions, and offering")
     Stream<DynamicNode> peer() {
@@ -39,7 +49,14 @@ class CostLimitsTest {
                         "offererSetLocal", "answererSetRemote", "answererCreateAnswer", "answererSetLocal",
                         "offererSetRemote"),
                 CostCase.of("data-channels", PeerCostWorkloads.DataChannels.class, 16, "createDataChannels",
-                        "createOffer")));
+                        "createOffer"),
+                // 4 to 64 header extensions: within the 255 ids of RFC 8285 section 4.1.2 with extmap-allow-mixed
+                CostCase.of("extmaps", PeerCostWorkloads.Extmaps.class, 4, ANSWER),
+                // the same extensions at the session level, taken by each of 32 sections
+                CostCase.of("session-extmaps", PeerCostWorkloads.SessionExtmaps.class, 4, ANSWER),
+                // 2 to 32 simulcast streams, past the 8 layers a section is received as
+                CostCase.of("rids", PeerCostWorkloads.Rids.class, 2, ANSWER),
+                CostCase.of("stats-sources", PeerCostWorkloads.StatsSources.class, 16, "getStats")));
     }
 
     @TestFactory
@@ -59,11 +76,14 @@ class CostLimitsTest {
     Stream<DynamicNode> rtp() {
         return CostCheck.of("cost-rtp", List.of(
                 // 18 to 288 blocks: 288 of four bytes is the most that fit a 1200-byte packet
-                CostCase.of("red-blocks", RtpCostWorkloads.RedBlocks.class, 18, "receive"),
+                CostCase.of("red-blocks", RtpCostWorkloads.RedBlocks.class, 18, "ordinary", "receive")
+                        .withCeilingPerSize("receive", "ordinary", RED_BLOCK_CEILING, RED_CEILING_SOURCE),
                 // 500 to 8000 past the newest packet: past the 288 blocks' reach, so every block's place lies beyond
                 // the packets taken, at every size
-                CostCase.of("red-distance", RtpCostWorkloads.RedDistance.class, 500, "receive"),
-                CostCase.of("red-after-dropout", RtpCostWorkloads.RedAfterDropout.class, 500, "receive")));
+                CostCase.of("red-distance", RtpCostWorkloads.RedDistance.class, 500, "ordinary", "receive")
+                        .withCeiling("receive", "ordinary", RED_BLOCK_CEILING * RED_BLOCKS, RED_CEILING_SOURCE),
+                CostCase.of("red-after-dropout", RtpCostWorkloads.RedAfterDropout.class, 500, "ordinary", "receive")
+                        .withCeiling("receive", "ordinary", RED_BLOCK_CEILING * RED_BLOCKS, RED_CEILING_SOURCE)));
     }
 
     @TestFactory
@@ -76,6 +96,19 @@ class CostLimitsTest {
                 // up to 32,000 units, under 32,767, the largest sprop-depack-buf-nalus of RFC 7798 section 7.1
                 CostCase.of("h265-deinterleave", PayloadCostWorkloads.H265Deinterleave.class, 2000, "packets",
                         "losses")));
+    }
+
+    @TestFactory
+    @DisplayName("queueing and reading events")
+    Stream<DynamicNode> events() {
+        return CostCheck.of("cost-events", List.of(
+                // one regime per case, since a step that crosses the bound of 1,024 undelivered events changes its
+                // cost per event without changing its order: 256 and 1024 events within the bound (below 256 the
+                // queue's first growth of its array is most of the cost), and 256 to 4096 more events on a stream
+                // that already holds 1,024, where every one drops the oldest
+                new CostCase("queued-events-within", EventCostWorkloads.Queued.class, new int[]{256, 1024},
+                        List.of("publish", "drain")),
+                CostCase.of("queued-events-saturated", EventCostWorkloads.Saturated.class, 256, "publish", "drain")));
     }
 
     @TestFactory

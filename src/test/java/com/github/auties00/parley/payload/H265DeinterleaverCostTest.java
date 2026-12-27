@@ -19,11 +19,58 @@ class H265DeinterleaverCostTest {
     /// The largest `sprop-depack-buf-nalus` and `sprop-max-don-diff`.
     private static final int MAX = 32767;
 
+    /// The packets sent once the buffer is full.
+    private static final int MEASURED = 20_000;
+
     /// {@return a single NAL unit packet with a DONL: a TRAIL_R slice of one byte at its own timestamp}
     private static RtpPacket packet(int sequence, int don, long timestamp, boolean marker) {
         var nal = new byte[]{0x02, 0x01, 0x55};
         return TestPackets.packet(98, marker, sequence & 0xFFFF, timestamp & 0xFFFF_FFFFL,
                 ByteBuffer.wrap(InterleavedH265.withDonl(nal, don & 0xFFFF)));
+    }
+
+    /// {@return the milliseconds `work` took}
+    private static long millis(Runnable work) {
+        var start = System.nanoTime();
+        work.run();
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    @Test
+    @DisplayName("passes a unit on in bounded time with the largest buffer full of one-unit access units")
+    void fullBuffer() {
+        var deinterleaver = InterleavedH265.format(MAX, MAX, 0).deinterleaver(DepacketizerConfig.none())
+                .orElseThrow();
+        for (var index = 0; index < MAX; index++) {
+            TestPackets.add(deinterleaver, packet(index, index, 3000L * index, false));
+        }
+        var elapsed = millis(() -> {
+            for (var index = MAX; index < MAX + MEASURED; index++) {
+                TestPackets.add(deinterleaver, packet(index, index, 3000L * index, false));
+            }
+        });
+        assertTrue(elapsed < 4_000, "20,000 packets took " + elapsed + " ms");
+    }
+
+    @Test
+    @DisplayName("records a loss in bounded time with the largest buffer full of one-unit access units")
+    void lossWithFullBuffer() {
+        var deinterleaver = InterleavedH265.format(MAX, MAX, 0).deinterleaver(DepacketizerConfig.none())
+                .orElseThrow();
+        for (var index = 0; index < MAX; index++) {
+            TestPackets.add(deinterleaver, packet(index, index, 3000L * index, false));
+        }
+        var garbage = TestPackets.packet(98, false, 0, 0, ByteBuffer.wrap(new byte[]{0x7E, 0x01}));
+        var elapsed = millis(() -> {
+            for (var index = 0; index < MEASURED; index++) {
+                if ((index & 1) == 0) {
+                    deinterleaver.skip();
+                } else {
+                    TestPackets.add(deinterleaver, garbage);
+                }
+            }
+        });
+        assertTrue(elapsed < 4_000, "20,000 losses took " + elapsed + " ms");
     }
 
     @Test

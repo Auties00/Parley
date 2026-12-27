@@ -27,6 +27,25 @@ public final class Subjects {
         return sum;
     }
 
+    /// Inserts `n` elements at the front of an `ArrayList`: linear work in this class, quadratic work in the JDK,
+    /// which shifts the elements already there on every insertion.
+    public static int frontInsert(int n) {
+        var list = new java.util.ArrayList<Integer>(n);
+        for (var index = 0; index < n; index++) {
+            list.add(0, index);
+        }
+        return list.size();
+    }
+
+    /// Appends `n` elements at the end of an `ArrayList` through the positional `add`: linear in both.
+    public static int endInsert(int n) {
+        var list = new java.util.ArrayList<Integer>(n);
+        for (var index = 0; index < n; index++) {
+            list.add(list.size(), index);
+        }
+        return list.size();
+    }
+
     /// Allocates `count` byte arrays of `length` bytes each.
     public static void allocate(int count, int length) {
         for (var index = 0; index < count; index++) {

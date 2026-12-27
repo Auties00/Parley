@@ -13,7 +13,29 @@ import java.util.List;
 /// @param workload the [CostWorkload]; loaded by name in the measuring JVM
 /// @param sizes    the sizes, each four times the one before
 /// @param steps    the names of the steps the workload reports, in order
-public record CostCase(String id, Class<? extends CostWorkload> workload, int[] sizes, List<String> steps) {
+/// @param ceilings the bounds of a step's work against another step's at the same size
+public record CostCase(String id, Class<? extends CostWorkload> workload, int[] sizes, List<String> steps,
+                       List<Ceiling> ceilings) {
+    /// A bound of one step's work against another's: at every size, `step` may do at most `factor` times the work of
+    /// `reference`, or `factor` times the size times it when `perSize` (a hostile packet of `size` blocks against
+    /// one ordinary packet, for example).
+    ///
+    /// @param step      the step bounded, a hostile input
+    /// @param reference the step it is bounded by, an ordinary input of the same kind
+    /// @param factor    the most `step` may cost, in multiples of `reference`, per size unit when `perSize`
+    /// @param perSize   whether the bound grows with the size
+    /// @param source    where the factor comes from
+    public record Ceiling(String step, String reference, double factor, boolean perSize, String source) {
+        /// {@return the most `step` may cost at `size`, in multiples of `reference`}
+        public double limit(int size) {
+            return perSize ? factor * size : factor;
+        }
+    }
+
+    public CostCase(String id, Class<? extends CostWorkload> workload, int[] sizes, List<String> steps) {
+        this(id, workload, sizes, steps, List.of());
+    }
+
     public CostCase {
         if (id.isBlank() || id.contains(" ")) {
             throw new IllegalArgumentException("a case id has no spaces: " + id);
@@ -28,6 +50,28 @@ public record CostCase(String id, Class<? extends CostWorkload> workload, int[] 
         }
         sizes = sizes.clone();
         steps = List.copyOf(steps);
+        ceilings = List.copyOf(ceilings);
+        for (var ceiling : ceilings) {
+            if (!steps.contains(ceiling.step()) || !steps.contains(ceiling.reference())) {
+                throw new IllegalArgumentException("a ceiling names a step the case does not plan: " + ceiling);
+            }
+        }
+    }
+
+    /// {@return this case with one more ceiling, `factor` times `reference` at every size}
+    public CostCase withCeiling(String step, String reference, double factor, String source) {
+        return with(new Ceiling(step, reference, factor, false, source));
+    }
+
+    /// {@return this case with one more ceiling, `factor` times the size times `reference`}
+    public CostCase withCeilingPerSize(String step, String reference, double factor, String source) {
+        return with(new Ceiling(step, reference, factor, true, source));
+    }
+
+    private CostCase with(Ceiling ceiling) {
+        var all = new java.util.ArrayList<>(ceilings);
+        all.add(ceiling);
+        return new CostCase(id, workload, sizes, steps, all);
     }
 
     /// {@return a case at `n`, `4n` and `16n`}
@@ -43,7 +87,7 @@ public record CostCase(String id, Class<? extends CostWorkload> workload, int[] 
     @Override
     public boolean equals(Object other) {
         return other instanceof CostCase that && id.equals(that.id) && workload.equals(that.workload)
-                && Arrays.equals(sizes, that.sizes) && steps.equals(that.steps);
+                && Arrays.equals(sizes, that.sizes) && steps.equals(that.steps) && ceilings.equals(that.ceilings);
     }
 
     @Override

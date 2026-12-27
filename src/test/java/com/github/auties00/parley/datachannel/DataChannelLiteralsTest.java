@@ -34,6 +34,9 @@ import java.util.stream.Stream;
 /// Wire values are read from the SCTP packets Parley sends, with a reader of this class written from RFC 9260
 /// section 3 and RFC 8260 section 2.1, never through [DcepMessage]. The peer is the `sctp` library's own socket,
 /// driven by hand, so it never answers a stream reset unless told to.
+///
+/// The caps are counted from what the peer and the API see, never from Parley's own counters: a refused OPEN is a
+/// stream the peer saw reset, a dropped message is one the channel created later for its stream never delivers.
 @DisplayName("data channel literals")
 @Timeout(600)
 class DataChannelLiteralsTest {
@@ -93,7 +96,9 @@ class DataChannelLiteralsTest {
                 .cap("datachannel.cap.pending-incoming", DataChannelLiteralsTest::pendingIncoming)
                 .cap("datachannel.cap.unanswered-refusals", DataChannelLiteralsTest::unansweredRefusals)
                 .cap("datachannel.cap.unclaimed-streams", DataChannelLiteralsTest::unclaimedStreams)
-                .cap("datachannel.cap.unclaimed-messages", DataChannelLiteralsTest::unclaimedMessages));
+                .cap("datachannel.cap.unclaimed-messages", DataChannelLiteralsTest::unclaimedMessages)
+                .cap("datachannel.cap.unclaimed-bytes", DataChannelLiteralsTest::unclaimedBytes)
+                .value("datachannel.remote-reset-timeout", DataChannelLiteralsTest::remoteResetTimeout));
     }
 
     /// {@return the `DATA_CHANNEL_OPEN` Parley sends for a channel created with `init`, read from the wire}
@@ -223,19 +228,38 @@ class DataChannelLiteralsTest {
     }
 
     /// The peer opens `units` channels on fresh streams and Parley takes none: the channels that wait to be taken
-    /// are accepted, every later OPEN is refused.
+    /// are accepted, every later OPEN is refused. The peer answers each reset (RFC 8831 section 6.7), so the bound of
+    /// unanswered refusals, a cap of its own, never decides what this one does: past the cap each OPEN waits for the
+    /// reset of the one before, so at most one refusal is unanswered at a time. An OPEN whose reset never comes ends
+    /// the pacing, and the rest are sent at once.
     private static CapProbe.Outcome pendingIncoming(int units) throws Exception {
-        try (var pair = RawPair.connect()) {
+        try (var pair = RawPair.connect(true)) {
+            var paced = true;
             for (var index = 0; index < units; index++) {
-                pair.sendDcep(2 * index + 1, new DcepMessage.Open(0x00, 256, 0, "p" + index, "").encode());
+                var stream = 2 * index + 1;
+                pair.sendDcep(stream, new DcepMessage.Open(0x00, 256, 0, "p" + index, "").encode());
+                if (paced && index >= 256) {
+                    var deadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+                    while (!pair.resets.contains(stream) && System.nanoTime() < deadline) {
+                        Thread.sleep(1);
+                    }
+                    paced = pair.resets.contains(stream);
+                }
             }
-            pair.awaitQuiet(() -> pair.parley.refusedChannels() + pair.tap.count(chunk -> chunk.ppid() == 50
+            pair.awaitQuiet(() -> pair.resets.size() * 1_000_000L + pair.tap.count(chunk -> chunk.ppid() == 50
                     && chunk.payload().length == 1 && chunk.payload()[0] == 0x02));
             var retained = 0;
             while (pair.parley.acceptDataChannel(Duration.ofMillis(50)).isPresent()) {
                 retained++;
             }
-            return new CapProbe.Outcome(retained, pair.parley.refusedChannels(), retained);
+            // RFC 8831 section 6.7: a channel is refused by resetting its stream, which the peer sees
+            var refused = new TreeSet<Integer>();
+            for (var index = 0; index < units; index++) {
+                if (pair.resets.contains(2 * index + 1)) {
+                    refused.add(2 * index + 1);
+                }
+            }
+            return new CapProbe.Outcome(retained, refused.size(), retained);
         }
     }
 
@@ -259,7 +283,8 @@ class DataChannelLiteralsTest {
             for (var index = 0; index < units; index++) {
                 pair.sendText(2 * index + 1, TEXT);
             }
-            pair.awaitQuiet(() -> pair.parley.unclaimedMessagesDropped() * 1_000_000L + pair.tap.chunks().size());
+            // the counters only tell when the transport settled; the outcome is counted from what the channels deliver
+            pair.awaitQuiet(() -> pair.progress());
             var retained = 0;
             for (var index = 0; index < units; index++) {
                 var channel = pair.parley.createDataChannel("n" + index, DataChannelInit.reliable().withNegotiatedId(2 * index + 1));
@@ -267,7 +292,7 @@ class DataChannelLiteralsTest {
                     retained++;
                 }
             }
-            return new CapProbe.Outcome(retained, pair.parley.unclaimedMessagesDropped(), retained);
+            return new CapProbe.Outcome(retained, units - retained, retained);
         }
     }
 
@@ -278,13 +303,70 @@ class DataChannelLiteralsTest {
             for (var index = 0; index < units; index++) {
                 pair.sendText(1, "m" + index);
             }
-            pair.awaitQuiet(() -> pair.parley.unclaimedMessagesDropped() * 1_000_000L + pair.tap.chunks().size());
+            // the counters only tell when the transport settled; the outcome is counted from what the channels deliver
+            pair.awaitQuiet(() -> pair.progress());
             var channel = pair.parley.createDataChannel("n", DataChannelInit.reliable().withNegotiatedId(1));
             var retained = 0;
             while (channel.receive(Duration.ofMillis(100)).isPresent()) {
                 retained++;
             }
-            return new CapProbe.Outcome(retained, pair.parley.unclaimedMessagesDropped(), retained);
+            return new CapProbe.Outcome(retained, units - retained, retained);
+        }
+    }
+
+    /// The size of each message of [#unclaimedBytes(int)]: an eighth of the default `a=max-message-size` of 256 KiB,
+    /// so the 64-message cap is never what refuses one.
+    private static final int UNCLAIMED_CHUNK = 32 * 1024;
+
+    /// The peer sends `units` bytes, as messages of [#UNCLAIMED_CHUNK] bytes and one of the rest, on one stream no
+    /// channel uses: Parley keeps the first bytes and drops the rest, and hands the kept ones to the channel created
+    /// later for the stream. A unit is one byte of message payload.
+    private static CapProbe.Outcome unclaimedBytes(int units) throws Exception {
+        try (var pair = RawPair.connect()) {
+            var left = units;
+            var messages = 0;
+            while (left > 0) {
+                var size = Math.min(left, UNCLAIMED_CHUNK);
+                pair.peer.selectStream(StreamId.of(1)).prepareSend(PayloadProtocolId.of(53))
+                        .send(ByteBuffer.allocate(size));
+                left -= size;
+                messages++;
+            }
+            // the counters only tell when the transport settled; the outcome is counted from what the channels deliver
+            pair.awaitQuiet(() -> pair.progress());
+            var channel = pair.parley.createDataChannel("n", DataChannelInit.reliable().withNegotiatedId(1));
+            var retained = 0L;
+            for (var message = channel.receive(Duration.ofMillis(200)); message.isPresent();
+                 message = channel.receive(Duration.ofMillis(200))) {
+                retained += switch (message.get()) {
+                    case DataChannelMessage.Binary binary -> binary.value().remaining();
+                    case DataChannelMessage.Text text -> text.value().getBytes(StandardCharsets.UTF_8).length;
+                };
+            }
+            if (messages == 0) {
+                throw new AssertionError("no message was sent");
+            }
+            return new CapProbe.Outcome(retained, units - retained, retained);
+        }
+    }
+
+    /// {@return how long a channel this side closed waits for a peer that never resets its stream before it closes}
+    ///
+    /// The peer never answers the reset, so the channel ends only once the wait ran out; the probe gives up after a
+    /// minute, so a channel that waits forever fails here rather than hanging the run.
+    private static Duration remoteResetTimeout() throws Exception {
+        try (var pair = RawPair.connect()) {
+            var channel = pair.openAcknowledged(DataChannelInit.reliable());
+            var started = System.nanoTime();
+            channel.close();
+            var deadline = started + Duration.ofMinutes(1).toNanos();
+            while (channel.readyState() != DataChannelState.CLOSED) {
+                if (System.nanoTime() > deadline) {
+                    throw new AssertionError("the channel was still " + channel.readyState() + " a minute after close()");
+                }
+                Thread.sleep(5);
+            }
+            return Duration.ofNanos(System.nanoTime() - started);
         }
     }
 
@@ -411,6 +493,12 @@ class DataChannelLiteralsTest {
         }
 
         static RawPair connect() throws Exception {
+            return connect(false);
+        }
+
+        /// {@return a connected pair whose peer, when `answerResets`, answers each stream reset Parley starts by
+        /// resetting its own outgoing stream of the same id, as RFC 8831 section 6.7 requires}
+        static RawPair connect(boolean answerResets) throws Exception {
             var pipe = LoopbackDatagramTransport.pair();
             var tap = new Tap();
             pipe[0].setDatagramDrop((_, datagram) -> {
@@ -418,6 +506,7 @@ class DataChannelLiteralsTest {
                 return false;
             });
             var resets = new CopyOnWriteArrayList<Integer>();
+            var peer = new AtomicReference<SctpSocket>();
             var parley = SctpTransport.overDatagrams(pipe[0], SctpConfig.defaults());
             var builder = SctpSocket.builder(new LoopbackPackets(pipe[1]))
                     // seed: the peer stack's own tags and TSNs, not input to the stack under test
@@ -425,8 +514,23 @@ class DataChannelLiteralsTest {
                     .announcedMaximumIncomingStreams(65535)
                     .announcedMaximumOutgoingStreams(65535)
                     .heartbeatInterval(Duration.ZERO)
-                    .onIncomingStreamsReset(streams -> streams.forEach(stream -> resets.add(stream.id().value())));
-            var peer = new AtomicReference<SctpSocket>();
+                    .onIncomingStreamsReset(streams -> {
+                        var ids = new java.util.ArrayList<StreamId>();
+                        streams.forEach(stream -> {
+                            resets.add(stream.id().value());
+                            ids.add(stream.id());
+                        });
+                        if (answerResets) {
+                            // off the peer's own receive thread, which delivers this callback
+                            Thread.ofVirtual().start(() -> {
+                                try {
+                                    peer.get().resetStreams(ids);
+                                } catch (Exception exception) {
+                                    // the association is closing
+                                }
+                            });
+                        }
+                    });
             var failure = new AtomicReference<Throwable>();
             var thread = Thread.ofVirtual().start(() -> {
                 try {
@@ -465,6 +569,13 @@ class DataChannelLiteralsTest {
             // the ACK has no answer of its own: give it time to arrive before the message under test is sent
             Thread.sleep(200);
             return channel;
+        }
+
+        /// {@return a figure that moves while the transport still handles what the peer sent: the bytes it holds, the
+        /// messages it dropped and the chunks it sent}
+        long progress() {
+            return parley.receiveBufferedAmount() + parley.unclaimedMessagesDropped() * 1_000_000_000L
+                    + tap.chunks().size() * 1_000_000_000_000L;
         }
 
         /// Waits until `progress` stops changing for half a second, so every message the peer sent was handled.

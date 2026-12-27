@@ -22,7 +22,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 
@@ -54,6 +53,9 @@ class IceLiteralsTest {
                 .value("ice.consent.interval.mean", () -> consent().mean())
                 .value("ice.consent.interval.spread", () -> consent().spread())
                 .value("ice.consent.samples", () -> consent().samples())
+                .value("ice.consent.interval.distinct", () -> consent().distinctFraction())
+                .value("ice.consent.interval.lag1", () -> consent().lagOneCorrelation())
+                .value("ice.consent.interval.uniformity", () -> consent().uniformityPValue())
                 .value("ice.consent.once-only", () -> consent().repeatedTransactions())
                 .value("ice.consent.expiry", IceLiteralsTest::consentLifetime)
                 .value("ice.ufrag.length", () -> IceParameters.generate().usernameFragment().length())
@@ -71,6 +73,13 @@ class IceLiteralsTest {
     private record Stamped(long nanos, InetSocketAddress from, InetSocketAddress to, byte[] bytes) {
         boolean isBindingRequest() {
             return bytes.length >= 20 && bytes[0] == 0x00 && bytes[1] == 0x01
+                    && ByteBuffer.wrap(bytes).getInt(4) == 0x2112A442;
+        }
+
+        /// {@return whether this is a Binding success response: message type 0x0101 and the magic cookie (RFC 8489
+        /// sections 5 and 6)}
+        boolean isBindingSuccess() {
+            return bytes.length >= 20 && bytes[0] == 0x01 && bytes[1] == 0x01
                     && ByteBuffer.wrap(bytes).getInt(4) == 0x2112A442;
         }
 
@@ -274,6 +283,45 @@ class IceLiteralsTest {
         int samples() {
             return intervals.size();
         }
+
+        /// {@return the share of the intervals no other interval equals}
+        double distinctFraction() {
+            return (double) new TreeSet<>(intervals).size() / intervals.size();
+        }
+
+        /// {@return the absolute lag-1 autocorrelation of the intervals: near 0 for independent draws}
+        double lagOneCorrelation() {
+            var mean = intervals.stream().mapToLong(Long::longValue).average().orElseThrow();
+            var numerator = 0.0;
+            var denominator = 0.0;
+            for (var index = 0; index < intervals.size(); index++) {
+                var deviation = intervals.get(index) - mean;
+                denominator += deviation * deviation;
+                if (index > 0) {
+                    numerator += deviation * (intervals.get(index - 1) - mean);
+                }
+            }
+            return denominator == 0 ? 1 : Math.abs(numerator / denominator);
+        }
+
+        /// {@return the p-value of the one-sample Kolmogorov-Smirnov test of the intervals against the uniform
+        /// distribution on [4 s, 6 s], from the asymptotic Kolmogorov distribution}
+        double uniformityPValue() {
+            var sorted = intervals.stream().mapToDouble(value -> (value / 1e9 - 4.0) / 2.0).sorted().toArray();
+            var count = sorted.length;
+            var statistic = 0.0;
+            for (var index = 0; index < count; index++) {
+                var cdf = Math.min(1, Math.max(0, sorted[index]));
+                statistic = Math.max(statistic, Math.max((index + 1.0) / count - cdf, cdf - (double) index / count));
+            }
+            // the Stephens correction makes the asymptotic distribution hold from about 35 samples
+            var lambda = (Math.sqrt(count) + 0.12 + 0.11 / Math.sqrt(count)) * statistic;
+            var sum = 0.0;
+            for (var term = 1; term <= 100; term++) {
+                sum += (term % 2 == 1 ? 2 : -2) * Math.exp(-2.0 * term * term * lambda * lambda);
+            }
+            return Math.min(1, Math.max(0, sum));
+        }
     }
 
     /// The consent checks of one run, shared by the rows that read it.
@@ -320,38 +368,43 @@ class IceLiteralsTest {
         }
     }
 
-    /// {@return how long the controlling agent may still send on its pair after the last response it received:
-    /// the first send at that time plus exactly 30 seconds is refused, the one a millisecond before is not}
+    /// {@return how long the controlling agent may still send on its pair after the last consent response it
+    /// received (RFC 7675 section 5.1: a valid Binding response from the remote's transport address): the time from
+    /// that response to the first send that is refused}
+    ///
+    /// The agent is probed from 20 seconds after the response on, every 100 ms, and every millisecond from 29.9 to
+    /// 30.1 seconds, so an expiry before 30 seconds shows as the time it happened, not as the first time looked at.
     private static Duration consentLifetime() throws Exception {
         try (var connected = connect()) {
             var clocked = connected.clocked();
             var agent = connected.controlling();
-            var local = connected.pair().local();
-            var remoteIp = connected.pair().remote().address();
+            var local = new InetSocketAddress(InetAddress.ofLiteral(connected.pair().local().address()),
+                    connected.pair().local().port());
+            var remote = new InetSocketAddress(InetAddress.ofLiteral(connected.pair().remote().address()),
+                    connected.pair().remote().port());
             clocked.runUntil(clocked.scheduler.nanos() + Duration.ofSeconds(3).toNanos(), () -> false);
-            var cut = new AtomicBoolean(true);
-            clocked.blocked = datagram -> cut.get() && datagram.from().getAddress().getHostAddress().equals(remoteIp);
-            // the last datagram the controlling agent received from its peer left just before the cut
-            var lastReceived = -1L;
+            var remoteIp = remote.getAddress().getHostAddress();
+            clocked.blocked = datagram -> datagram.from().getAddress().getHostAddress().equals(remoteIp);
+            // the last consent response the controlling agent received, before the cut
+            var lastResponse = -1L;
             for (var datagram : clocked.sent) {
-                if (datagram.from().getAddress().getHostAddress().equals(remoteIp)
-                        && datagram.to().getAddress().getHostAddress().equals(local.address())) {
-                    lastReceived = Math.max(lastReceived, datagram.nanos());
+                if (datagram.isBindingSuccess() && datagram.from().equals(remote) && datagram.to().equals(local)) {
+                    lastResponse = Math.max(lastResponse, datagram.nanos());
                 }
+            }
+            if (lastResponse < 0) {
+                throw new AssertionError("the controlling agent received no Binding response on its pair");
             }
             var payload = ByteBuffer.wrap(new byte[]{(byte) 0x80, 0, 0, 1});
-            var justBefore = lastReceived + Duration.ofSeconds(30).toNanos() - Duration.ofMillis(1).toNanos();
-            clocked.runUntil(justBefore, () -> false);
-            if (!sends(agent, payload)) {
-                return Duration.ofNanos(clocked.scheduler.nanos() - lastReceived);
-            }
-            var step = lastReceived + Duration.ofSeconds(30).toNanos();
-            while (step < lastReceived + Duration.ofSeconds(60).toNanos()) {
+            var step = lastResponse + Duration.ofSeconds(20).toNanos();
+            while (step < lastResponse + Duration.ofSeconds(60).toNanos()) {
                 clocked.runUntil(step, () -> false);
                 if (!sends(agent, payload)) {
-                    return Duration.ofNanos(step - lastReceived);
+                    return Duration.ofNanos(step - lastResponse);
                 }
-                step += Duration.ofMillis(100).toNanos();
+                var since = step - lastResponse;
+                var fine = since >= Duration.ofMillis(29_900).toNanos() && since < Duration.ofMillis(30_100).toNanos();
+                step += (fine ? Duration.ofMillis(1) : Duration.ofMillis(100)).toNanos();
             }
             return Duration.ofSeconds(60);
         }

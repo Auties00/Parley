@@ -107,4 +107,37 @@ class CostHarnessTest {
         assertThrows(IllegalArgumentException.class, () -> new CostCase("bad", HarnessWorkloads.Loop.class,
                 new int[]{10, 30}, java.util.List.of("loop")));
     }
+
+    @Test
+    @DisplayName("counts the JDK work of a quadratic made only of JDK calls, and fails it there alone")
+    void jdkQuadraticFails() throws Exception {
+        var costCase = CostCase.of("front-insert", HarnessWorkloads.FrontInsert.class, 64, "insert");
+        var report = measure(costCase);
+        // insertion i shifts the i elements already in the list (ArrayList is backed by an array)
+        assertEquals(1024L * 1023 / 2, report.figure("insert", 1024, CostCheck.Counter.JDK_WORK));
+        assertDoesNotThrow(() -> CostCheck.judge(report, costCase, "insert", CostCheck.Counter.WORK, 1, 2));
+        var failure = assertThrows(AssertionFailedError.class,
+                () -> CostCheck.judge(report, costCase, "insert", CostCheck.Counter.JDK_WORK, 1, 2));
+        assertTrue(failure.getMessage().contains("Subjects.frontInsert(I)I"), failure.getMessage());
+    }
+
+    @Test
+    @DisplayName("counts no JDK work for appends at the end of a list, and passes them")
+    void jdkLinearPasses() throws Exception {
+        var costCase = CostCase.of("end-insert", HarnessWorkloads.EndInsert.class, 64, "insert");
+        var report = measure(costCase);
+        assertEquals(0, report.figure("insert", 1024, CostCheck.Counter.JDK_WORK));
+        assertDoesNotThrow(() -> CostCheck.judge(report, costCase, "insert", CostCheck.Counter.JDK_WORK, 1, 2));
+    }
+
+    @Test
+    @DisplayName("bounds a hostile step's work by a factor of an ordinary step's at the same size")
+    void ceiling() throws Exception {
+        var costCase = CostCase.of("ceiling", HarnessWorkloads.Ceiling.class, 4, "ordinary", "hostile")
+                .withCeiling("hostile", "ordinary", 10, "a factor of this test");
+        var report = measure(costCase);
+        var ceiling = costCase.ceilings().getFirst();
+        assertDoesNotThrow(() -> CostCheck.judgeCeiling(report, ceiling, 4));
+        assertThrows(AssertionFailedError.class, () -> CostCheck.judgeCeiling(report, ceiling, 16));
+    }
 }

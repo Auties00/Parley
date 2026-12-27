@@ -10,7 +10,8 @@ import java.util.List;
 /// The cost workloads of an RTP session's receive path: one hostile RED packet (RFC 2198) of many redundant blocks,
 /// received after a stream that learned a packet duration of one RTP tick, so each block's place is a sequence number
 /// the stream may look for among the packets it took. The cost of the packet is a function of its bytes: it grows
-/// with its blocks, and does not grow with how far its number lies past the newest packet, or past a dropout.
+/// with its blocks, and does not grow with how far its number lies past the newest packet, or past a dropout. Each run
+/// also receives one ordinary packet first (step `ordinary`), the unit a hostile packet's cost is bounded by.
 public final class RtpCostWorkloads {
     private static final long SSRC = 1111;
     private static final int RED = 63;
@@ -60,13 +61,14 @@ public final class RtpCostWorkloads {
             for (var index = 0; index < ORDINARY; index++) {
                 receiver.receive(plain(sequence++, timestamp++), net.clock.nanos());
             }
+            var ordinary = plain(sequence++, timestamp++);
             var packet = packet(receiver, net.clock.nanos(), sequence, timestamp, size);
             if (packet.remaining() > 1200) {
                 throw new IllegalStateException("the hostile packet is " + packet.remaining() + " bytes");
             }
             var bytes = packet.remaining();
-            return new Run(bytes, List.of(new Step("receive", () -> receiver.receive(packet, net.clock.nanos()))),
-                    session::close);
+            return new Run(bytes, List.of(new Step("ordinary", () -> receiver.receive(ordinary, net.clock.nanos())),
+                    new Step("receive", () -> receiver.receive(packet, net.clock.nanos()))), session::close);
         }
     }
 

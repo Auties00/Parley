@@ -6,6 +6,11 @@
 # - ice.consent.interval.mean 4750..5250 ms: the mean of 100 or more intervals drawn uniformly from [4 s, 6 s] has a
 #   standard deviation of at most 0.058 s, so the bound is 4.3 deviations wide; it comes from the RFC's 5 s and the
 #   sample count, not from a run.
+# - ice.consent.interval.distinct 0.9, lag1 0.5 and uniformity 0.000001: "randomized" read as independent draws from
+#   the uniform distribution on [4 s, 6 s]. Draws of a continuous distribution are all distinct (0.9 leaves room for a
+#   clock that rounds); the lag-1 autocorrelation of 100 or more independent draws has a standard deviation of at most
+#   0.1, so 0.5 is 5 deviations; the Kolmogorov-Smirnov p-value is checked at alpha = 1e-6, so an honest run fails
+#   once in a million. They come from the RFC's interval and the statistics of the sample, not from a run.
 # - Javadoc sources pin a documented API value (the cap of a public or documented constant) by its literal, so a change
 #   of the value needs a change of this table.
 # id	rule	value	unit	source	quote	check
@@ -66,6 +71,8 @@ datachannel.cap.pending-incoming	cap-refuse	256	int	README Threading	up to 256 m
 datachannel.cap.unanswered-refusals	cap-refuse	1024	int	Javadoc datachannel/SctpTransport	public static final int MAX_UNANSWERED_REFUSALS = 1024;	com.github.auties00.parley.datachannel.DataChannelLiteralsTest
 datachannel.cap.unclaimed-streams	cap-refuse	16	int	Javadoc datachannel/SctpTransport	public static final int MAX_UNCLAIMED_STREAMS = 16;	com.github.auties00.parley.datachannel.DataChannelLiteralsTest
 datachannel.cap.unclaimed-messages	cap-refuse	64	int	Javadoc datachannel/SctpTransport	public static final int MAX_UNCLAIMED_MESSAGES = 64;	com.github.auties00.parley.datachannel.DataChannelLiteralsTest
+datachannel.cap.unclaimed-bytes	cap-refuse	1048576	bytes	Javadoc datachannel/SctpTransport	public static final long MAX_UNCLAIMED_BYTES = 1024 * 1024;	com.github.auties00.parley.datachannel.DataChannelLiteralsTest
+datachannel.remote-reset-timeout	at-least	10	s	Javadoc datachannel/SctpTransport	public static final Duration REMOTE_RESET_TIMEOUT = Duration.ofSeconds(10);	com.github.auties00.parley.datachannel.DataChannelLiteralsTest
 stun.magic-cookie	equals	0x2112A442	int	RFC 8489 5	The Magic Cookie field MUST contain the fixed value 0x2112A442 in network byte order.	com.github.auties00.parley.stun.StunLiteralsTest
 stun.header.length	equals	20	bytes	RFC 8489 5	All STUN messages comprise a 20-byte header followed by zero or more attributes.	com.github.auties00.parley.stun.StunLiteralsTest
 stun.transaction-id.length	equals	12	bytes	RFC 8489 5	Transaction ID (96 bits)	com.github.auties00.parley.stun.StunLiteralsTest
@@ -154,6 +161,9 @@ ice.consent.interval.max	at-most	6000	ms	RFC 7675 5.1	Implementations SHOULD set
 ice.consent.interval.mean	within	4750..5250	ms	RFC 7675 5.1	Implementations SHOULD set a default interval of 5 seconds	com.github.auties00.parley.ice.IceLiteralsTest
 ice.consent.interval.spread	at-least	1000	ms	RFC 7675 5.1	To prevent synchronization of consent checks, each interval MUST be randomized from between 0.8 and 1.2 times the basic period.	com.github.auties00.parley.ice.IceLiteralsTest
 ice.consent.samples	at-least	100	int	RFC 7675 5.1	To prevent expiry of consent, a STUN binding request can be sent periodically.	com.github.auties00.parley.ice.IceLiteralsTest
+ice.consent.interval.distinct	at-least	0.9	decimal	RFC 7675 5.1	To prevent synchronization of consent checks, each interval MUST be randomized from between 0.8 and 1.2 times the basic period.	com.github.auties00.parley.ice.IceLiteralsTest
+ice.consent.interval.lag1	at-most	0.5	decimal	RFC 7675 5.1	To prevent synchronization of consent checks, each interval MUST be randomized from between 0.8 and 1.2 times the basic period.	com.github.auties00.parley.ice.IceLiteralsTest
+ice.consent.interval.uniformity	at-least	0.000001	decimal	RFC 7675 5.1	To prevent synchronization of consent checks, each interval MUST be randomized from between 0.8 and 1.2 times the basic period.	com.github.auties00.parley.ice.IceLiteralsTest
 ice.consent.once-only	equals	0	int	RFC 7675 5.1	Each STUN binding request for consent MUST use a new STUN transaction identifier	com.github.auties00.parley.ice.IceLiteralsTest
 ice.consent.expiry	equals	30000	ms	RFC 7675 5.1	Consent expires after 30 seconds. That is, if a valid STUN binding response has not been received from the remote peer's transport address in 30 seconds, the endpoint MUST cease transmission on that 5-tuple.	com.github.auties00.parley.ice.IceLiteralsTest
 ice.ufrag.length	within	4..256	int	RFC 8839 9.1	ufrag = 4*256ice-char	com.github.auties00.parley.ice.IceLiteralsTest
@@ -186,6 +196,7 @@ dtmf.gap.min	equals	30	ms	W3C webrtc 7.2	The user agent clamps it to at least 30
 dtmf.gap.max	equals	6000	ms	W3C webrtc 7.2	The user agent clamps it to at least 30 ms and at most 6000 ms.	com.github.auties00.parley.peer.PeerLiteralsTest
 event.cap.undelivered	cap-drop-oldest	1024	int	README Threading	A stream or listener holds at most 1,024 undelivered events and drops the oldest past that, counted by	com.github.auties00.parley.peer.PeerLiteralsTest
 peer.cap.media-sections	cap-refuse-whole	1024	int	Javadoc peer/RemoteDescriptionValidator	static final int MAX_MEDIA_SECTIONS = 1024;	com.github.auties00.parley.peer.PeerLiteralsTest
+peer.cap.transports	cap-refuse	32	int	Javadoc peer/JsepEngine	static final int MAX_TRANSPORTS = 32;	com.github.auties00.parley.peer.PeerLiteralsTest
 dtls12.content-types	set	20 22 23	int	RFC 5246 6.2.1	change_cipher_spec(20), alert(21), handshake(22), application_data(23), (255)	com.github.auties00.parley.dtls.DtlsLiteralsTest
 dtls12.record-version	set	0xFEFD	int	RFC 6347 4.1	describes DTLS version 1.2, which uses the version { 254, 253 }.	com.github.auties00.parley.dtls.DtlsLiteralsTest
 dtls13.legacy-record-version	set	0xFEFD	int	RFC 9147 4	legacy_record_version: This value MUST be set to {254, 253} for all records other than the initial ClientHello	com.github.auties00.parley.dtls.DtlsLiteralsTest

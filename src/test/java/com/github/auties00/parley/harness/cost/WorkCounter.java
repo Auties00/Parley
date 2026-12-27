@@ -5,8 +5,10 @@ package com.github.auties00.parley.harness.cost;
 /// each tick is attributed to the method it ran in, so a failed check names the methods whose work grew.
 ///
 /// The count depends on the bytecode a run executes and on nothing else: not on the JIT, the clock or the load of the
-/// host. Work done in JDK code (a `List.indexOf`, a stream's own loop) is not counted, only the Parley methods it calls
-/// back, and work handed to another thread is not counted either.
+/// host. Work done in JDK code is counted apart, as [#jdk(int, long)]: the elements, characters or slots that the JDK
+/// methods [JdkWork] lists visit when the library calls them, attributed to the calling method. A JDK loop the library
+/// does not call through one of those (a stream's own loop) counts only the Parley methods it calls back, and work
+/// handed to another thread is not counted either.
 ///
 /// The class is loaded by the [CountingLoader] that loads the instrumented classes, never by the class path loader the
 /// test runs in, so it holds only boot types across that boundary.
@@ -15,6 +17,8 @@ public final class WorkCounter {
     private static volatile Thread measured;
     /// The ticks of each method, by the id [CountingLoader] gave it.
     private static long[] counts = new long[0];
+    /// The JDK work each method's calls caused, by the id [CountingLoader] gave it.
+    private static long[] jdkCounts = new long[0];
 
     private WorkCounter() {
         throw new AssertionError();
@@ -27,12 +31,22 @@ public final class WorkCounter {
         }
     }
 
+    /// Counts `weight` units of JDK work caused by a call of the method `id` when the calling thread is the measured
+    /// one.
+    public static void jdk(int id, long weight) {
+        if (Thread.currentThread() == measured) {
+            jdkCounts[id] += weight;
+        }
+    }
+
     /// Clears the counts of `methods` methods and starts counting the calling thread.
     static void start(int methods) {
         if (counts.length != methods) {
             counts = new long[methods];
+            jdkCounts = new long[methods];
         } else {
             java.util.Arrays.fill(counts, 0);
+            java.util.Arrays.fill(jdkCounts, 0);
         }
         measured = Thread.currentThread();
     }
@@ -41,5 +55,10 @@ public final class WorkCounter {
     static long[] stop() {
         measured = null;
         return counts.clone();
+    }
+
+    /// {@return the JDK work of each method since [#start(int)]; call after [#stop()]}
+    static long[] jdkWork() {
+        return jdkCounts.clone();
     }
 }

@@ -51,6 +51,31 @@ final class HarnessWorkloads {
         }
     }
 
+    /// `size` insertions at the front of a list: quadratic JDK work behind linear Parley work.
+    public static final class FrontInsert implements CostWorkload {
+        @Override
+        public Run prepare(int size) {
+            return new Run(size, List.of(new Step("insert", () -> Subjects.frontInsert(size))));
+        }
+    }
+
+    /// `size` insertions at the end of a list: linear in both counters.
+    public static final class EndInsert implements CostWorkload {
+        @Override
+        public Run prepare(int size) {
+            return new Run(size, List.of(new Step("insert", () -> Subjects.endInsert(size))));
+        }
+    }
+
+    /// A step `hostile` whose work is `size` times that of a step `ordinary`, for the ceiling rule.
+    public static final class Ceiling implements CostWorkload {
+        @Override
+        public Run prepare(int size) {
+            return new Run(size, List.of(new Step("ordinary", () -> Subjects.loop(100)),
+                    new Step("hostile", () -> Subjects.loop(100 * size))));
+        }
+    }
+
     /// A workload that reports a step its case did not plan.
     public static final class OtherStep implements CostWorkload {
         @Override
