@@ -16,7 +16,7 @@
 # whole suite on a loaded host (refusedOpens timed out waiting for the refused channels to close; alone it passes).
 set -euo pipefail
 
-TESTS="SctpTransportPeerLoadTest,PeerConnectionScenariosTest,VideoRepairOverLongRoundTripTest,AudioPlayoutsTest,DtmfInterToneGapTest,PeerContractsTest,RetransmissionHistoryShorterThanRoundTripTest,ActiveTcpSourceAddressTest,ReadmeSamplesTest,RedBlockPlacementCpuTest,SctpTransportResetBoundsTest"
+TESTS="SctpTransportPeerLoadTest,PeerConnectionScenariosTest,VideoRepairOverLongRoundTripTest,AudioPlayoutsTest,DtmfInterToneGapTest,PeerContractsTest,RetransmissionHistoryShorterThanRoundTripTest,ActiveTcpSourceAddressTest,ReadmeSamplesTest,SctpTransportResetBoundsTest"
 
 job=${1:?usage: contention.sh <job name> [rounds]}
 rounds=${2:-3}

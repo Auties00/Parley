@@ -228,14 +228,34 @@ jobs:
         run: bash .github/scripts/install-dependencies.sh
 
       - name: Run the hang tests
-        run: mvn -B -ntp test -Phang -Dparley.hang.iterations=10 -Dparley.forkTimeoutSeconds=2400
+        run: mvn -B -ntp test -Phang -Dparley.hang.iterations=10 -Dparley.forkTimeoutSeconds=2400 2>&1 | tee maven-test.log
+
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "hang-${{ matrix.os }}" --log maven-test.log --out "target/test-outcomes/hang-${{ matrix.os }}.tsv"
 
       - name: Upload the test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: reports-hang-${{ matrix.os }}
-          path: target/surefire-reports/
+          path: |
+            target/surefire-reports/
+            target/test-accounting/
+            maven-test.log
+          retention-days: 14
+
+      - name: Upload the test outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-hang-${{ matrix.os }}
+          path: target/test-outcomes/
+          if-no-files-found: ignore
           retention-days: 14
 
       # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
@@ -680,7 +700,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: always()
-    needs: [test, scalar, chrome, firefox, safari, codecs, contention]
+    needs: [test, scalar, hang, chrome, firefox, safari, codecs, contention]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -698,8 +718,8 @@ jobs:
         run: |
           shopt -s nullglob
           python3 .github/scripts/test-accounting.py cover --approved .github/test-accounting/approved-skips.tsv \
-            --jobs test-ubuntu-latest,test-ubuntu-24.04-arm,test-windows-latest,test-macos-latest,scalar-ubuntu-latest,scalar-ubuntu-24.04-arm,chrome-ubuntu-latest,chrome-windows-latest,firefox,safari,codecs \
-            outcomes/test-*.tsv outcomes/scalar-*.tsv outcomes/chrome-*.tsv outcomes/firefox*.tsv outcomes/safari*.tsv outcomes/codecs*.tsv
+            --jobs test-ubuntu-latest,test-ubuntu-24.04-arm,test-windows-latest,test-macos-latest,scalar-ubuntu-latest,scalar-ubuntu-24.04-arm,hang-ubuntu-latest,hang-windows-latest,hang-macos-latest,chrome-ubuntu-latest,chrome-windows-latest,firefox,safari,codecs \
+            outcomes/test-*.tsv outcomes/scalar-*.tsv outcomes/hang-*.tsv outcomes/chrome-*.tsv outcomes/firefox*.tsv outcomes/safari*.tsv outcomes/codecs*.tsv
 
       - name: Fail the tests no contention round ran
         run: |

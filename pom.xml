@@ -219,7 +219,7 @@
                         those tests run there too. The logging tests read java.util.logging, the allocation tests
                         jdk.management and the README test the compiler, which the module does not.
                     -->
-                    <argLine>@{jacoco.agent.argLine} --add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dsun.net.useExclusiveBind=false ${parley.harness.argLine} ${parley.test.jvmArgs}</argLine>
+                    <argLine>@{jacoco.agent.argLine} --add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dsun.net.useExclusiveBind=false ${parley.test.jvmArgs} ${parley.harness.argLine}</argLine>
                     <!--
                         A fork that hangs outside any test's budget (a class initializer, the JVM's exit) is killed here;
                         the hang watchdog writes its thread dump a minute earlier.
@@ -351,7 +351,7 @@
                                     <goal>test</goal>
                                 </goals>
                                 <configuration>
-                                    <argLine>--add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dparley.test.exclusiveBind=true ${parley.harness.argLine} ${parley.test.jvmArgs}</argLine>
+                                    <argLine>--add-modules jdk.incubator.vector,java.logging,java.management,jdk.management,jdk.compiler --add-reads com.github.auties00.parley=java.logging,java.management,jdk.management,jdk.compiler -Dparley.test.exclusiveBind=true ${parley.test.jvmArgs} ${parley.harness.argLine}</argLine>
                                     <test>IceHardeningTest#secureStun*,SystemNetworkStackTest,IceLifecycleTest</test>
                                     <reportNameSuffix>exclusive-bind</reportNameSuffix>
                                 </configuration>

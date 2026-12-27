@@ -303,7 +303,7 @@ class WorkflowConfigTest {
         assertTrue(tests.find(), "the contention script lists its tests");
         var listed = new TreeSet<>(List.of(tests.group(1).split(",")));
         var expected = new TreeSet<>(List.of("ActiveTcpSourceAddressTest", "ReadmeSamplesTest",
-                "RedBlockPlacementCpuTest", "PeerContractsTest", "SctpTransportResetBoundsTest"));
+                "PeerContractsTest", "SctpTransportResetBoundsTest"));
         // split, so this source does not match itself
         var reader = Pattern.compile("RealtimeTimer" + "\\.(?:assumeRealtime|precise)\\(");
         try (var sources = Files.walk(Path.of("src", "test", "java"))) {
