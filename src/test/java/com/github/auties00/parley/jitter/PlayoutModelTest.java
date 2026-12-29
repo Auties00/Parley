@@ -77,7 +77,7 @@ class PlayoutModelTest {
             CHECK.compares(family, "frames released: decodable complete frames, decode order, once",
                     "VideoFrameAssembler doc, ReferenceFinder doc (VP8)")
                     .compares(family, "payload of each released frame", "RFC 7741")
-                    .compares(family, "NACKed numbers: missing, and every loss below the newest",
+                    .compares(family, "NACKed numbers: missing, and every loss between the oldest and newest received",
                             "VideoFrameAssembler doc, RFC 4585 6.2.1");
         }
         var audio = Stream.of("audio-jitter", "audio-bursts", "audio-limit", "audio-dtx")
