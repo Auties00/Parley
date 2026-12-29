@@ -716,6 +716,10 @@ class SessionComponentsTest {
     private static final class NackModel {
         private final int maxRetries;
         private final java.util.TreeMap<Long, long[]> missing = new java.util.TreeMap<>();
+        /// Packets recovered above the newest media packet, at most the list size above it when recovered (the
+        /// tracker's documented window, a thousand packets for the default policy), which the gap the media stream
+        /// then shows leaves out.
+        private final java.util.TreeSet<Long> recoveredAhead = new java.util.TreeSet<>();
         private long highest = Long.MIN_VALUE;
         private long lowest = Long.MIN_VALUE;
         private boolean keyFrameNeeded;
@@ -727,6 +731,9 @@ class SessionComponentsTest {
         boolean onPacket(long sequence, boolean recovered) {
             var entry = missing.remove(sequence);
             var nacked = entry != null && entry[0] != Long.MIN_VALUE;
+            if (recovered && highest != Long.MIN_VALUE && sequence > highest && sequence - highest <= 1000) {
+                recoveredAhead.add(sequence);
+            }
             if (recovered || highest == Long.MIN_VALUE || sequence <= highest) {
                 if (!recovered && highest == Long.MIN_VALUE) {
                     highest = sequence;
@@ -752,9 +759,12 @@ class SessionComponentsTest {
                 lowest = Long.MIN_VALUE;
             } else {
                 for (var s = highest + 1; s < sequence; s++) {
-                    missing.put(s, new long[]{Long.MIN_VALUE, 0});
+                    if (!recoveredAhead.contains(s)) {
+                        missing.put(s, new long[]{Long.MIN_VALUE, 0});
+                    }
                 }
             }
+            recoveredAhead.headSet(sequence, true).clear();
             highest = sequence;
             clearUpTo(sequence - NackTracker.MAX_PACKET_AGE);
             return nacked;
