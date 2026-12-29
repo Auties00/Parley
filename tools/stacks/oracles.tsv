@@ -1,0 +1,29 @@
+# The WebRTC stacks the stacks tests run as black-box peers (src/test/java/.../stacks), per CI platform;
+# tools/stacks/install.sh installs them and the tests check that each one reports the version pinned here.
+# Columns: platform, tool, version, method, source, pin, provides
+#   method  archive  download <source>, check its sha256 (<pin>), extract it
+#           build    download <source>, check its sha256 (<pin>), build it with the recipe of install.sh
+#           git      fetch commit <pin> of the repository <source>, check that the tag v<version> names it, check out its
+#                    submodules at the commits that commit records, build it with the recipe of install.sh
+#           gomod    a module of tools/stacks/pion/go.mod, which requires <version>; <pin> is its go.sum hash, which
+#                    go verifies with GOFLAGS=-mod=readonly against the checksum database
+#           pip      a package of tools/stacks/aiortc/requirements.txt, which pins <version> with the sha256 of every
+#                    file of that release (written by tools/stacks/aiortc/lock.py); installed with --require-hashes
+#           setup    installed by the workflow's setup action at exactly <version>
+#           apt      the packages of <source> (space separated) from the runner's package manager; their versions are
+#                    whatever the manager holds, and install.sh records them in the job summary
+#   provides  the executable the tests run, as the system property and environment variable that name it
+# Every driver (parley-pion, parley-aiortc, parley-libdatachannel) is built from tools/stacks/<stack>/ against these
+# pins, and reports the version of the library it was built with on its first line, which the tests compare with
+# this table: a stack of another version fails a required run.
+linux-x64	coturn	4.19.2	build	https://codeload.github.com/coturn/coturn/tar.gz/refs/tags/4.19.2	2c80e4dffd0eb410951ba469f5cf8bd9b4a0658afc72d816f5c519c0c988d75c	parley.stacks.coturn,PARLEY_STACKS_COTURN
+linux-x64	go	1.25.14	archive	https://go.dev/dl/go1.25.14.linux-amd64.tar.gz	a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712	-
+linux-x64	pion-webrtc	v4.2.32	gomod	github.com/pion/webrtc/v4	h1:jwrDSCglR7VdjvJgRk0QAWDy06HmMGANbhDoaQoHg6g=	parley.stacks.pion,PARLEY_STACKS_PION
+linux-x64	pion-ice	v4.4.11	gomod	github.com/pion/ice/v4	h1:9OV5dQYnUEgTg44M+umIN3S40IeaGQXGDMXghCMYO3k=	parley.stacks.pion,PARLEY_STACKS_PION
+linux-x64	pion-sctp	v1.12.4	gomod	github.com/pion/sctp	h1:nW47PYvKNtH0/V5O0aDlYtaRjpmuj2MCnsugyLIKRqA=	parley.stacks.pion,PARLEY_STACKS_PION
+linux-x64	pion-datachannel	v1.6.4	gomod	github.com/pion/datachannel	h1:yFynqnFQ2Z+R01+kJmcU6SAMemRst972ZjKJVtb8/4Y=	parley.stacks.pion,PARLEY_STACKS_PION
+linux-x64	pion-dtls	v3.1.16	gomod	github.com/pion/dtls/v3	h1:xZgZsNO24nM3wNGHvmKCt/6J6nwy6KORjFY0YlQGDdA=	parley.stacks.pion,PARLEY_STACKS_PION
+linux-x64	python	3.13.18	setup	actions/setup-python	-	-
+linux-x64	aiortc	1.18.0	pip	aiortc	eefb33d21e05fb6e15de2bee021c68a8be25a425773725af745d4bfd68e7faa3	parley.stacks.aiortc,PARLEY_STACKS_AIORTC
+linux-x64	libdatachannel	0.25.0	git	https://github.com/paullouisageneau/libdatachannel.git	af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc	parley.stacks.libdatachannel,PARLEY_STACKS_LIBDATACHANNEL
+linux-x64	ubuntu	-	apt	build-essential cmake libevent-dev libssl-dev pkg-config	-	-
