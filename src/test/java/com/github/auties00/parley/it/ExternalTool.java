@@ -26,6 +26,8 @@ import static org.junit.jupiter.api.Assertions.fail;
 ///
 /// A program is found through a system property, then an environment variable, then the `PATH`. A test whose program
 /// is missing skips itself, or fails when the run [requires][InteropRequirement#required()] every interop scenario.
+/// FFmpeg must also be the release `.github/interop-tools.tsv` pins: another release is treated as a missing one, so
+/// the expected results never move with an FFmpeg nobody chose.
 enum ExternalTool {
     /// FFmpeg, `parley.test.ffmpeg` or `PARLEY_TEST_FFMPEG`, else `ffmpeg` on the `PATH`.
     FFMPEG("ffmpeg", "parley.test.ffmpeg", "PARLEY_TEST_FFMPEG"),
@@ -41,6 +43,12 @@ enum ExternalTool {
 
     /// The longest one program run may take.
     private static final Duration TIMEOUT = Duration.ofMinutes(3);
+
+    /// The file that pins the release of each program, relative to the project directory.
+    static final Path PINS = Path.of(".github", "interop-tools.tsv");
+
+    /// The first line `ffmpeg -version` printed, by executable.
+    private static final Map<Path, String> VERSION_LINES = new ConcurrentHashMap<>();
 
     private final String name;
     private final String property;
@@ -85,12 +93,72 @@ enum ExternalTool {
         return Optional.empty();
     }
 
-    /// {@return the executable, skipping the test (or failing a required run) when it is missing}
+    /// {@return the executable, skipping the test (or failing a required run) when it is missing or, for FFmpeg, is
+    /// not the pinned release}
     Path require() {
         var executable = locate();
         InteropRequirement.require(executable.isPresent(), name + " is not installed: set " + property + " or "
                 + variable + ", or put it on the PATH");
+        if (this == FFMPEG) {
+            var pinned = pinnedVersion("ffmpeg");
+            var line = versionLine(executable.get());
+            InteropRequirement.require(isRelease(line, pinned), executable.get() + " is not FFmpeg " + pinned
+                    + ", the release " + PINS + " pins: it reports \"" + line + "\"");
+        }
         return executable.orElseThrow();
+    }
+
+    /// {@return the release `.github/interop-tools.tsv` pins for a program}
+    ///
+    /// @param tool the program's name in the file's first column
+    /// @throws AssertionError if the file names no release for the program
+    static String pinnedVersion(String tool) {
+        try {
+            for (var line : Files.readAllLines(PINS, StandardCharsets.UTF_8)) {
+                if (line.isBlank() || line.startsWith("#")) {
+                    continue;
+                }
+                var columns = line.split("\t");
+                if (columns.length >= 2 && columns[0].equals(tool)) {
+                    return columns[1];
+                }
+            }
+        } catch (IOException exception) {
+            throw new AssertionError("cannot read " + PINS, exception);
+        }
+        throw new AssertionError(PINS + " pins no release of " + tool);
+    }
+
+    /// {@return whether the first line of `ffmpeg -version` names exactly that release: `ffmpeg version 8.0.1`
+    /// followed by a space or the end, so `8.0.10` or a development snapshot is another release}
+    ///
+    /// @param versionLine the first line of `ffmpeg -version`
+    /// @param release     the release, such as `8.0.1`
+    static boolean isRelease(String versionLine, String release) {
+        var prefix = "ffmpeg version " + release;
+        return versionLine.equals(prefix) || versionLine.startsWith(prefix + " ");
+    }
+
+    /// {@return the first line `ffmpeg -version` prints for an executable, run once per process, or a description
+    /// of the failure}
+    private static String versionLine(Path executable) {
+        return VERSION_LINES.computeIfAbsent(executable, path -> {
+            try {
+                var process = new ProcessBuilder(path.toString(), "-hide_banner", "-version").redirectErrorStream(true)
+                        .start();
+                var output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                if (!process.waitFor(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
+                    process.destroyForcibly().waitFor();
+                    return "no answer within " + TIMEOUT;
+                }
+                return output.lines().findFirst().orElse("").strip();
+            } catch (IOException exception) {
+                return "could not run: " + exception;
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                return "interrupted";
+            }
+        });
     }
 
     /// Runs the program to completion and fails with its output unless it exits with status zero.
@@ -138,6 +206,13 @@ enum ExternalTool {
     static void requireEncoder(String encoder) throws IOException, InterruptedException {
         var listed = probe("encoders", List.of("-encoders")).contains(" " + encoder + " ");
         InteropRequirement.require(listed, "ffmpeg lacks the " + encoder + " encoder");
+    }
+
+    /// Skips the test (or fails a required run) unless FFmpeg has a decoder.
+    ///
+    /// @param decoder the decoder's FFmpeg name, such as `libvpx`
+    static void requireDecoder(String decoder) throws IOException, InterruptedException {
+        InteropRequirement.require(hasDecoder(decoder), "ffmpeg lacks the " + decoder + " decoder");
     }
 
     /// {@return whether FFmpeg has a decoder of that name}

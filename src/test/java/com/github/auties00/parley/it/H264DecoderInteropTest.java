@@ -23,6 +23,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -37,12 +38,13 @@ import static org.junit.jupiter.api.Assertions.fail;
 ///
 /// FFmpeg's libx264 encodes a constrained baseline stream the way a real-time sender produces one: periodic IDRs, an
 /// IDR forced mid-stream as the answer to a key frame request (a PLI), and a bitrate ramp up then down. Each access
-/// unit goes through Parley's packetizer at the default payload size, so parameter sets travel in STAP-A packets and
-/// large slices in FU-A packets. The packets are reassembled twice: by Parley's receive path (the
-/// [com.github.auties00.parley.jitter.VideoFrameAssembler] over the H.264 depacketizer) and by an RFC 6184
-/// non-interleaved depacketizer written here, independent of Parley's. Both must rebuild every access unit NAL unit
-/// for NAL unit, and both Annex B streams must decode, in OpenH264's `h264dec` and in FFmpeg, to the pictures FFmpeg
-/// decodes from the encoder's own stream.
+/// unit goes through Parley's packetizer at the default payload size. In packetization mode 1 parameter sets travel in
+/// STAP-A packets and large slices in FU-A packets; in mode 0, with slices small enough for one packet each, every
+/// packet must be a single NAL unit packet (RFC 6184 section 6.2). The packets are reassembled twice: by Parley's
+/// receive path (the [com.github.auties00.parley.jitter.VideoFrameAssembler] over the H.264 depacketizer) and by an
+/// RFC 6184 non-interleaved depacketizer written here, independent of Parley's. Both must rebuild every access unit
+/// NAL unit for NAL unit, and both Annex B streams must decode, in OpenH264's `h264dec` and in FFmpeg, to the pictures
+/// FFmpeg decodes from the encoder's own stream.
 ///
 /// The tests run only in the `interop` Maven profile. FFmpeg is `parley.test.ffmpeg` or `PARLEY_TEST_FFMPEG`,
 /// OpenH264's decoder `parley.test.h264dec` or `PARLEY_TEST_H264DEC`, else `ffmpeg` and `h264dec` on the `PATH`; a
@@ -101,16 +103,31 @@ class H264DecoderInteropTest {
     /// @param height        the picture height
     /// @param bitrate       the target bitrate before the ramp, in kbit/s
     /// @param sliceMaxSize  the largest slice x264 writes, in bytes, or zero for one slice per picture
-    record Source(int width, int height, int bitrate, int sliceMaxSize) {
+    /// @param mode          the RFC 6184 packetization mode, `0` or `1`
+    record Source(int width, int height, int bitrate, int sliceMaxSize, int mode) {
+        /// Creates a stream sent in packetization mode 1.
+        Source(int width, int height, int bitrate, int sliceMaxSize) {
+            this(width, height, bitrate, sliceMaxSize, 1);
+        }
+
+        /// {@return the payload format of the stream's packetization mode}
+        H264Format format() {
+            return new H264Format(mode == 1 ? Codec.h264() : Codec.h264().withFormatParameters(Map.of(
+                    "level-asymmetry-allowed", "1", "packetization-mode", "0", "profile-level-id", "42e01f")));
+        }
+
         @Override
         public String toString() {
-            return width + "x" + height + (sliceMaxSize == 0 ? "" : " in slices of " + sliceMaxSize + " bytes");
+            return width + "x" + height + (sliceMaxSize == 0 ? "" : " in slices of " + sliceMaxSize + " bytes")
+                    + " in packetization mode " + mode;
         }
     }
 
     static Stream<Arguments> cases() {
+        // Mode 0 needs every NAL unit within the 1100-byte default payload, so its slices stay at 1000 bytes
         var sources = List.of(new Source(352, 288, 500, 0), new Source(640, 480, 900, 500),
-                new Source(1280, 720, 2000, 0));
+                new Source(1280, 720, 2000, 0), new Source(640, 480, 900, 1000, 0),
+                new Source(1280, 720, 2000, 1000, 0));
         var cases = new ArrayList<Arguments>();
         for (var decoder : Decoder.values()) {
             for (var source : sources) {
@@ -134,7 +151,7 @@ class H264DecoderInteropTest {
                     "OpenH264 and FFmpeg agree on the encoder's stream");
         }
 
-        var packetizer = new H264Format(Codec.h264()).packetizer(PacketizerConfig.defaults());
+        var packetizer = source.format().packetizer(PacketizerConfig.defaults());
         var payloads = new ArrayList<List<PacketizedPayload>>();
         var types = new int[32];
         for (var index = 0; index < FRAMES; index++) {
@@ -149,12 +166,18 @@ class H264DecoderInteropTest {
             }
             payloads.add(framePayloads);
         }
-        assertTrue(types[STAP_A] > 0, "parameter sets travel in STAP-A packets");
-        if (source.sliceMaxSize() == 0) {
-            assertTrue(types[FU_A] > 0, "large slices travel in FU-A packets");
+        if (source.mode() == 0) {
+            var aggregated = IntStream.of(0, 24, 25, 26, 27, 28, 29, 30, 31).map(type -> types[type]).sum();
+            assertEquals(0, aggregated, "packetization mode 0 sends single NAL unit packets only, no STAP, MTAP or"
+                    + " FU (RFC 6184 6.2)");
+        } else {
+            assertTrue(types[STAP_A] > 0, "parameter sets travel in STAP-A packets");
+            if (source.sliceMaxSize() == 0) {
+                assertTrue(types[FU_A] > 0, "large slices travel in FU-A packets");
+            }
         }
 
-        var parleyUnits = receive(payloads, -1);
+        var parleyUnits = receive(new ManualReceivePath(source.format(), true), payloads, -1);
         assertEquals(FRAMES, parleyUnits.size(), "Parley rebuilt every access unit");
         var independentUnits = new ArrayList<List<byte[]>>();
         for (var framePayloads : payloads) {
@@ -256,12 +279,6 @@ class H264DecoderInteropTest {
     /// {@return the RTP timestamp of a frame, starting just before the 32-bit wrap}
     private static long timestamp(int index) {
         return (0xFFFF_F000L + index * FRAME_TICKS) & 0xFFFF_FFFFL;
-    }
-
-    /// {@return the NAL units of each access unit Parley's receive path rebuilds from the payloads}
-    private static List<List<byte[]>> receive(List<List<PacketizedPayload>> payloads, int lostFrame)
-            throws RtpFormatException {
-        return receive(new ManualReceivePath(new H264Format(Codec.h264()), true), payloads, lostFrame);
     }
 
     /// {@return the NAL units of each access unit a receive path rebuilds from the payloads}

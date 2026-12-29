@@ -31,6 +31,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
@@ -43,21 +44,23 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/// Checks the VP8 (RFC 7741), VP9 (RFC 9628), AV1 and H.264 (RFC 6184) RTP payload formats against FFmpeg as an
-/// independent implementation, both ways, over UDP on the loopback interface.
+/// Checks the VP8 (RFC 7741), VP9 (RFC 9628), AV1 and H.264 (RFC 6184, packetization modes 0 and 1) RTP payload formats
+/// against FFmpeg as an independent implementation, both ways, over UDP on the loopback interface.
 ///
 /// FFmpeg to Parley: FFmpeg encodes its `testsrc2` pattern once and writes the same packets to a file and to its RTP
 /// muxer through the `tee` muxer. Parley's receive path (the [com.github.auties00.parley.jitter.VideoFrameAssembler]
 /// over the format's depacketizer) must rebuild every frame from the datagrams, VP8 and VP9 byte for byte, AV1 OBU for
 /// OBU, H.264 NAL unit for NAL unit, and the rebuilt stream must decode, in FFmpeg's default decoder and in a second
 /// one when FFmpeg has another implementation of the codec (checked to differ from the default one; without one the
-/// cross-check is skipped, not the case), to the pictures FFmpeg decodes from the file. Parley to FFmpeg: Parley's
-/// packetizer sends the file's frames to
-/// FFmpeg's RTP demuxer, described by an SDP file, which must decode them to the same pictures.
+/// case skips, or fails a required run), to the pictures FFmpeg decodes from the file. Parley to FFmpeg: Parley's
+/// packetizer sends the file's frames to FFmpeg's RTP demuxer, described by an SDP file, which must decode them to the
+/// same pictures. In H.264 packetization mode 0 both sides must send single NAL unit packets only (RFC 6184 section
+/// 6.2).
 ///
 /// The tests run only in the `interop` Maven profile. FFmpeg is `parley.test.ffmpeg` or `PARLEY_TEST_FFMPEG`, else
 /// `ffmpeg` on the `PATH`; a case skips when FFmpeg is missing or lacks the encoder or the payload format (AV1 needs
-/// FFmpeg 8.0 or later), unless `parley.interop.required` is set.
+/// FFmpeg 8.0 or later) or is not the release `.github/interop-tools.tsv` pins, unless `parley.interop.required` is
+/// set.
 @Tag("interop")
 @DisplayName("video RTP payload formats against FFmpeg")
 class VideoRtpFfmpegInteropTest {
@@ -86,12 +89,16 @@ class VideoRtpFfmpegInteropTest {
     /// @param fourcc           the IVF four-character code, or `null` for an H.264 Annex B file
     /// @param codec    the codec's FFmpeg name
     /// @param decoders the software decoders of the codec FFmpeg may have, each an implementation of its own, in the
-    ///                 order a second decoder is taken from; empty for none
+    ///                 order a second decoder is taken from; empty for none (H.264's second decoder, OpenH264, is
+    ///                 checked by [H264DecoderInteropTest])
     enum Format {
         VP8("VP8", null, "VP80", "vp8", List.of("libvpx", "vp8")),
         VP9("VP9", null, "VP90", "vp9", List.of("libvpx-vp9", "vp9")),
         AV1("AV1", null, "AV01", "av1", List.of("libaom-av1", "libdav1d")),
-        H264("H264", "packetization-mode=1", null, "h264", List.of());
+        H264("H264", "packetization-mode=1", null, "h264", List.of()),
+
+        /// H.264 in packetization mode 0, single NAL unit packets only.
+        H264_SINGLE_NAL("H264", "packetization-mode=0", null, "h264", List.of());
 
         private final String sdpName;
         private final String fmtp;
@@ -114,7 +121,19 @@ class VideoRtpFfmpegInteropTest {
                 case VP9 -> Codec.vp9();
                 case AV1 -> Codec.av1();
                 case H264 -> Codec.h264();
+                case H264_SINGLE_NAL -> Codec.h264().withFormatParameters(Map.of("level-asymmetry-allowed", "1",
+                        "packetization-mode", "0", "profile-level-id", "42e01f"));
             });
+        }
+
+        /// {@return whether the stream is H.264, in either packetization mode}
+        boolean h264() {
+            return this == H264 || this == H264_SINGLE_NAL;
+        }
+
+        /// {@return the options of FFmpeg's RTP muxer for the format, after `f=rtp`}
+        String muxerOptions() {
+            return this == H264_SINGLE_NAL ? ":rtpflags=h264_mode0" : "";
         }
 
         /// {@return the FFmpeg muxer of the file the stream is written to}
@@ -128,7 +147,7 @@ class VideoRtpFfmpegInteropTest {
                 case VP8 -> VideoBitstreams.vp8KeyFrame(frame);
                 case VP9 -> VideoBitstreams.vp9KeyFrame(frame);
                 case AV1 -> VideoBitstreams.av1KeyFrame(frame);
-                case H264 -> VideoBitstreams.h264KeyFrame(VideoBitstreams.nalUnits(frame));
+                case H264, H264_SINGLE_NAL -> VideoBitstreams.h264KeyFrame(VideoBitstreams.nalUnits(frame));
             };
         }
     }
@@ -198,7 +217,14 @@ class VideoRtpFfmpegInteropTest {
                         "-profile:v baseline -preset veryfast -tune zerolatency -b:v 400k -g 30 -threads 1"),
                 new Source(Format.H264, 640, 360, "libx264 sliced constrained baseline", "libx264",
                         "-profile:v baseline -preset veryfast -tune zerolatency -b:v 900k -g 30 -threads 1"
-                                + " -x264-params slice-max-size=400"))
+                                + " -x264-params slice-max-size=400"),
+                // Mode 0 sends every NAL unit in a packet of its own, so x264 keeps each slice within the payload
+                new Source(Format.H264_SINGLE_NAL, 640, 360, "libx264 single NAL unit packets", "libx264",
+                        "-profile:v baseline -preset veryfast -tune zerolatency -b:v 900k -g 30 -threads 1"
+                                + " -x264-params slice-max-size=1000"),
+                new Source(Format.H264_SINGLE_NAL, 1280, 720, "libx264 single NAL unit packets", "libx264",
+                        "-profile:v baseline -preset veryfast -tune zerolatency -b:v 2500k -g 30 -threads 1"
+                                + " -x264-params slice-max-size=1100"))
                 .map(Arguments::of);
     }
 
@@ -207,14 +233,18 @@ class VideoRtpFfmpegInteropTest {
     @DisplayName("rebuilds FFmpeg's RTP stream exactly, and the rebuilt stream decodes to FFmpeg's pictures")
     void ffmpegToParley(Source source) throws Exception {
         requireSupport(source);
+        var alternate = independentDecoder(source.format());
+        InteropRequirement.require(alternate.isPresent() || source.format().decoders.isEmpty(), "ffmpeg has no "
+                + source.format().codec + " decoder besides its default one to cross-check the rebuilt stream with");
         var file = directory.resolve("source." + source.format().fileMuxer());
         var log = directory.resolve("encode.log");
         List<byte[]> datagrams;
         try (var ports = PortPair.open()) {
             var arguments = encodeArguments(source);
             arguments.addAll(List.of("-f", "tee", "[f=" + source.format().fileMuxer() + "]"
-                    + file.toString().replace('\\', '/') + "|[f=rtp:strict=experimental]rtp://127.0.0.1:"
-                    + ports.rtp().getLocalPort() + "?pkt_size=" + PACKET_SIZE));
+                    + file.toString().replace('\\', '/') + "|[f=rtp:strict=experimental"
+                    + source.format().muxerOptions() + "]rtp://127.0.0.1:" + ports.rtp().getLocalPort()
+                    + "?pkt_size=" + PACKET_SIZE));
             var process = ExternalTool.FFMPEG.start(arguments, log);
             datagrams = receive(ports, process);
             ExternalTool.FFMPEG.finish(process, log);
@@ -229,6 +259,9 @@ class VideoRtpFfmpegInteropTest {
             var datagram = datagrams.get(index);
             assertTrue(datagram.length <= PACKET_SIZE, "datagram of " + datagram.length + " bytes");
             var packet = RtpPacket.parseOwned(datagram);
+            if (source.format() == Format.H264_SINGLE_NAL) {
+                assertSingleNalUnitPacket(packet.payload(), "FFmpeg's packet " + index);
+            }
             if (index > 0) {
                 assertEquals((packets.getLast().sequence() + 1) & 0xFFFF, packet.sequence(),
                         "no datagram lost or reordered on the loopback interface");
@@ -259,14 +292,10 @@ class VideoRtpFfmpegInteropTest {
         writeFrames(source, rebuiltFile, rebuilt.stream().map(EncodedFrame::toByteArray).toList());
         assertEquals(reference, ExternalTool.ffmpegDecode(rebuiltFile, fileFormat(source), null, source.width(),
                 source.height()), "FFmpeg's default decoder decodes the rebuilt stream to the file's pictures");
-        var alternate = independentDecoder(source.format());
         if (alternate.isPresent()) {
             assertEquals(reference, ExternalTool.ffmpegDecode(rebuiltFile, fileFormat(source), alternate.get(),
                     source.width(), source.height()), alternate.get()
                     + " decodes the rebuilt stream to the file's pictures");
-        } else if (!source.format().decoders.isEmpty()) {
-            System.out.printf("ffmpeg -> parley %s: no second %s decoder besides the default one, "
-                    + "cross-check skipped%n", source, source.format().codec);
         }
         System.out.printf("ffmpeg -> parley %s: %d frames in %d datagrams (largest %d bytes) rebuilt and decoded%n",
                 source, rebuilt.size(), datagrams.size(),
@@ -292,7 +321,8 @@ class VideoRtpFfmpegInteropTest {
         for (var attempt = 0; attempt < 3 && received == null; attempt++) {
             received = sendToFfmpeg(source, packets, frames.size(), attempt);
         }
-        assertNotNull(received, () -> "FFmpeg never received the stream: " + lastLog());
+        assertNotNull(received, () -> "FFmpeg never received the whole stream in 3 attempts (it could not bind its"
+                + " port, or its socket dropped datagrams on the loopback interface): " + lastLog());
         var log = lastLog();
         assertEquals(reference, received, () -> "FFmpeg decodes Parley's packets to the original stream's pictures: "
                 + log);
@@ -302,7 +332,7 @@ class VideoRtpFfmpegInteropTest {
 
     /// {@return a decoder of the format's codec FFmpeg has that is not the one it picks by default, so it checks the
     /// rebuilt stream with an implementation of its own, or empty when FFmpeg has no such decoder}
-    private static java.util.Optional<String> independentDecoder(Format format)
+    static java.util.Optional<String> independentDecoder(Format format)
             throws IOException, InterruptedException {
         var standard = ExternalTool.defaultDecoder(format.codec).orElse(null);
         for (var decoder : format.decoders) {
@@ -314,7 +344,7 @@ class VideoRtpFfmpegInteropTest {
     }
 
     /// Skips the case unless FFmpeg has the encoder and the payload format.
-    private static void requireSupport(Source source) throws IOException, InterruptedException {
+    static void requireSupport(Source source) throws IOException, InterruptedException {
         ExternalTool.FFMPEG.require();
         ExternalTool.requireEncoder(source.encoder());
         ExternalTool.requireRtpPayloadFormat(source.encoder());
@@ -339,14 +369,19 @@ class VideoRtpFfmpegInteropTest {
     }
 
     /// {@return the input format FFmpeg must be told for a source's file, `null` when it probes it}
-    private static String fileFormat(Source source) {
-        return source.format() == Format.H264 ? "h264" : null;
+    static String fileFormat(Source source) {
+        return source.format().h264() ? "h264" : null;
     }
 
     /// {@return the frames of a source's file}
     private static List<SourceFrame> readSource(Source source, Path file) throws IOException {
+        return readSource(source, file, FRAMES);
+    }
+
+    /// {@return the frames of a source's file, which must hold `count` frames and start at a key frame}
+    static List<SourceFrame> readSource(Source source, Path file, int count) throws IOException {
         var frames = new ArrayList<SourceFrame>();
-        if (source.format() == Format.H264) {
+        if (source.format().h264()) {
             var units = VideoBitstreams.accessUnits(Files.readAllBytes(file));
             for (var index = 0; index < units.size(); index++) {
                 frames.add(new SourceFrame(VideoBitstreams.annexB(units.get(index)), index,
@@ -357,7 +392,7 @@ class VideoRtpFfmpegInteropTest {
                 frames.add(new SourceFrame(frame.data(), frame.pts(), source.format().keyFrame(frame.data())));
             }
         }
-        assertEquals(FRAMES, frames.size(), "FFmpeg wrote every frame");
+        assertEquals(count, frames.size(), "FFmpeg wrote every frame");
         assertTrue(frames.getFirst().keyFrame(), "the file starts at a key frame");
         switch (source.feature()) {
             case NONE -> {
@@ -371,8 +406,8 @@ class VideoRtpFfmpegInteropTest {
     }
 
     /// Writes rebuilt frames to a file FFmpeg reads: an IVF file, or an Annex B stream for H.264.
-    private static void writeFrames(Source source, Path file, List<byte[]> frames) throws IOException {
-        if (source.format() == Format.H264) {
+    static void writeFrames(Source source, Path file, List<byte[]> frames) throws IOException {
+        if (source.format().h264()) {
             try (var out = Files.newOutputStream(file)) {
                 for (var frame : frames) {
                     out.write(frame);
@@ -386,7 +421,7 @@ class VideoRtpFfmpegInteropTest {
     /// Checks that a rebuilt frame carries what the encoder wrote: VP8 and VP9 frames byte for byte, AV1 temporal
     /// units OBU for OBU (the RTP format drops the temporal delimiter and may write an OBU without its size field),
     /// H.264 access units NAL unit for NAL unit (the start codes may differ).
-    private static void assertFrameEquals(Format format, byte[] expected, byte[] actual, int index) {
+    static void assertFrameEquals(Format format, byte[] expected, byte[] actual, int index) {
         switch (format) {
             case VP8, VP9 -> assertArrayEquals(expected, actual, format + " frame " + index);
             case AV1 -> {
@@ -400,7 +435,7 @@ class VideoRtpFfmpegInteropTest {
                 assertEquals(VideoBitstreams.OBU_TEMPORAL_DELIMITER, VideoBitstreams.obus(actual).getFirst().type(),
                         "a rebuilt temporal unit starts with a temporal delimiter");
             }
-            case H264 -> {
+            case H264, H264_SINGLE_NAL -> {
                 var expectedNals = VideoBitstreams.nalUnits(expected);
                 var actualNals = VideoBitstreams.nalUnits(actual);
                 assertEquals(expectedNals.size(), actualNals.size(), "H.264 access unit " + index + " NAL count");
@@ -428,6 +463,9 @@ class VideoRtpFfmpegInteropTest {
             }
             var payloads = packetizer.packetize(encoded);
             for (var payload : payloads) {
+                if (format == Format.H264_SINGLE_NAL) {
+                    assertSingleNalUnitPacket(payload.payload(), "Parley's packet of frame " + frame.pts());
+                }
                 packets.add(ManualReceivePath.write(payload, PAYLOAD_TYPE, sequence++, timestamp, SSRC));
             }
             assertTrue(payloads.getLast().marker(), "the last packet of a frame carries the marker bit");
@@ -436,6 +474,17 @@ class VideoRtpFfmpegInteropTest {
             assertTrue(packet.length <= PACKET_SIZE, "packet of " + packet.length + " bytes");
         }
         return packets;
+    }
+
+    /// Checks that an H.264 payload is a single NAL unit packet, the only kind packetization mode 0 allows: a NAL unit
+    /// type of 1 to 23, not a STAP, MTAP or FU (RFC 6184 sections 5.2 and 6.2).
+    ///
+    /// @spec https://www.rfc-editor.org/rfc/rfc6184.html#section-6.2 RFC 6184 section 6.2: Single NAL Unit Mode
+    static void assertSingleNalUnitPacket(ByteBuffer payload, String what) {
+        assertTrue(payload.hasRemaining(), what + " is empty");
+        var type = payload.get(payload.position()) & 0x1F;
+        assertTrue(type >= 1 && type <= 23, what + " has NAL unit type " + type
+                + ", which packetization mode 0 does not allow");
     }
 
     /// {@return the descriptor of a single-layer VP9 frame in non-flexible mode, with a picture id the packetizer
@@ -452,7 +501,12 @@ class VideoRtpFfmpegInteropTest {
     }
 
     /// Starts FFmpeg on an SDP description, waits until it listens, sends the packets and an RTCP BYE, and returns
-    /// the MD5s of the pictures it decoded, or `null` when FFmpeg could not bind the port.
+    /// the MD5s of the pictures it decoded, or `null` when FFmpeg could not bind the port or its socket dropped
+    /// datagrams.
+    ///
+    /// A datagram the loopback interface drops when FFmpeg's receive buffer is full is no fault of Parley's packets;
+    /// FFmpeg's RTP demuxer reports the sequence gap it leaves (`RTP: missed N packets`), and the stream is sent again,
+    /// so a gap never reaches the comparison of the pictures.
     private List<String> sendToFfmpeg(Source source, List<byte[]> packets, int frames, int attempt)
             throws IOException, InterruptedException {
         var port = freePortPair();
@@ -467,8 +521,10 @@ class VideoRtpFfmpegInteropTest {
         Files.writeString(sdp, String.join("\r\n", lines), StandardCharsets.US_ASCII);
         var raw = directory.resolve("received-" + attempt + ".yuv");
         var log = directory.resolve("decode-" + attempt + ".log");
-        var process = ExternalTool.FFMPEG.start(List.of("-protocol_whitelist", "file,rtp,udp", "-i", sdp.toString(),
-                "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p", raw.toString()), log);
+        // 16 MiB of receive buffer, which the system may cap, holds a burst of the largest stream
+        var process = ExternalTool.FFMPEG.start(List.of("-protocol_whitelist", "file,rtp,udp", "-buffer_size",
+                "16777216", "-i", sdp.toString(), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+                raw.toString()), log);
         try (var sender = new DatagramSocket(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))) {
             var destination = new InetSocketAddress(InetAddress.getLoopbackAddress(), port);
             var rtcp = new InetSocketAddress(InetAddress.getLoopbackAddress(), port + 1);
@@ -516,7 +572,12 @@ class VideoRtpFfmpegInteropTest {
                 process.waitFor(200, TimeUnit.MILLISECONDS);
             }
         }
-        ExternalTool.FFMPEG.finish(process, log);
+        var output = ExternalTool.FFMPEG.finish(process, log);
+        if (output.contains("RTP: missed ")) {
+            System.out.printf("parley -> ffmpeg %s: attempt %d lost datagrams on the loopback interface, sent again:"
+                    + " %s%n", source, attempt + 1, output.strip());
+            return null;
+        }
         return ExternalTool.pictureHashes(raw, source.width(), source.height());
     }
 
@@ -536,7 +597,7 @@ class VideoRtpFfmpegInteropTest {
     ///
     /// @param rtp  the RTP socket
     /// @param rtcp the RTCP socket
-    private record PortPair(DatagramSocket rtp, DatagramSocket rtcp) implements AutoCloseable {
+    record PortPair(DatagramSocket rtp, DatagramSocket rtcp) implements AutoCloseable {
         static PortPair open() throws SocketException {
             for (var attempt = 0; attempt < 50; attempt++) {
                 var rtp = new DatagramSocket(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
@@ -561,7 +622,7 @@ class VideoRtpFfmpegInteropTest {
     }
 
     /// {@return the datagrams FFmpeg sends to the RTP port, until it exits and the socket stays quiet}
-    private static List<byte[]> receive(PortPair ports, Process process) throws IOException {
+    static List<byte[]> receive(PortPair ports, Process process) throws IOException {
         var datagrams = new ArrayList<byte[]>();
         var buffer = new byte[65_536];
         while (true) {

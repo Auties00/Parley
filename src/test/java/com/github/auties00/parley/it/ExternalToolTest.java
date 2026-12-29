@@ -10,8 +10,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /// The reading of `ffmpeg -decoders`, which the codec interop tests use to tell FFmpeg's default decoder of a codec
-/// from a second, independent one, on listings of FFmpeg builds with and without the external AV1 decoders.
-@DisplayName("ExternalTool's FFmpeg decoder listing")
+/// from a second, independent one, on listings of FFmpeg builds with and without the external AV1 decoders, and the
+/// release pin an FFmpeg must match.
+@DisplayName("ExternalTool's FFmpeg decoder listing and release pin")
 class ExternalToolTest {
     /// The header and part of the table of an FFmpeg build with dav1d and libaom.
     private static final String FULL = """
@@ -65,5 +66,27 @@ class ExternalToolTest {
         assertTrue(ExternalTool.decoders(AOM_ONLY).get("vvc_x").experimental());
         assertFalse(ExternalTool.decoders(AOM_ONLY).containsKey("libdav1d"),
                 "a build without dav1d lists no dav1d decoder for the cross-check to pick");
+    }
+
+    @Test
+    @DisplayName("accepts only the pinned release in the first line of ffmpeg -version")
+    void release() {
+        assertTrue(ExternalTool.isRelease("ffmpeg version 8.0.1 Copyright (c) 2000-2025 the FFmpeg developers",
+                "8.0.1"));
+        assertTrue(ExternalTool.isRelease("ffmpeg version 8.0.1", "8.0.1"));
+        assertFalse(ExternalTool.isRelease("ffmpeg version 8.0.10 Copyright (c) 2000-2026 the FFmpeg developers",
+                "8.0.1"), "a later release sharing the prefix");
+        assertFalse(ExternalTool.isRelease("ffmpeg version N-121951-g4d5e3f1a2b-20251201 Copyright (c) 2000-2025",
+                "8.0.1"), "a development snapshot");
+        assertFalse(ExternalTool.isRelease("ffmpeg version 8.0 Copyright (c) 2000-2025 the FFmpeg developers",
+                "8.0.1"), "an earlier release");
+        assertFalse(ExternalTool.isRelease("", "8.0.1"), "a program that printed nothing");
+    }
+
+    @Test
+    @DisplayName("reads a release for FFmpeg and for OpenH264 from the pin file")
+    void pins() {
+        assertTrue(ExternalTool.pinnedVersion("ffmpeg").matches("\\d+\\.\\d+(\\.\\d+)?"));
+        assertTrue(ExternalTool.pinnedVersion("openh264").matches("\\d+\\.\\d+\\.\\d+"));
     }
 }
