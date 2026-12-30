@@ -92,6 +92,10 @@ class IceUriReadingTest {
         if (host.startsWith("[") && host.endsWith("]")) {
             host = host.substring(1, host.length() - 1);
         }
+        if (host.isEmpty()) {
+            // RFC 3986 lets a reg-name be empty, but RFC 7064 and RFC 7065 section 3.2 call <host> required
+            return Map.of("refused", "RFC 7064/7065 section 3.2: the required <host> part");
+        }
         reading.put("host", canonicalHost(host));
         // RFC 3986 section 3.2.3: an empty port is no port
         var port = tree.find("port").map(AbnfNode::text).filter(text -> !text.isEmpty());
