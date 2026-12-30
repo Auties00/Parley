@@ -7,7 +7,7 @@ built on LLVM's libFuzzer. A fuzz target is a JUnit `@FuzzTest` method taking a 
 instruments the `com.github.auties00.parley` classes and mutates inputs toward new coverage.
 
 These are the raw parser targets, the first layer of the fuzzing. The structured fuzzing of scenarios (the network,
-the clock and a sequence of API calls) is the second and comes with the trace harness.
+the clock and a sequence of API calls) is the second, on the trace harness (below).
 
 ## The contract
 
@@ -58,6 +58,9 @@ the reason (`-Dparley.fuzz.strict=true` makes them fail), and the fuzzing run of
 | `IceFuzzTargets.candidate` | `IceCandidate.parse` | the component range of RFC 8445 section 5.1.2.1 |
 | `DcepFuzzTargets.message` | `DcepMessage.parse` | the header fields and the UTF-8 label and protocol of RFC 8832 section 5.1 |
 | `MdnsFuzzTargets.message` | `MdnsMessage.decode` | `OPCODE` and `RCODE` zero (RFC 6762 sections 18.3 and 18.11), header counts |
+| `IceTcpFuzzTargets.tcpFrames` | the reader of an established ICE-TCP connection, the stream read in sizes the input chooses | every complete frame of an independent RFC 4571 section 2 reading reaches the receiver once, whole and in order, a trailing incomplete one never |
+| `IceTcpFuzzTargets.tcpMux` | the first-frame reader of the shared ICE-TCP listening socket | a connection is handed to the agent, every byte readable in order, exactly when an independent reading (RFC 4571, RFC 8489 sections 5 and 14.3, the mux's documented 2048-byte limit) finds a binding request for its fragment; every other connection is closed |
+| `TraceFuzzTargets.icePair` | two ICE agents over the trace harness's network (structured) | the rules of `IcePairSubject`: a clean path connects (RFC 8445 6.1.4), data arrives intact, closed agents send nothing |
 | `SFrameFuzzTargets.decrypt`, `header` | `SFrameContext.decrypt`, the RFC 9605 header codec | the RFC 9605 Appendix C.3 ciphertexts decrypt to its plaintext; a frame decrypts once; the header of section 4.3 read independently |
 
 A DTLS handshake message target does not replace the message outright. It runs a whole handshake between a Parley
@@ -85,6 +88,30 @@ mvn test -Dtest=FuzzSeedWriter -Dparley.fuzz.writeSeeds=true -Dsurefire.failIfNo
 
 Every input of several packets separates them by the marker `FUZZ-PKT`, which `fuzz.py` gives libFuzzer as a
 dictionary word, so that a mutation of one packet leaves the others intact.
+
+## Structured fuzzing: the trace harness
+
+A structured target mutates the description of a scenario rather than bytes of a format
+(`test/.../harness/trace`): the seed of its randomness, how its links deliver (on the scheduler's thread, inside the
+send, or on threads of their own), what each direction of the network does (loss, duplication, reordering, delay and
+jitter, in thousandths and milliseconds) and up to 64 steps, each an operation of the subject, its argument and a move
+of the virtual clock. Any bytes are a scenario, each byte one choice (`Scenario`). Each input runs as a trace
+(`TraceRunner`): Parley's components on a `DeterministicScheduler`, over a `TraceDatagramPair` or a `TraceNetwork`
+(`MemoryNetworkStack` with the links' decisions), with Parley's random draws seeded from the scenario (`TraceRandom`,
+which needs `-Djdk.attach.allowAttachSelf=true`, as `fuzz.py` passes). A broken rule of the subject, a hang past the
+budget, a deadlock or a receiver that throws is a finding.
+
+Every build also runs 50 random scenarios of each subject (`TraceCampaign`), seeded from `parley.fuzz.seed` and scaled
+by `parley.fuzz.scale` like the other fuzz tests. A failing scenario is shrunk to the plainest that fails the same check
+(`TraceShrinker`) and written as a trace file under `target/trace/<subject>/`, whose comments name the failure and the
+command that replays it:
+
+```
+mvn test -Dtest=TraceReplayTest -Dparley.trace.replay=target/trace/ice-pair/<check>-<hash>.trace
+```
+
+Copied to `src/test/resources/trace-regressions/<subject>/`, a trace file is replayed by every build (`TraceReplayTest`),
+and the text of a trace file is also an input of the subject's fuzz target.
 
 ## Replays in every build
 

@@ -69,10 +69,19 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python3 .github/scripts/test-accounting.test.py
 
+      # The wire tap's dissector, at the version tools/testdata/oracles.tsv pins for linux; the Ubuntu jobs then
+      # require it, so a missing or other tshark fails the wire tests there instead of skipping them
+      - name: Install the pinned tshark
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark=4.2.2-1.1build3
+          tshark --version | head -1
+
       # The tests of real-time pacing skip themselves on a host whose short sleeps overshoot (the macOS runners)
       # On Ubuntu the coverage profile also measures the suite with JaCoCo and fails below the pom's floors
       - name: Test
-        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dparley.forkTimeoutSeconds=4200 -Dparley.fuzz.strict=true 2>&1 | tee maven-test.log
+        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dparley.forkTimeoutSeconds=4200 -Dparley.fuzz.strict=true -Dparley.wire.required=${{ startsWith(matrix.os, 'ubuntu') }} 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary

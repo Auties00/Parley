@@ -32,9 +32,11 @@ class FuzzRegressionTest {
             "com.github.auties00.parley.payload.PayloadFuzzTargets",
             "com.github.auties00.parley.sdp.SdpFuzzTargets",
             "com.github.auties00.parley.ice.IceFuzzTargets",
+            "com.github.auties00.parley.ice.IceTcpFuzzTargets",
             "com.github.auties00.parley.datachannel.DcepFuzzTargets",
             "com.github.auties00.parley.mdns.MdnsFuzzTargets",
-            "com.github.auties00.parley.sframe.SFrameFuzzTargets");
+            "com.github.auties00.parley.sframe.SFrameFuzzTargets",
+            "com.github.auties00.parley.harness.trace.TraceFuzzTargets");
 
     /// A `@FuzzTest` method, as Jazzer's annotation marks it.
     private static final java.util.regex.Pattern FUZZ_TEST = java.util.regex.Pattern.compile("@FuzzTest\\s*\\n\\s*void ");

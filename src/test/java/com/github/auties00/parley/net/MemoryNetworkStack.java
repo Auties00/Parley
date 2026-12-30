@@ -179,6 +179,78 @@ public final class MemoryNetworkStack implements NetworkStack {
         /// The NATs by public address.
         private final Map<InetAddress, Nat> nats = new ConcurrentHashMap<>();
 
+        /// The decision of each datagram's transit, or `null` to route every one at once.
+        private volatile Transit transit;
+
+        /// The datagrams queued at an endpoint or being processed by its reader: added when a datagram reaches an
+        /// inbox, and released when the reader asks for the next one, or the endpoint closes.
+        private final AtomicInteger unsettled = new AtomicInteger();
+
+        /// Decides the transit of each datagram sent: whether it travels, when, and how many times.
+        @FunctionalInterface
+        public interface Transit {
+            /// Decides the transit of one datagram, after it was recorded and the drop filter let it through.
+            ///
+            /// @param sent  the datagram
+            /// @param route routes the datagram onward (through the sender's NAT, then to its destination) each time
+            ///              it runs, on the thread that runs it; running it never, once or twice loses, delivers or
+            ///              duplicates the datagram
+            void transit(Sent sent, Runnable route);
+        }
+
+        /// Hands every datagram sent from now on to `transit`, which routes it when and as often as it decides; `null`
+        /// routes each at once again. The [#latency(Consumer)] and [#delay(Duration)] of the network do not apply
+        /// while a transit is set.
+        ///
+        /// @param transit the decision of each datagram's transit, or `null`
+        public void transit(Transit transit) {
+            this.transit = transit;
+        }
+
+        /// {@return the datagrams queued at an endpoint or being processed by the endpoint's reader}
+        ///
+        /// A datagram counts from the moment it reaches an endpoint's inbox until the endpoint's reader asks for the
+        /// next datagram, so `0` means every datagram routed so far was read and its reader came back for more.
+        public int unsettled() {
+            return unsettled.get();
+        }
+
+        /// Waits until [#unsettled()] is `0`, in real time.
+        ///
+        /// @param timeout the longest wait
+        /// @return whether every routed datagram was processed in time
+        /// @throws InterruptedException if the wait is interrupted
+        public boolean awaitSettled(Duration timeout) throws InterruptedException {
+            var deadline = System.nanoTime() + timeout.toNanos();
+            synchronized (unsettled) {
+                while (unsettled.get() > 0) {
+                    var left = deadline - System.nanoTime();
+                    if (left <= 0) {
+                        return false;
+                    }
+                    unsettled.wait(Math.max(1, left / 1_000_000));
+                }
+            }
+            return true;
+        }
+
+        /// Counts a datagram that reached an inbox.
+        private void arrived() {
+            unsettled.incrementAndGet();
+        }
+
+        /// Releases datagrams that were processed or will never be.
+        private void settled(int count) {
+            if (count <= 0) {
+                return;
+            }
+            synchronized (unsettled) {
+                if (unsettled.addAndGet(-count) <= 0) {
+                    unsettled.notifyAll();
+                }
+            }
+        }
+
         /// Creates a NAT with a public address on this network.
         ///
         /// @param publicAddress the NAT's public address
@@ -198,13 +270,13 @@ public final class MemoryNetworkStack implements NetworkStack {
         /// @param behind the NAT the datagram is sent behind, or `null` when it travels on the public network
         private void deliver(Sent sent, Nat behind) {
             if (sent.to().getAddress().isMulticastAddress()) {
-                groups.getOrDefault(sent.to(), List.of()).forEach(member -> member.inbox.add(sent));
+                groups.getOrDefault(sent.to(), List.of()).forEach(member -> member.enqueue(sent));
                 return;
             }
             var target = endpoints.get(sent.to());
             if (target != null) {
                 if (target.nat == null || target.nat == behind) {
-                    target.inbox.add(sent);
+                    target.enqueue(sent);
                 }
                 return;
             }
@@ -377,7 +449,7 @@ public final class MemoryNetworkStack implements NetworkStack {
             }
             var target = network.endpoints.get(mapping.internal);
             if (target != null) {
-                target.inbox.add(new Sent(sent.from(), mapping.internal, sent.bytes()));
+                target.enqueue(new Sent(sent.from(), mapping.internal, sent.bytes()));
             }
         }
 
@@ -425,6 +497,10 @@ public final class MemoryNetworkStack implements NetworkStack {
         /// Whether the endpoint closed.
         private volatile boolean closed;
 
+        /// Whether the reader holds a datagram it took and has not come back for the next one; guarded by this
+        /// endpoint.
+        private boolean holding;
+
         /// The multicast group the endpoint joined, or `null`.
         private volatile InetSocketAddress group;
 
@@ -455,12 +531,37 @@ public final class MemoryNetworkStack implements NetworkStack {
             if (network.drop.test(sent)) {
                 return;
             }
+            var transit = network.transit;
+            if (transit != null) {
+                transit.transit(sent, () -> routeNow(sent));
+                return;
+            }
             var latency = network.latency;
             if (latency != null) {
                 latency.accept(() -> route(sent));
                 return;
             }
             route(sent);
+        }
+
+        /// Hands a datagram to the NAT the endpoint sits behind, or to the network, at once.
+        private void routeNow(Sent sent) {
+            if (nat != null && !sent.to().getAddress().isMulticastAddress()) {
+                nat.outbound(sent);
+                return;
+            }
+            network.deliver(sent, null);
+        }
+
+        /// Queues a datagram for the reader, unless the endpoint closed.
+        private void enqueue(Sent sent) {
+            synchronized (this) {
+                if (closed) {
+                    return;
+                }
+                network.arrived();
+                inbox.add(sent);
+            }
         }
 
         /// Hands a datagram to the NAT the endpoint sits behind, or to the network, once the network's delay has
@@ -475,6 +576,12 @@ public final class MemoryNetworkStack implements NetworkStack {
 
         @Override
         public InetSocketAddress receive(ByteBuffer destination) throws IOException {
+            synchronized (this) {
+                if (holding) {
+                    holding = false;
+                    network.settled(1);
+                }
+            }
             try {
                 while (true) {
                     if (closed) {
@@ -482,6 +589,14 @@ public final class MemoryNetworkStack implements NetworkStack {
                     }
                     var next = inbox.poll(20, TimeUnit.MILLISECONDS);
                     if (next != null) {
+                        synchronized (this) {
+                            if (closed) {
+                                // close counted only what was still queued
+                                network.settled(1);
+                                throw new IOException("closed");
+                            }
+                            holding = true;
+                        }
                         destination.put(next.bytes(), 0, Math.min(next.bytes().length, destination.remaining()));
                         return next.from();
                     }
@@ -502,7 +617,16 @@ public final class MemoryNetworkStack implements NetworkStack {
 
         @Override
         public void close() {
-            closed = true;
+            synchronized (this) {
+                if (!closed) {
+                    closed = true;
+                    // a datagram a reader polls meanwhile is released by that reader, so only what is drained counts
+                    var drained = new java.util.ArrayList<Sent>();
+                    inbox.drainTo(drained);
+                    network.settled(drained.size() + (holding ? 1 : 0));
+                    holding = false;
+                }
+            }
             network.endpoints.remove(address, this);
             var joined = group;
             if (joined != null) {

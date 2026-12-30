@@ -1,0 +1,8 @@
+trace ice-pair
+seed 0x0000000000001ce9
+delivery SCHEDULED
+forward loss=100 duplicate=20 reorder=100 hold=40 delay=20 jitter=10
+backward loss=100 duplicate=20 reorder=100 hold=40 delay=20 jitter=10
+step send-a 99 200
+step send-b 40 200
+step wait 0 1000

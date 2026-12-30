@@ -1,0 +1,14 @@
+# The black-box oracle tools of the tests, pinned per platform. A test reads its tool's row for the platform it runs
+# on and checks the version the tool reports; a tool that is missing, or reports another version, is a visible skip
+# with the reason, and a failure where the run requires its tools (-Dparley.wire.required=true for tshark, which the
+# ubuntu test job of ci.yml sets after installing the row's package).
+# Columns, separated by tabs: platform, package, version, method, source, path, provides
+#   platform  windows, linux or macos, as the JVM's os.name reads
+#   version   what the tool reports (the version field of tshark --version); the method's own package version
+#             in source when it differs
+#   method    apt: install the package version of source with apt-get; installer: installed by hand from
+#             source, the developer machine's own setup
+#   path      where the tool is looked for after the system property and the PATH, or -
+#   provides  what the tests use it for
+windows	tshark	4.2.5	installer	https://2.na.dl.wireshark.org/win64/Wireshark-4.2.5-x64.exe	C:/Program Files/Wireshark/tshark.exe	wire tap dissectors: STUN, SCTP, DCEP (harness.wire)
+linux	tshark	4.2.2	apt	tshark=4.2.2-1.1build3 (Ubuntu 24.04 noble universe)	/usr/bin/tshark	wire tap dissectors: STUN, SCTP, DCEP (harness.wire)

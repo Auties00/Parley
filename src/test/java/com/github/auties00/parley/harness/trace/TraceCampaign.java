@@ -1,0 +1,82 @@
+package com.github.auties00.parley.harness.trace;
+
+import com.github.auties00.parley.fuzz.FuzzInputs;
+import com.github.auties00.parley.harness.CaseLedger;
+import org.junit.jupiter.api.DynamicNode;
+import org.junit.jupiter.api.DynamicTest;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Stream;
+
+/// The random traces of a subject that every build runs: `count` scenarios, each from its own seed mixed with the
+/// campaign seed `parley.fuzz.seed` ([FuzzInputs]), so a build replays the same scenarios and a campaign explores new
+/// ones, and the count multiplied by `parley.fuzz.scale`.
+///
+/// Each scenario is a test of the check `trace-<subject>`, counted by a [CaseLedger] that fails when the cases do not
+/// add up. A failing scenario is shrunk ([TraceShrinker]) and written as a trace file ([TraceFiles]), whose path, with
+/// the command that replays it, is printed and attached to the failure; the failure's message is the shrunk
+/// failure's check and message, so a known-failure row can name it exactly.
+public final class TraceCampaign {
+    private TraceCampaign() {
+        throw new AssertionError("TraceCampaign cannot be instantiated");
+    }
+
+    /// {@return the tests of `count` random scenarios of a subject, and a last one that holds the account}
+    ///
+    /// @param subject  the subject
+    /// @param baseSeed the subject's fixed seed; scenario `i` is drawn from `baseSeed + i` mixed with the campaign
+    /// @param count    how many scenarios, before `parley.fuzz.scale`
+    /// @param maxSteps the most steps of a scenario
+    public static Stream<DynamicNode> cases(TraceSubject subject, long baseSeed, int count, int maxSteps) {
+        var ledger = new CaseLedger("trace-" + subject.name());
+        var tests = new ArrayList<DynamicNode>();
+        var total = FuzzInputs.iterations(count);
+        for (var index = 0; index < total; index++) {
+            var seed = baseSeed + index;
+            tests.add(ledger.test("seed-" + seed, () -> {
+                var scenario = Scenario.random(FuzzInputs.random(seed), subject, maxSteps);
+                check(subject, scenario, "scenario " + seed + " of campaign " + FuzzInputs.campaignSeed());
+            }));
+        }
+        tests.add(DynamicTest.dynamicTest("every scenario ran to a verdict", ledger::verify));
+        return tests.stream();
+    }
+
+    /// Runs a scenario and fails, after shrinking it and writing its trace file, unless every rule held.
+    ///
+    /// @param subject  the subject
+    /// @param scenario the scenario
+    /// @param origin   where the scenario comes from, for the trace file
+    /// @throws InterruptedException if the run is interrupted
+    /// @throws java.io.IOException  if the trace file cannot be written
+    /// @throws AssertionError       if the scenario fails
+    public static void check(TraceSubject subject, Scenario scenario, String origin)
+            throws InterruptedException, java.io.IOException {
+        var result = TraceRunner.run(subject, scenario);
+        if (result.passed()) {
+            return;
+        }
+        var failure = result.failure().orElseThrow();
+        var shrunk = TraceShrinker.shrink(subject, scenario, failure, TraceShrinker.DEFAULT_TIME,
+                TraceRunner.DEFAULT_BUDGET);
+        var notes = new ArrayList<>(List.of(origin, "shrunk from " + scenario.steps().size() + " steps in "
+                + shrunk.runs() + " runs" + (shrunk.complete() ? "" : ", stopped by its time")
+                + (shrunk.reproduced() ? "" : "; the failure did not come back when run again, so the scenario is "
+                + "the original")));
+        var replay = TraceRunner.run(subject, shrunk.scenario());
+        var file = TraceFiles.write(subject, shrunk.scenario(), shrunk.failure(), replay.log(), notes);
+        System.out.println("trace of a failure written to " + file.toAbsolutePath());
+        var error = new AssertionError(shrunk.failure().check() + ": " + shrunk.failure().message(),
+                shrunk.failure().cause());
+        error.addSuppressed(new Exception("trace written to " + file.toAbsolutePath() + "\n"
+                + shrunk.scenario().toText(subject)));
+        throw error;
+    }
+
+    /// {@return the default per-run budget, for the subjects' own tests}
+    public static Duration budget() {
+        return TraceRunner.DEFAULT_BUDGET;
+    }
+}

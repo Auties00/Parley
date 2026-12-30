@@ -1,0 +1,10 @@
+# A clean path in each direction: the agents connect, exchange one datagram each way and close quietly. Kept so that
+# the replay of saved traces runs a trace of every subject in every build, beside the failures saved later.
+trace ice-pair
+seed 0x00000000001ce000
+delivery SCHEDULED
+forward none
+backward none
+step send-a 99 200
+step send-b 40 200
+step wait 0 1000
