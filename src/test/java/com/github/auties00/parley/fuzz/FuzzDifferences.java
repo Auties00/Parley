@@ -59,12 +59,13 @@ public final class FuzzDifferences {
         return rows;
     }
 
-    /// Fails unless a row of `id` exists.
+    /// Fails unless a row of `id` exists among `rows`.
     ///
-    /// @param id the row
+    /// @param rows the rows, by id: [#rows()] for every target
+    /// @param id   the row
     /// @throws AssertionError if there is none
-    public static void require(String id) {
-        if (!rows().containsKey(id)) {
+    static void require(Map<String, Row> rows, String id) {
+        if (!rows.containsKey(id)) {
             throw new AssertionError("no row " + id + " in " + RESOURCE + ": the exception is a finding");
         }
     }

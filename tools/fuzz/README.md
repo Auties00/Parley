@@ -35,10 +35,13 @@ A parser that reports bad input by its result (`false`, an empty optional, a dro
 `FuzzRun.reject`, and one that never throws for its content (`DcepMessage.parse`, `SdpAttribute.parse`,
 `SFrameContext.decrypt`, the DTLS record layer) has no family at all: any exception from it is a finding.
 
-A parser of text that documents an `IllegalArgumentException` for malformed input (`IceCandidate.parse`) is accepted
-only through `FuzzRun.documented` and a row of the test resource `fuzz-differences.tsv`, which gives the reason and
-whether the owner approved it in writing. Until the owner approves a row, a replay skips the inputs it rejects, with
-the reason (`-Dparley.fuzz.strict=true` makes them fail), and the fuzzing run of every push fails.
+A parser of text that documents an unchecked exception for malformed input is accepted only through
+`FuzzRun.documented` and a row of the test resource `fuzz-differences.tsv`, which gives the reason and whether the
+owner approved it in writing. Until the owner approves a row, a replay skips the inputs it rejects, with the reason
+(`-Dparley.fuzz.strict=true` makes them fail), and the fuzzing run of every push fails. The table has no row: the
+owner decided on 2026-12-30 that a parser of untrusted text must refuse through its documented checked exception, so
+the `IllegalArgumentException` of `IceCandidate.parse` and of `Codec` for remote format parameters are product bugs,
+which escape their targets as findings and are listed with the known bugs until the product is fixed.
 
 ## What the targets check
 
@@ -77,6 +80,8 @@ for a parser of datagrams or stream frames the network delivers, what its receiv
 the 64 KiB a datagram of the ICE and TURN framing holds, with the size of a genuine input in the reason), and for a
 parser of signalled text or of a format bounded by its own fields, the size of a realistic input of its format; the seconds one input may take before it is a finding, in a replay
 and while fuzzing (`-timeout`); and the parsers it covers. A new target needs a row, and the build fails without one.
+The attacker bound of the datagram targets, up to 64 KiB per datagram (the UDP maximum), is the owner's decision,
+approved in writing on 2026-12-30: any datagram a peer can send is a realistic attack input.
 
 Seeds are committed under `src/test/resources/<package>/<Class>Inputs/<method>/`, where Jazzer looks for them. Every
 parser a target covers has a seed `valid-<Parser>...` that the target must accept with an output of that kind. They

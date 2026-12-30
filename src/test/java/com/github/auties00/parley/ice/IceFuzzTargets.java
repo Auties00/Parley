@@ -14,19 +14,17 @@ import java.nio.ByteBuffer;
 /// and of the reader of the shared UDP port, which reads every datagram from any remote before authentication
 /// (`tools/fuzz/README.md`).
 class IceFuzzTargets {
-    /// Parses one candidate, as UTF-8 text. The reader documents [IllegalArgumentException] for a malformed one,
-    /// which is accepted only through its row of `fuzz-differences.tsv`. A candidate that parses must hold the
-    /// component id range of RFC 8445 section 5.1.2.1 (1 to 256), a port of RFC 8839 section 5.1 and its transport.
+    /// Parses one candidate, as UTF-8 text. The reader documents [IllegalArgumentException] for a malformed one and
+    /// no checked exception, which the owner decided on 2026-12-30 is a product bug (a parser of untrusted text
+    /// refuses through its documented checked exception), so every refusal escapes as a finding, listed with the
+    /// known bugs until the reader has such an exception. A candidate that parses must hold the component id range of
+    /// RFC 8445 section 5.1.2.1 (1 to 256), a port of RFC 8839 section 5.1 and its transport.
     @FuzzTest
     void candidate(byte[] data) throws Exception {
         var run = Fuzz.start();
         var text = FuzzBytes.of(data).text();
-        var parsed = run.documented("parse", "IceCandidate.parse:IllegalArgumentException",
-                IllegalArgumentException.class, () -> IceCandidate.parse(text));
-        if (parsed.isEmpty()) {
-            return;
-        }
-        var candidate = parsed.get();
+        var candidate = IceCandidate.parse(text);
+        run.accept();
         run.require(candidate.component() >= 1 && candidate.component() <= 256, () -> "component "
                 + candidate.component() + " (RFC 8445 section 5.1.2.1: 1 to 256)");
         run.require(candidate.port() >= 0 && candidate.port() <= 65535, () -> "port " + candidate.port());

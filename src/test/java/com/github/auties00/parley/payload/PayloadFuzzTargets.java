@@ -188,22 +188,21 @@ class PayloadFuzzTargets {
         }
     }
 
-    /// {@return the codec of a stream whose `a=fmtp` value is `fmtp`, or `null` when the codec model refuses the
-    /// parameters}
+    /// {@return the codec of a stream whose `a=fmtp` value is `fmtp`, or `null` when the value holds a line break}
     ///
-    /// `Codec` documents [IllegalArgumentException] for parameters it refuses, which the target accepts as a
-    /// rejection only through the row `Codec.formatParameters:IllegalArgumentException` of `fuzz-differences.tsv`,
-    /// so the owner decides whether an unchecked refusal of remote parameters is right.
-    private static Codec codec(FuzzRun run, String mime, int clockRate, OptionalInt channels, byte[] fmtp)
-            throws Exception {
+    /// `Codec` documents [IllegalArgumentException] for parameters it refuses and no checked exception, which the
+    /// owner decided on 2026-12-30 is a product bug (a parser of untrusted text refuses through its documented checked
+    /// exception), so a refusal escapes as a finding, listed with the known bugs until the codec model has such an
+    /// exception.
+    private static Codec codec(FuzzRun run, String mime, int clockRate, OptionalInt channels, byte[] fmtp) {
         var text = new String(fmtp, StandardCharsets.UTF_8);
         if (text.indexOf('\r') >= 0 || text.indexOf('\n') >= 0) {
             run.inapplicable("an a=fmtp value with a line break, which no SDP line holds");
             return null;
         }
-        return run.documented("codec", "Codec.formatParameters:IllegalArgumentException",
-                IllegalArgumentException.class,
-                () -> new Codec(mime, clockRate, channels, Codec.parseFormatParameters(text))).orElse(null);
+        var codec = new Codec(mime, clockRate, channels, Codec.parseFormatParameters(text));
+        run.accept();
+        return codec;
     }
 
     /// {@return the target method of an output kind}

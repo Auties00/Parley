@@ -9,6 +9,7 @@
 # on the Linux runners only, whose allocation depends on the OS (class B, gate linux-amd64, compared only on Linux
 # x64). The rows that changed between runs (class C) stay proposed until the workloads draw fixed random values and
 # they are measured again on two Ubuntu runs. The jdk-bulk counter has no baseline yet.
+# The rows of red-after-dropout are proposed again since its sizes moved (HARNESS-1, owner decision of 2026-12-30).
 # case	step	counter	size	figure	units	status	gate	source
 queued-events-within	publish	work	1024	6144	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 queued-events-within	publish	allocated	1024	53728	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
@@ -52,12 +53,12 @@ red-distance	ordinary	jdk-work	8000	0	1169	approved	all	CI run 52373794297, job 
 red-distance	receive	work	8000	2397	1169	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 red-distance	receive	allocated	8000	17200	1169	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 red-distance	receive	jdk-work	8000	0	1169	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-red-after-dropout	ordinary	work	8000	108	1169	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-red-after-dropout	ordinary	allocated	8000	368	1169	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-red-after-dropout	ordinary	jdk-work	8000	0	1169	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-red-after-dropout	receive	work	8000	2427	1169	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-red-after-dropout	receive	allocated	8000	17248	1169	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-red-after-dropout	receive	jdk-work	8000	0	1169	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
+red-after-dropout	ordinary	work	48000	108	1169	proposed	all	HARNESS-1: sizes moved on 2026-12-30 to 3000, 12000 and 48000, all past MAX_DROPOUT; figure measured locally on Windows x64 at size 48000, equal to the approved Ubuntu figure at 8000 of CI run 52373794297; not approved: to be measured on the Ubuntu x64 runner and proposed to the owner again
+red-after-dropout	ordinary	allocated	48000	368	1169	proposed	all	HARNESS-1: sizes moved on 2026-12-30 to 3000, 12000 and 48000, all past MAX_DROPOUT; figure measured locally on Windows x64 at size 48000, equal to the approved Ubuntu figure at 8000 of CI run 52373794297; not approved: to be measured on the Ubuntu x64 runner and proposed to the owner again
+red-after-dropout	ordinary	jdk-work	48000	0	1169	proposed	all	HARNESS-1: sizes moved on 2026-12-30 to 3000, 12000 and 48000, all past MAX_DROPOUT; figure measured locally on Windows x64 at size 48000, equal to the approved Ubuntu figure at 8000 of CI run 52373794297; not approved: to be measured on the Ubuntu x64 runner and proposed to the owner again
+red-after-dropout	receive	work	48000	2427	1169	proposed	all	HARNESS-1: sizes moved on 2026-12-30 to 3000, 12000 and 48000, all past MAX_DROPOUT; figure measured locally on Windows x64 at size 48000, equal to the approved Ubuntu figure at 8000 of CI run 52373794297; not approved: to be measured on the Ubuntu x64 runner and proposed to the owner again
+red-after-dropout	receive	allocated	48000	17248	1169	proposed	all	HARNESS-1: sizes moved on 2026-12-30 to 3000, 12000 and 48000, all past MAX_DROPOUT; figure measured locally on Windows x64 at size 48000, equal to the approved Ubuntu figure at 8000 of CI run 52373794297; not approved: to be measured on the Ubuntu x64 runner and proposed to the owner again
+red-after-dropout	receive	jdk-work	48000	0	1169	proposed	all	HARNESS-1: sizes moved on 2026-12-30 to 3000, 12000 and 48000, all past MAX_DROPOUT; figure measured locally on Windows x64 at size 48000, equal to the approved Ubuntu figure at 8000 of CI run 52373794297; not approved: to be measured on the Ubuntu x64 runner and proposed to the owner again
 sdp-sections	parse	work	1024	142373	20484	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 sdp-sections	parse	allocated	1024	5162696	20484	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 sdp-sections	parse	jdk-work	1024	944526	20484	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29

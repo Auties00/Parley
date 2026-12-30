@@ -9,6 +9,9 @@
 # measured at its max_len (a 32 KB description, 250 to 380 ms under Jazzer on a developer machine), and 30 for the
 # DTLS targets, each of which runs a whole handshake with signatures. fuzz.py reports an input slower than a tenth of the timeout as a slow unit (-report_slow_units), apart
 # from the findings.
+# The attacker bound of the datagram targets, an input of up to 64 KiB per datagram (the UDP maximum), is the
+# owner's decision, approved in writing on 2026-12-30 (D:/mcp-snapshots/parley-testing/baselines-for-approval.md,
+# "Owner decisions (2026-12-30)"): any datagram a peer can send is a realistic attack input.
 # Columns, separated by tabs: target, max_len, timeout, covers, reason.
 StunFuzzTargets.message	65536	10	StunMessage,Integrity,XorMappedAddress	the attacker bound: a UDP datagram of up to 64 KiB reaches the shared port (IceUdpMux.MAX_DATAGRAM, IP fragmentation delivers up to 65507 bytes), and the STUN length is 16 bits; a genuine message stays under the 1500-byte MTU (RFC 8489 section 6.1)
 TurnFuzzTargets.channelData	65541	10	ChannelData,StreamFrame	the attacker bound: the choice byte and one ChannelData message of the 16-bit length (RFC 8656 section 12.4) with its header, as a TURN stream frames it; a genuine one stays under the 1500-byte MTU

@@ -49,11 +49,19 @@ public final class FuzzRun {
     private final Map<String, Integer> outputs = new LinkedHashMap<>();
     private final List<String> rejections = new ArrayList<>();
     private final List<String> differences = new ArrayList<>();
+    private final Map<String, FuzzDifferences.Row> differenceRows;
     private int accepted;
     private String inapplicable;
 
     FuzzRun(String target) {
+        this(target, FuzzDifferences.rows());
+    }
+
+    /// A run that looks the rows of [#documented] up in `differenceRows` instead of `fuzz-differences.tsv`, so the
+    /// harness's own tests can judge a documented rejection while the table has no row.
+    FuzzRun(String target, Map<String, FuzzDifferences.Row> differenceRows) {
         this.target = target;
+        this.differenceRows = differenceRows;
     }
 
     /// {@return the name of the target, `Class.method`}
@@ -112,7 +120,7 @@ public final class FuzzRun {
     /// @throws Exception what escapes the step and is a finding
     public <T> Optional<T> documented(String name, String difference, Class<? extends RuntimeException> documented,
                                       ValueStep<T> step) throws Exception {
-        FuzzDifferences.require(difference);
+        FuzzDifferences.require(differenceRows, difference);
         steps.merge(name, 1, Integer::sum);
         try {
             var value = step.get();

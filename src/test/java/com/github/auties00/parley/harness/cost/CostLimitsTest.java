@@ -85,7 +85,12 @@ class CostLimitsTest {
                         .withCeiling("receive", "ordinary", RED_BLOCK_CEILING * RED_BLOCKS, RED_CEILING_SOURCE)
                         .withAllocationCeiling("receive", "ordinary", RED_BLOCK_CEILING * RED_BLOCKS,
                                 RED_CEILING_SOURCE),
-                CostCase.of("red-after-dropout", RtpCostWorkloads.RedAfterDropout.class, 500, "ordinary", "receive")
+                // 3000 to 48000 past the newest packet: the jump past the newest packet taken is the size plus 2, from
+                // 3002 to 48002, past the 3000 of RFC 3550 appendix A.1 (MAX_DROPOUT) and short of the 65436 past
+                // which a jump reads as a reordering (MAX_MISORDER), so at every size the packet after the jump
+                // restarts the sequence. Under 3000 the case cannot keep three sizes alike: below 288 the blocks'
+                // places reach back to packets the stream took, and the smallest size does less work
+                CostCase.of("red-after-dropout", RtpCostWorkloads.RedAfterDropout.class, 3000, "ordinary", "receive")
                         .withCeiling("receive", "ordinary", RED_BLOCK_CEILING * RED_BLOCKS, RED_CEILING_SOURCE)
                         .withAllocationCeiling("receive", "ordinary", RED_BLOCK_CEILING * RED_BLOCKS,
                                 RED_CEILING_SOURCE),

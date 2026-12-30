@@ -1,5 +1,6 @@
 # The documented unchecked exceptions the fuzz targets accept as a rejection (testkit FuzzDifferences). A row is
 # accepted only with the owner's written approval; until then every replay and fuzzing run names it.
+# The owner decided on 2026-12-30 that a parser of untrusted text must refuse through its documented checked
+# exception: the IllegalArgumentException of IceCandidate.parse and of Codec for remote format parameters are product
+# bugs, listed with the known bugs, not rows here.
 # Columns, separated by tabs: id, approved (yes or no), reason.
-IceCandidate.parse:IllegalArgumentException	no	IceCandidate.parse documents IllegalArgumentException for a malformed a=candidate value; a remote candidate arrives as text through signaling, and the parser has no checked exception
-Codec.formatParameters:IllegalArgumentException	no	Codec and Codec.parseFormatParameters document IllegalArgumentException for format parameters they refuse; a remote a=fmtp value arrives as text through signaling, and neither has a checked exception
