@@ -52,10 +52,20 @@ final class JsepRules {
         }
     }
 
-    /// Judges one thing: counts it, and fails unless `condition` holds.
+    /// Judges one thing: counts it under its check, and fails unless `condition` holds. A check may carry its symptom
+    /// after a `/` (`jsep.answer-formats/audio/red`): it counts under the part before, and fails under the whole, so
+    /// that shrinking keeps the symptom and a second bug of one rule is not shrunk into a known one.
     private static void require(boolean condition, String check, java.util.function.Supplier<String> message) {
-        judged(check);
+        var slash = check.indexOf('/');
+        judged(slash < 0 ? check : check.substring(0, slash));
         TraceViolation.require(condition, check, message);
+    }
+
+    /// {@return the symptom of a format rule: the section's media and the encoding name of the format where its
+    /// order breaks}
+    private static String symptom(String check, JsepSdp.Section section, String format) {
+        var codec = section.rtpmaps().get(format);
+        return check + "/" + section.media() + "/" + (codec == null ? format : codec.name());
     }
 
     private JsepRules() {
@@ -341,14 +351,14 @@ final class JsepRules {
                 continue;
             }
             var position = preferences.indexOf(codec);
-            require(position >= 0, "jsep.codec-preferences", () -> what + " carries " + codec
+            require(position >= 0, symptom("jsep.codec-preferences", section, format), () -> what + " carries " + codec
                     + " (payload type " + format + "), which the codec preferences " + preferences + " exclude "
                     + "(RFC 9429 sections 5.2.1 and 5.3.1)");
             if (NON_MEDIA.contains(codec.name())) {
                 continue;
             }
             var previous = last;
-            require(position >= previous, "jsep.codec-preferences", () -> what + " lists "
+            require(position >= previous, symptom("jsep.codec-preferences", section, format), () -> what + " lists "
                     + codec + " after a codec the preferences " + preferences + " place after it, in "
                     + section.formats() + " (RFC 9429 sections 5.2.1 and 5.3.1)");
             last = position;
@@ -364,7 +374,7 @@ final class JsepRules {
             return;
         }
         require(answered.formats().stream().anyMatch(offered.formats()::contains),
-                "jsep.answer-formats", () -> what + " answers the formats " + offered.formats() + " with "
+                "jsep.answer-formats/" + answered.media() + "/none-offered", () -> what + " answers the formats " + offered.formats() + " with "
                         + answered.formats() + ", none of them offered (RFC 9429 section 5.3.1, RFC 3264 section 6.1)");
         var last = -1;
         var added = false;
@@ -376,7 +386,8 @@ final class JsepRules {
             }
             var previous = last;
             var after = added;
-            require(!after && position > previous, "jsep.answer-formats", () -> what + " orders "
+            require(!after && position > previous, symptom("jsep.answer-formats", answered, format), () -> what
+                    + " orders "
                     + answered.formats() + " against the offered " + offered.formats() + " (RFC 9429 section 5.3.1)");
             last = position;
         }
@@ -392,7 +403,12 @@ final class JsepRules {
         }
         var kept = answered.formats().stream().filter(offered.formats()::contains).toList();
         var head = offered.formats().subList(0, Math.min(kept.size(), offered.formats().size()));
-        require(head.equals(kept), "jsep.offer-formats", () -> what + " offers " + offered.formats()
+        var at = 0;
+        while (at < head.size() && head.get(at).equals(kept.get(at))) {
+            at++;
+        }
+        var check = at < head.size() ? symptom("jsep.offer-formats", offered, head.get(at)) : "jsep.offer-formats";
+        require(head.equals(kept), check, () -> what + " offers " + offered.formats()
                 + " after an answer of " + answered.formats() + ": the answered formats come first, in the answer's "
                 + "order (RFC 9429 section 5.2.2)");
     }

@@ -116,7 +116,9 @@ and the text of a trace file is also an input of the subject's fuzz target.
 
 The JSEP subject (`peer.JsepSequenceSubject`) goes on after a broken rule and reports every check its run broke as one
 failure, named by the checks joined with `+`, so that a known broken rule does not hide a new one: shrinking keeps the
-same set, and a new rule broken beside a known one is a failure of its own. Its build test
+same set, and a new rule broken beside a known one is a failure of its own. A format rule names its symptom as well
+(`jsep.answer-formats/audio/red`: the media and the codec where the order breaks), since a shrink keeps only the
+check: a second reordering bug, shrunk under the bare check, came out as the known audio one. Its build test
 (`JsepSequenceTraceTest`) runs a directed scenario for each situation the rules are about before the 50 random ones,
 and fails when a rule judged nothing or a situation was never reached; the counts are in
 `target/harness/jsep-rules.tsv`.

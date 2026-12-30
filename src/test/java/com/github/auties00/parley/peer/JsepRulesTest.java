@@ -232,22 +232,26 @@ class JsepRulesTest {
                                 "a=extmap:1/sendonly urn:ietf:params:rtp-hdrext:ssrc-audio-level")), sdp(ANSWER.replace(
                                 "a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level",
                                 "a=extmap:1/sendonly urn:ietf:params:rtp-hdrext:ssrc-audio-level")))),
-                new Plant("a codec the preferences exclude", "jsep.codec-preferences",
+                new Plant("a codec the preferences exclude", "jsep.codec-preferences/audio/pcmu",
                         () -> JsepRules.codecPreferences("answer", answer.sections().getFirst(), List.of(
                                 new JsepSdp.CodecId("opus", 48000, 2), new JsepSdp.CodecId("red", 48000, 2)))),
-                new Plant("media codecs against the preferences' order", "jsep.codec-preferences",
+                new Plant("media codecs against the preferences' order", "jsep.codec-preferences/audio/pcmu",
                         () -> JsepRules.codecPreferences("answer", answer.sections().getFirst(), List.of(
                                 new JsepSdp.CodecId("pcmu", 8000, 1), new JsepSdp.CodecId("opus", 48000, 2),
                                 new JsepSdp.CodecId("red", 48000, 2)))),
-                new Plant("answered formats against the offer's order", "jsep.answer-formats",
+                new Plant("answered formats against the offer's order", "jsep.answer-formats/audio/red",
                         () -> JsepRules.answerFormats("answer", offer.sections().getFirst(), sdp(edit(ANSWER,
                                 "m=audio 9 UDP/TLS/RTP/SAVPF 111 63 0", "m=audio 9 UDP/TLS/RTP/SAVPF 111 0 63"))
                                 .sections().getFirst())),
-                new Plant("an answered section with no offered format", "jsep.answer-formats",
+                new Plant("an answered section with no offered format", "jsep.answer-formats/audio/none-offered",
                         () -> JsepRules.answerFormats("answer", offer.sections().getFirst(), sdp(edit(ANSWER,
                                 "m=audio 9 UDP/TLS/RTP/SAVPF 111 63 0", "m=audio 9 UDP/TLS/RTP/SAVPF 8"))
                                 .sections().getFirst())),
-                new Plant("a re-offer against the last answer's order", "jsep.offer-formats",
+                new Plant("video formats against the offer's order: a check of its own beside the audio one",
+                        "jsep.answer-formats/video/vp8", () -> JsepRules.answerFormats("answer",
+                        offer.sections().get(1), sdp(edit(ANSWER, "m=video 9 UDP/TLS/RTP/SAVPF 96 97",
+                                "m=video 9 UDP/TLS/RTP/SAVPF 97 96")).sections().get(1))),
+                new Plant("a re-offer against the last answer's order", "jsep.offer-formats/audio/red",
                         () -> JsepRules.offerFormats("offer", answer.sections().getFirst(), sdp(edit(OFFER,
                                 "m=audio 9 UDP/TLS/RTP/SAVPF 111 63 0", "m=audio 9 UDP/TLS/RTP/SAVPF 63 111 0"))
                                 .sections().getFirst())),

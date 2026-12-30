@@ -38,7 +38,9 @@ import java.util.function.Supplier;
 /// # Failures
 ///
 /// A run goes on after a broken rule, so that one broken rule does not hide another: its failure names every check
-/// the run broke, sorted and joined by `+`, with the first message of each, and shrinking keeps that set. A call the
+/// the run broke, sorted and joined by `+`, with the first message of each, and shrinking keeps that set. The format
+/// rules name their symptom too (`jsep.answer-formats/audio/red`, the media and the codec where the order breaks), so
+/// that a second bug of one rule is not shrunk into a known one. A call the
 /// algorithms allow that Parley refuses ends the run (`jsep.valid-call-refused`, `jsep.accepts-peer`), as does a
 /// message the signaling model would never deliver in the state it meets (`harness.signaling`, a defect of the
 /// harness).
