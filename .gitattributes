@@ -1,6 +1,8 @@
 # Shell scripts and the files they read keep LF endings on every system, Windows runners included
 *.sh text eol=lf
 .github/dependencies.txt text eol=lf
+.github/literal-sources.tsv text eol=lf
+.github/flaky-classes.txt text eol=lf
 # The fuzz seeds and saved findings are bytes: no line ending conversion, no diff
 src/test/resources/**/*Inputs/** binary
 src/test/resources/fuzz-regressions/** binary
