@@ -458,9 +458,32 @@ class SystemNetworkStackTest {
                 }
             });
             var length = received.poll(3, java.util.concurrent.TimeUnit.SECONDS);
-            assumeTrue(length != null, "multicast loopback is filtered on this host");
-            assertEquals(3, length);
+            if (length == null) {
+                // whether the host loops multicast back is asked of the JDK's sockets, never read from the product's
+                // own result: a product that turns loopback off must fail here, not skip
+                assumeTrue(jdkMulticastLoops(group.getAddress()), "multicast loopback is filtered on this host (a JDK "
+                        + "multicast socket did not receive its own datagram either)");
+            }
+            assertEquals(3, length, "a datagram sent to the joined group did not loop back, although a JDK multicast "
+                    + "socket on this host receives its own");
             reader.join(Duration.ofSeconds(1));
+        }
+    }
+
+    /// {@return whether a JDK multicast socket that joins `group` on its default interface receives a datagram it
+    /// sends to the group, with loopback left on}
+    private static boolean jdkMulticastLoops(InetAddress group) {
+        try (var socket = new java.net.MulticastSocket(0)) {
+            socket.setOption(java.net.StandardSocketOptions.IP_MULTICAST_LOOP, true);
+            socket.joinGroup(new InetSocketAddress(group, 0), null);
+            socket.setSoTimeout(2000);
+            var probe = new byte[]{7, 7, 7};
+            socket.send(new java.net.DatagramPacket(probe, probe.length, group, socket.getLocalPort()));
+            var packet = new java.net.DatagramPacket(new byte[16], 16);
+            socket.receive(packet);
+            return packet.getLength() == 3;
+        } catch (IOException exception) {
+            return false;
         }
     }
 }

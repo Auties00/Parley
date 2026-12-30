@@ -25,9 +25,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /// and every key flavor ([LyingPeer.KeyFlavor]: ECDSA, RSASSA-PSS, and RSASSA-PKCS1-v1_5 in DTLS 1.2): a wrong signing
 /// key, a signature over other content, a signature vector that is empty, cut short, one byte too long or followed by
 /// a stray byte, a scheme the victim did not offer or of another key type, a changed or reflected `Finished`, a
-/// certificate chain whose expected certificate is not the leaf, no certificate, no `CertificateVerify`, and a cookie
-/// that is not the server's. The victim must refuse each one with an alert the RFCs allow (alert codes are the RFC literals), or, for a
-/// DTLS 1.2 cookie, answer as to a hello without one; it must not complete.
+/// certificate chain whose expected certificate is not the leaf, no certificate, no `CertificateVerify`, a cookie
+/// that is not the server's, and a DTLS 1.3 retry cookie whose state (suite, group, hash of the first hello) was edited
+/// under its own tag. A `Finished`, a signature and a cookie are also forged at every byte, one handshake per position
+/// ([ByteForgery]), so a check that compares fewer bytes than the value holds fails at the bytes it skips. The victim
+/// must refuse each one with an alert the RFCs allow (alert codes are the RFC literals), or, for a DTLS 1.2 cookie,
+/// answer as to a hello without one; it must not complete.
 ///
 /// Each lie that goes through a rewrite has a control: the same rewrite with the honest value, which must complete the
 /// handshake on both sides. A control that fails means the harness, not the victim, broke the handshake, so each
@@ -105,6 +108,9 @@ class LyingPeerTest {
         HONEST_CERTIFICATE_NOT_LEAF,
         /// The liar presents `[honest certificate, attacker certificate]` and signs with the attacker's key.
         ATTACKER_CERTIFICATE_SIGNS,
+        /// The liar presents the honest certificate, and the victim was signalled two fingerprints: a SHA-1 one that
+        /// matches it and a SHA-256 one of another certificate, which RFC 8122 section 5 makes the one to check.
+        WEAK_FINGERPRINT_MATCHES,
         /// The liar presents an empty certificate list and no `CertificateVerify`.
         NO_CERTIFICATE,
         /// The liar presents the honest certificate and leaves out the `CertificateVerify` that proves its key.
@@ -115,6 +121,14 @@ class LyingPeerTest {
         COOKIE_OF_ANOTHER_SERVER,
         /// The liar answers with the server's cookie in a hello with another random.
         COOKIE_FOR_ANOTHER_RANDOM,
+        /// The liar answers a DTLS 1.3 retry cookie with another cipher suite of the same hash in its state, keeping its
+        /// tag.
+        COOKIE_STATE_SUITE,
+        /// The liar answers a DTLS 1.3 retry cookie with another named group in its state, keeping its tag.
+        COOKIE_STATE_GROUP,
+        /// The liar answers a DTLS 1.3 retry cookie with one byte of the first hello's hash changed in its state,
+        /// keeping its tag.
+        COOKIE_STATE_HASH,
         /// The liar's signature vector is empty.
         SIGNATURE_EMPTY,
         /// The liar's signed message ends one byte before its signature vector does.
@@ -151,6 +165,18 @@ class LyingPeerTest {
                 case COOKIE_CHANGED, COOKIE_OF_ANOTHER_SERVER, COOKIE_FOR_ANOTHER_RANDOM -> liarRole == DtlsRole.SERVER
                         ? "only a client answers a cookie (RFC 6347 section 4.2.1, RFC 9147 section 5.1)"
                         : null;
+                case WEAK_FINGERPRINT_MATCHES -> flavor != LyingPeer.KeyFlavor.EC
+                        ? "the fingerprint is matched against the encoded certificate before any key is used, so the "
+                        + "key type changes nothing: EC covers it"
+                        : null;
+                case COOKIE_STATE_SUITE, COOKIE_STATE_GROUP, COOKIE_STATE_HASH -> liarRole == DtlsRole.SERVER
+                        ? "only a client answers a cookie (RFC 6347 section 4.2.1, RFC 9147 section 5.1)"
+                        : version == DtlsVersion.DTLS_1_2
+                        ? "a DTLS 1.2 cookie carries no state: the server keeps none between the hellos only in 1.3 "
+                        + "(RFC 9147 section 5.1, RFC 8446 section 4.2.2), which COOKIE_CHANGED covers in 1.2"
+                        : flavor != LyingPeer.KeyFlavor.EC
+                        ? "the cookie check comes before any key is used, so the key type changes nothing: EC covers it"
+                        : null;
                 default -> null;
             };
         }
@@ -170,6 +196,11 @@ class LyingPeerTest {
                         "RFC 8122 section 5 matches the fingerprint against the certificate presented for the "
                                 + "connection, which RFC 5246 section 7.4.2 and RFC 8446 section 4.4.2 put first; the "
                                 + "RFCs name either alert for a certificate refused");
+                case WEAK_FINGERPRINT_MATCHES -> new Expectation.Refuse(Set.of(BAD_CERTIFICATE, CERTIFICATE_UNKNOWN),
+                        "RFC 8122 section 5: with several fingerprints the endpoint MUST select the one of the strongest "
+                                + "hash function it supports and check the certificate against it; a certificate it "
+                                + "does not match is refused, bad_certificate or certificate_unknown (RFC 5246 section "
+                                + "7.2.2)");
                 case ATTACKER_CERTIFICATE_SIGNS -> new Expectation.Refuse(
                         Set.of(DECRYPT_ERROR, BAD_CERTIFICATE, CERTIFICATE_UNKNOWN),
                         "the leaf's key must verify the signature (decrypt_error), and a chain whose second entry does "
@@ -209,6 +240,10 @@ class LyingPeerTest {
                         + "section 6), handshake_failure or decrypt_error"
                         : "RFC 5246 section 7.4.8 and RFC 8422 section 5.4: the scheme MUST be one the peer offered and "
                         + "fit the key; no alert is named, so illegal_parameter, handshake_failure or decrypt_error");
+                case COOKIE_STATE_SUITE, COOKIE_STATE_GROUP, COOKIE_STATE_HASH -> new Expectation.Refuse(
+                        Set.of(ILLEGAL_PARAMETER), "RFC 8446 section 4.2.2: a server that keeps its state in the cookie "
+                        + "MUST protect its integrity; RFC 9147 section 5.1: a ClientHello with an invalid cookie MUST be "
+                        + "refused with illegal_parameter");
                 case COOKIE_CHANGED, COOKIE_OF_ANOTHER_SERVER, COOKIE_FOR_ANOTHER_RANDOM -> v13
                         ? new Expectation.Refuse(Set.of(ILLEGAL_PARAMETER),
                         "RFC 9147 section 5.1: a ClientHello with an invalid cookie MUST be refused with "
@@ -308,6 +343,18 @@ class LyingPeerTest {
                         }
                     }
                 };
+                case WEAK_FINGERPRINT_MATCHES -> new LyingPeer.Lie() {
+                    @Override
+                    public List<DtlsFingerprint> victimFingerprints(LyingPeer.KeyFlavor flavor,
+                                                                    DtlsCertificate expected) {
+                        // the control swaps them: the weak one of another certificate, the strong one matching
+                        var other = flavor.attacker().certificate();
+                        var presented = expected.certificate();
+                        return honestValue
+                                ? List.of(DtlsFingerprint.of("sha-1", other), DtlsFingerprint.of("sha-256", presented))
+                                : List.of(DtlsFingerprint.of("sha-1", presented), DtlsFingerprint.of("sha-256", other));
+                    }
+                };
                 case NO_CERTIFICATE -> new LyingPeer.Lie() {
                     @Override
                     public void rewrite(LyingPeer.Forger forger) {
@@ -332,7 +379,8 @@ class LyingPeerTest {
                         }
                     }
                 };
-                case COOKIE_CHANGED, COOKIE_OF_ANOTHER_SERVER, COOKIE_FOR_ANOTHER_RANDOM -> new CookieLie(this, honestValue);
+                case COOKIE_CHANGED, COOKIE_OF_ANOTHER_SERVER, COOKIE_FOR_ANOTHER_RANDOM, COOKIE_STATE_SUITE,
+                     COOKIE_STATE_GROUP, COOKIE_STATE_HASH -> new CookieLie(this, honestValue);
                 case SIGNATURE_EMPTY, SIGNATURE_TRUNCATED, SIGNATURE_ONE_BYTE_LONG, TRAILING_BYTE_AFTER_SIGNATURE,
                      SCHEME_NOT_OFFERED, SCHEME_OF_ANOTHER_KEY_TYPE -> new SignatureLie(this, honestValue);
             };
@@ -403,10 +451,37 @@ class LyingPeerTest {
                     }
                     case COOKIE_OF_ANOTHER_SERVER -> withCookie(version, body, cookieOfAnotherServer(version));
                     case COOKIE_FOR_ANOTHER_RANDOM -> ClientHelloBodies.withOtherRandom(body);
+                    case COOKIE_STATE_SUITE, COOKIE_STATE_GROUP, COOKIE_STATE_HASH ->
+                            withCookie(version, body, withState(forgery, cookie));
                     default -> throw new AssertionError(forgery);
                 };
             }
             forger.replace(HandshakeMessage.CLIENT_HELLO, forged);
+        }
+
+        /// {@return a DTLS 1.3 retry cookie with its state edited and its tag kept: the state is the suite (2 bytes),
+        /// the group (2 bytes, 0 for none) and the first hello's hash, as the server writes it; another suite of the
+        /// same hash length (`TLS_AES_128_GCM_SHA256` and `TLS_CHACHA20_POLY1305_SHA256`, RFC 8446 appendix B.4),
+        /// another group (`x25519` and `secp256r1`, RFC 8446 section 4.2.7), or the hash's first byte}
+        private static byte[] withState(Forgery forgery, byte[] cookie) {
+            var changed = cookie.clone();
+            switch (forgery) {
+                case COOKIE_STATE_SUITE -> {
+                    var suite = (changed[0] & 0xFF) << 8 | changed[1] & 0xFF;
+                    var other = suite == 0x1303 ? 0x1301 : 0x1303;
+                    changed[0] = (byte) (other >>> 8);
+                    changed[1] = (byte) other;
+                }
+                case COOKIE_STATE_GROUP -> {
+                    var group = (changed[2] & 0xFF) << 8 | changed[3] & 0xFF;
+                    var other = group == 0x001d ? 0x0017 : 0x001d;
+                    changed[2] = (byte) (other >>> 8);
+                    changed[3] = (byte) other;
+                }
+                case COOKIE_STATE_HASH -> changed[4] ^= 1;
+                default -> throw new AssertionError(forgery);
+            }
+            return changed;
         }
 
         /// {@return the body with another cookie}
@@ -684,5 +759,189 @@ class LyingPeerTest {
             }
         }
         return tests.stream();
+    }
+
+    /// A forgery of one byte at a time: every position of the value is changed in a handshake of its own, so a check
+    /// that compares fewer bytes than the value holds, at any position, lets one of them through.
+    enum ByteForgery {
+        /// One byte of the liar's `Finished`.
+        FINISHED,
+        /// One byte of the liar's signature, in its `ServerKeyExchange` or `CertificateVerify`, the scheme and the
+        /// vector's length left as they are.
+        SIGNATURE,
+        /// One byte of the cookie the liar client echoes: the HMAC of a DTLS 1.2 cookie, the state and the tag of a
+        /// DTLS 1.3 retry cookie.
+        COOKIE;
+
+        /// {@return the case name}
+        String id() {
+            return "every-byte-of-" + name().toLowerCase(Locale.ROOT);
+        }
+
+        /// {@return why the forgery does not apply to a flavor, version and role, or `null` when it does}
+        String notApplicable(LyingPeer.KeyFlavor flavor, DtlsVersion version, DtlsRole liarRole) {
+            var flavorReason = flavor.notApplicable(version);
+            if (flavorReason != null) {
+                return flavorReason;
+            }
+            if (this == COOKIE && liarRole == DtlsRole.SERVER) {
+                return "only a client answers a cookie (RFC 6347 section 4.2.1, RFC 9147 section 5.1)";
+            }
+            if (this != SIGNATURE && flavor != LyingPeer.KeyFlavor.EC) {
+                return "the " + name().toLowerCase(Locale.ROOT) + " check uses no signature key, so the key type "
+                        + "changes nothing: EC covers it";
+            }
+            return null;
+        }
+
+        /// {@return what the victim must do with every changed byte}
+        Expectation expectation(DtlsVersion version) {
+            var v13 = version == DtlsVersion.DTLS_1_3;
+            return switch (this) {
+                case FINISHED -> Forgery.FINISHED_CHANGED.expectation(version, DtlsRole.CLIENT);
+                case SIGNATURE -> new Expectation.Refuse(Set.of(DECRYPT_ERROR, DECODE_ERROR), v13
+                        ? "RFC 8446 section 4.4.3: a signature that does not verify MUST be refused with decrypt_error;"
+                        + " a signature that no longer decodes may be refused with decode_error (section 6)"
+                        : "RFC 5246 section 7.2.2: decrypt_error for a signature that does not verify, decode_error for"
+                        + " one that cannot be decoded");
+                case COOKIE -> Forgery.COOKIE_CHANGED.expectation(version, DtlsRole.CLIENT);
+            };
+        }
+    }
+
+    /// A liar that changes one byte, at `position`, of the value a [ByteForgery] names, and records the value's length;
+    /// with a negative position it changes nothing, for the control.
+    private static final class ByteLie implements LyingPeer.Lie {
+        private final ByteForgery forgery;
+        private final int position;
+        private final int[] length;
+
+        private ByteLie(ByteForgery forgery, int position, int[] length) {
+            this.forgery = forgery;
+            this.position = position;
+            this.length = length;
+        }
+
+        @Override
+        public boolean cookieExchange() {
+            return forgery == ByteForgery.COOKIE;
+        }
+
+        private byte[] changed(byte[] value) {
+            length[0] = value.length;
+            if (position >= 0 && position < value.length) {
+                value[position] ^= 0x01;
+            }
+            return value;
+        }
+
+        @Override
+        public void rewrite(LyingPeer.Forger forger) throws Exception {
+            switch (forgery) {
+                case FINISHED -> {
+                    if (forger.has(HandshakeMessage.FINISHED)) {
+                        forger.rewrite(HandshakeMessage.FINISHED, (liar, original) -> changed(LyingPeer.finished(liar,
+                                liar.role())));
+                    }
+                }
+                case SIGNATURE -> {
+                    if (forger.has(HandshakeMessage.SERVER_KEY_EXCHANGE)) {
+                        forger.rewrite(HandshakeMessage.SERVER_KEY_EXCHANGE, (liar, original) -> {
+                            var paramsLength = 4 + (original[3] & 0xFF);
+                            var params = java.util.Arrays.copyOf(original, paramsLength);
+                            var content = TlsPrf.concat(liar.clientRandom, liar.serverRandom, params);
+                            var scheme = scheme(original, paramsLength);
+                            var signature = changed(scheme.sign(liar.localCertificate.privateKey(), content));
+                            return TlsPrf.concat(params, new TlsWriter(256).u16(scheme.id()).vector16(signature)
+                                    .toByteArray());
+                        });
+                    } else if (forger.has(HandshakeMessage.CERTIFICATE_VERIFY)) {
+                        forger.rewrite(HandshakeMessage.CERTIFICATE_VERIFY, (liar, original) -> {
+                            var scheme = scheme(original, 0);
+                            var signature = changed(scheme.sign(liar.localCertificate.privateKey(),
+                                    LyingPeer.certificateVerifyContent(liar)));
+                            return new TlsWriter(256).u16(scheme.id()).vector16(signature).toByteArray();
+                        });
+                    }
+                }
+                case COOKIE -> {
+                    if (!forger.has(HandshakeMessage.CLIENT_HELLO)) {
+                        return;
+                    }
+                    var body = forger.body(HandshakeMessage.CLIENT_HELLO);
+                    var version = forger.peer().version;
+                    var cookie = version == DtlsVersion.DTLS_1_3 ? ClientHelloBodies.cookie13(body)
+                            : ClientHelloBodies.cookie12(body);
+                    if (cookie == null || cookie.length == 0) {
+                        return;
+                    }
+                    var forged = changed(cookie.clone());
+                    forger.replace(HandshakeMessage.CLIENT_HELLO, version == DtlsVersion.DTLS_1_3
+                            ? ClientHelloBodies.withCookie13(body, forged) : ClientHelloBodies.withCookie12(body, forged));
+                }
+            }
+        }
+    }
+
+    @TestFactory
+    @DisplayName("the victim refuses a Finished, a signature and a cookie with any one byte changed")
+    Stream<DynamicTest> everyByte() {
+        var tests = new ArrayList<DynamicTest>();
+        for (var forgery : ByteForgery.values()) {
+            for (var flavor : LyingPeer.KeyFlavor.values()) {
+                for (var version : List.of(DtlsVersion.DTLS_1_2, DtlsVersion.DTLS_1_3)) {
+                    for (var role : List.of(DtlsRole.CLIENT, DtlsRole.SERVER)) {
+                        var id = "refuse/" + forgery.id() + "/" + flavor.id + "/"
+                                + (version == DtlsVersion.DTLS_1_3 ? "dtls1.3" : "dtls1.2")
+                                + "/liar-" + role.name().toLowerCase(Locale.ROOT);
+                        var reason = forgery.notApplicable(flavor, version, role);
+                        if (reason != null) {
+                            LEDGER.reject(id, reason);
+                            continue;
+                        }
+                        tests.add(LEDGER.test(id, () -> everyByte(forgery, flavor, version, role)));
+                    }
+                }
+            }
+        }
+        return tests.stream();
+    }
+
+    /// Runs the control of a byte forgery, then one handshake per byte of the value, and fails naming every position
+    /// the victim did not refuse as the RFC requires.
+    private static void everyByte(ByteForgery forgery, LyingPeer.KeyFlavor flavor, DtlsVersion version,
+                                  DtlsRole role) throws Exception {
+        var length = new int[1];
+        var control = new LyingPeer(version, role, flavor, new ByteLie(forgery, -1, length)).run();
+        assertTrue(control.victimComplete() && control.liarComplete() && control.victimFailure() == null,
+                "the control failed, so the harness and not the victim broke the handshake: " + control);
+        assertTrue(length[0] > 0, "the control never reached the value to change");
+        var accepted = new ArrayList<String>();
+        var positions = length[0];
+        for (var position = 0; position < positions; position++) {
+            var seen = new int[1];
+            LyingPeer peer;
+            LyingPeer.Outcome outcome;
+            var attempts = 0;
+            do {
+                // an ECDSA signature is a few bytes shorter in some handshakes: a position past its end is run again
+                peer = new LyingPeer(version, role, flavor, new ByteLie(forgery, position, seen));
+                outcome = peer.run();
+            } while (seen[0] <= position && ++attempts < 16);
+            assertTrue(seen[0] > position, "no handshake of 16 reached byte " + position + " of the value");
+            var last = outcome;
+            var server = peer.server;
+            var refused = !last.victimComplete() && switch (forgery.expectation(version)) {
+                case Expectation.Refuse(var alerts, var source) -> alerts.contains(last.victimAlert());
+                case Expectation.AskAgain(var source) -> last.victimFailure() == null && !server.helloAccepted();
+            };
+            if (!refused) {
+                accepted.add(position + " of " + seen[0] + ": " + outcome);
+            }
+            // a signature of ECDSA varies in length from one handshake to the next: every position of the longest seen
+            positions = Math.max(positions, seen[0]);
+        }
+        assertTrue(accepted.isEmpty(), () -> accepted.size() + " of " + length[0] + " changed bytes were not refused as "
+                + forgery.expectation(version) + " requires: " + String.join("; ", accepted));
     }
 }

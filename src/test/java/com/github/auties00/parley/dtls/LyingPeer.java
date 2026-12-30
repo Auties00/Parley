@@ -185,9 +185,11 @@ final class LyingPeer {
         clientConnection = new DtlsConnection(new Sink(), clientConfig);
         serverConnection = new DtlsConnection(new Sink(), serverConfig);
         client = new ClientHandshake(clientConnection, DtlsCertificateVerifier.fingerprints(
-                (liarRole == DtlsRole.CLIENT ? honestServer : expected).fingerprints()), true);
+                liarRole == DtlsRole.CLIENT ? honestServer.fingerprints() : lie.victimFingerprints(flavor, expected)),
+                true);
         server = new ServerHandshake(serverConnection, DtlsCertificateVerifier.fingerprints(
-                (liarRole == DtlsRole.SERVER ? honestClient : expected).fingerprints()), true);
+                liarRole == DtlsRole.SERVER ? honestClient.fingerprints() : lie.victimFingerprints(flavor, expected)),
+                true);
         sent.put(client, new ArrayList<>());
         sent.put(server, new ArrayList<>());
     }
@@ -665,6 +667,15 @@ final class LyingPeer {
         /// @param role   the liar's role
         default DtlsCertificate victimExpects(KeyFlavor flavor, DtlsRole role) {
             return flavor.honest(role);
+        }
+
+        /// {@return the fingerprints the victim was signalled for the liar; by default those of the certificate it
+        /// expects}
+        ///
+        /// @param flavor   the key type of the run
+        /// @param expected the certificate the victim expects the liar to present
+        default List<DtlsFingerprint> victimFingerprints(KeyFlavor flavor, DtlsCertificate expected) {
+            return expected.fingerprints();
         }
 
         /// {@return the signature schemes the victim offers and accepts, or `null` for the default (every one)}

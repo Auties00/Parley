@@ -43,8 +43,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 ///   same name, which makes the call. The owner's hierarchy is read from the class files the defining loader finds, so
 ///   no class is loaded to answer it; a `super.lock()` call (`invokespecial`) is left as it is.
 ///
-/// Each call carries the site, as a stack frame prints it, so a report names the line. Methods that take no lock are
-/// left as they are.
+/// - a call of a wait without a limit (`CountDownLatch.await()`, `Future.get()`, `BlockingQueue.take()`,
+///   `Condition.await()`, `Object.wait()`, ...) is preceded by the `LockOrder` check of the locks it is made under;
+/// - a `Consumer.accept`, the call of every listener the README lets block, is preceded by `LockOrder.beforeCallback`
+///   with the consumer and the value.
+///
+/// Each call carries the site, as a stack frame prints it, so a report names the line. Methods that take no lock,
+/// wait for nothing and call no consumer are left as they are.
 final class LockOrderTransformer implements ClassFileTransformer {
     private static final ClassDesc LOCK_ORDER = ClassDesc.of(LockOrder.class.getName());
     private static final ClassDesc LOCK = ClassDesc.of("java.util.concurrent.locks.Lock");
@@ -60,6 +65,32 @@ final class LockOrderTransformer implements ClassFileTransformer {
     private static final MethodTypeDesc MONITOR_SITE = MethodTypeDesc.of(ConstantDescs.CD_void,
             ConstantDescs.CD_Object, ConstantDescs.CD_String);
     private static final MethodTypeDesc MONITOR = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object);
+    private static final MethodTypeDesc WAIT_SITE = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String,
+            ConstantDescs.CD_String);
+    private static final MethodTypeDesc CALLBACK_SITE = MethodTypeDesc.of(ConstantDescs.CD_void,
+            ConstantDescs.CD_Object, ConstantDescs.CD_Object, ConstantDescs.CD_String);
+    /// The waits without a limit, as `owner name descriptor`: each has no timeout, so nothing ends it but the event
+    /// it waits for.
+    private static final java.util.Set<String> WAITS = java.util.Set.of(
+            "java/util/concurrent/CountDownLatch await ()V",
+            "java/util/concurrent/Future get ()Ljava/lang/Object;",
+            "java/util/concurrent/CompletableFuture get ()Ljava/lang/Object;",
+            "java/util/concurrent/CompletableFuture join ()Ljava/lang/Object;",
+            "java/util/concurrent/FutureTask get ()Ljava/lang/Object;",
+            "java/util/concurrent/Semaphore acquire ()V", "java/util/concurrent/Semaphore acquire (I)V",
+            "java/util/concurrent/Semaphore acquireUninterruptibly ()V",
+            "java/util/concurrent/CyclicBarrier await ()I",
+            "java/util/concurrent/Phaser arriveAndAwaitAdvance ()I", "java/util/concurrent/Phaser awaitAdvance (I)I",
+            "java/lang/Thread join ()V",
+            "java/util/concurrent/locks/LockSupport park ()V",
+            "java/util/concurrent/locks/LockSupport park (Ljava/lang/Object;)V");
+    /// The queues whose `take()` and `put(Object)` wait without a limit.
+    private static final java.util.Set<String> BLOCKING_QUEUES = java.util.Set.of(
+            "java/util/concurrent/BlockingQueue", "java/util/concurrent/BlockingDeque",
+            "java/util/concurrent/TransferQueue", "java/util/concurrent/LinkedBlockingQueue",
+            "java/util/concurrent/LinkedBlockingDeque", "java/util/concurrent/ArrayBlockingQueue",
+            "java/util/concurrent/SynchronousQueue", "java/util/concurrent/LinkedTransferQueue",
+            "java/util/concurrent/PriorityBlockingQueue", "java/util/concurrent/DelayQueue");
 
     private final String location;
     private final AtomicInteger classes = new AtomicInteger();
@@ -141,11 +172,41 @@ final class LockOrderTransformer implements ClassFileTransformer {
         }
         for (var element : code.get()) {
             if (element instanceof MonitorInstruction
-                    || element instanceof InvokeInstruction invoke && isLockCall(invoke, loader)) {
+                    || element instanceof InvokeInstruction invoke && (isLockCall(invoke, loader)
+                    || waitKind(invoke) != null || isCallback(invoke))) {
                 return true;
             }
         }
         return false;
+    }
+
+    /// {@return how a wait without a limit is checked, `wait`, `condition` or `object`, or `null` for no such wait}
+    static String waitKind(InvokeInstruction invoke) {
+        var owner = invoke.owner().asInternalName();
+        var name = invoke.name().stringValue();
+        var type = invoke.type().stringValue();
+        if (WAITS.contains(owner + " " + name + " " + type)) {
+            return "wait";
+        }
+        if (BLOCKING_QUEUES.contains(owner) && (name.equals("take") && type.equals("()Ljava/lang/Object;")
+                || name.equals("put") && type.equals("(Ljava/lang/Object;)V"))) {
+            return "wait";
+        }
+        if (owner.equals("java/util/concurrent/locks/Condition") && (name.equals("await") || name.equals(
+                "awaitUninterruptibly")) && type.equals("()V")) {
+            return "condition";
+        }
+        if (name.equals("wait") && type.equals("()V") && invoke.opcode() == Opcode.INVOKEVIRTUAL) {
+            return "object";
+        }
+        return null;
+    }
+
+    /// {@return whether a call hands a value to a `Consumer`, the type of every listener the README lets block}
+    static boolean isCallback(InvokeInstruction invoke) {
+        return invoke.opcode() == Opcode.INVOKEINTERFACE
+                && invoke.owner().asInternalName().equals("java/util/function/Consumer")
+                && invoke.name().equalsString("accept") && invoke.type().stringValue().equals("(Ljava/lang/Object;)V");
     }
 
     private boolean isLockCall(InvokeInstruction invoke, ClassLoader loader) {
@@ -290,6 +351,36 @@ final class LockOrderTransformer implements ClassFileTransformer {
                             builder.invokestatic(LOCK_ORDER, name, LOCK_SITE);
                         }
                     }
+                    sites.incrementAndGet();
+                }
+                case InvokeInstruction invoke when waitKind(invoke) != null -> {
+                    var call = invoke.owner().asInternalName().replace('/', '.') + "." + invoke.name().stringValue()
+                            + "()";
+                    switch (waitKind(invoke)) {
+                        case "object" -> {
+                            builder.dup();
+                            builder.ldc(site());
+                            builder.invokestatic(LOCK_ORDER, "beforeObjectWait", MONITOR_SITE);
+                        }
+                        case "condition" -> {
+                            builder.ldc(call);
+                            builder.ldc(site());
+                            builder.invokestatic(LOCK_ORDER, "beforeConditionWait", WAIT_SITE);
+                        }
+                        default -> {
+                            builder.ldc(call);
+                            builder.ldc(site());
+                            builder.invokestatic(LOCK_ORDER, "beforeWait", WAIT_SITE);
+                        }
+                    }
+                    builder.with(element);
+                    sites.incrementAndGet();
+                }
+                case InvokeInstruction invoke when isCallback(invoke) -> {
+                    builder.dup2();
+                    builder.ldc(site());
+                    builder.invokestatic(LOCK_ORDER, "beforeCallback", CALLBACK_SITE);
+                    builder.with(element);
                     sites.incrementAndGet();
                 }
                 case ReturnInstruction _ when synchronizedMethod -> {

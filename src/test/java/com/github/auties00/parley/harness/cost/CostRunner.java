@@ -59,6 +59,7 @@ public final class CostRunner {
                 var after = threads.getCurrentThreadAllocatedBytes();
                 var ticks = WorkCounter.stop();
                 var jdk = WorkCounter.jdkWork();
+                var bulk = WorkCounter.bulkWork();
                 var work = 0L;
                 for (var count : ticks) {
                     work += count;
@@ -67,9 +68,14 @@ public final class CostRunner {
                 for (var count : jdk) {
                     jdkWork += count;
                 }
+                var bulkWork = 0L;
+                for (var count : bulk) {
+                    bulkWork += count;
+                }
                 var allocated = Math.max(0, after - before - overhead);
                 report.append("STEP ").append(step.name()).append(' ').append(size).append(' ').append(work)
-                        .append(' ').append(allocated).append(' ').append(jdkWork).append('\n');
+                        .append(' ').append(allocated).append(' ').append(jdkWork).append(' ').append(bulkWork)
+                        .append('\n');
                 for (var id : busiest(ticks)) {
                     report.append("METHOD ").append(step.name()).append(' ').append(size).append(' ')
                             .append(ticks[id]).append(' ').append(methods.get(id)).append('\n');
@@ -77,6 +83,10 @@ public final class CostRunner {
                 for (var id : busiest(jdk)) {
                     report.append("JDKMETHOD ").append(step.name()).append(' ').append(size).append(' ')
                             .append(jdk[id]).append(' ').append(methods.get(id)).append('\n');
+                }
+                for (var id : busiest(bulk)) {
+                    report.append("BULKMETHOD ").append(step.name()).append(' ').append(size).append(' ')
+                            .append(bulk[id]).append(' ').append(methods.get(id)).append('\n');
                 }
             }
             run.close().run();

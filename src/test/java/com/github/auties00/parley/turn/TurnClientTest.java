@@ -183,22 +183,25 @@ class TurnClientTest {
     @Test
     @DisplayName("records allocations and refusals in parley.TurnAllocation")
     void recorded() throws Exception {
+        // the events of these clients alone: another client of the JVM allocates and fails too
+        var connection = "tur" + java.util.UUID.randomUUID().toString().substring(0, 12);
+        var context = com.github.auties00.parley.diagnostics.LogContext.EMPTY.withConnection(connection);
         try (var jfr = JfrCapture.of("parley.TurnAllocation")) {
-            try (var client = connect(TurnTransport.UDP)) {
+            try (var client = context.call(() -> connect(TurnTransport.UDP))) {
                 var allocation = client.allocate(TurnAllocationOptions.IPV4, TIMEOUT);
-                var event = jfr.await("parley.TurnAllocation", recorded -> "SUCCEEDED".equals(
-                        recorded.getString("outcome")));
+                var event = jfr.await("parley.TurnAllocation", recorded -> connection.equals(recorded.getString(
+                        "connection")) && "SUCCEEDED".equals(recorded.getString("outcome")));
                 assertEquals("ALLOCATE", event.getString("operation"));
                 assertEquals("turn", event.getString("component"));
                 assertTrue(jfr.dumped("parley.TurnAllocation").stream().anyMatch(recorded ->
                         allocation.relayedAddress().toString().equals(recorded.getString("relayedAddress"))));
                 assertTrue(event.getLong("lifetime") > 0);
             }
-            try (var client = TurnClient.connect(server.turnServer(TurnTransport.UDP),
-                    new TurnCredentials(TestTurnServer.USERNAME, "wrong"), stack, MonotonicClock.system(), TIMEOUT)) {
+            try (var client = context.call(() -> TurnClient.connect(server.turnServer(TurnTransport.UDP),
+                    new TurnCredentials(TestTurnServer.USERNAME, "wrong"), stack, MonotonicClock.system(), TIMEOUT))) {
                 assertThrows(TurnException.class, () -> client.allocate(TurnAllocationOptions.IPV4, TIMEOUT));
-                var event = jfr.await("parley.TurnAllocation", recorded -> "FAILED".equals(
-                        recorded.getString("outcome")));
+                var event = jfr.await("parley.TurnAllocation", recorded -> connection.equals(recorded.getString(
+                        "connection")) && "FAILED".equals(recorded.getString("outcome")));
                 assertEquals(401, event.getInt("errorCode"));
             }
         }

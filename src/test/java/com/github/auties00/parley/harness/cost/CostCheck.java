@@ -46,10 +46,13 @@ import java.util.stream.Stream;
 ///
 /// The growth rule cannot see a cost that stays linear but grows by a constant per unit (one more allocation per
 /// packet). Each step and counter is therefore also compared, at the largest size, with its figure in
-/// `per-unit-baseline.tsv` (a resource beside this class): an `approved` row must be met exactly, since both counters
-/// are deterministic; a `proposed` row, recorded from a run and not yet approved by the owner, is a skip whose
-/// reason says how the run compares with it. Every run writes what it measured, in the same form, to
-/// `target/cost/per-unit-observed.tsv`.
+/// `per-unit-baseline.tsv` (a resource beside this class): an `approved` row must be met exactly where its gate
+/// applies (`all`, or the one platform whose figure it is, for a figure that depends on the OS); a `proposed` row,
+/// recorded from a run and not yet approved by the owner, and a missing row are a skip whose reason says how the run
+/// compares with it, and a failure under `parley.harness.strict`. The counters depend on the bytecode the run
+/// executes, and the random values the library draws are fixed in the measuring JVM ([FixedRandom], [CostProbe]),
+/// so that bytecode does not change from one run to the next. Every run writes what it measured, in the same form,
+/// to `target/cost/per-unit-observed.tsv`.
 ///
 /// # Accounting
 ///
@@ -79,7 +82,8 @@ public final class CostCheck {
 
     /// The counters a step is judged by.
     enum Counter {
-        WORK("work", "ticks"), ALLOCATION("allocated", "bytes"), JDK_WORK("jdk-work", "JDK steps");
+        WORK("work", "ticks"), ALLOCATION("allocated", "bytes"), JDK_WORK("jdk-work", "JDK steps"),
+        JDK_BULK("jdk-bulk", "JDK bulk steps");
 
         final String label;
         final String unit;
@@ -128,9 +132,10 @@ public final class CostCheck {
             }
             for (var ceiling : costCase.ceilings()) {
                 for (var size : costCase.sizes()) {
-                    var name = ceiling.step() + " at most " + ceiling.limit(size) + "x " + ceiling.reference()
-                            + " at " + size;
-                    var check = costCase.id() + "/" + ceiling.step() + "/ceiling/" + ceiling.reference() + "/" + size;
+                    var name = ceiling.step() + (ceiling.counter().equals("work") ? "" : " " + ceiling.counter())
+                            + " at most " + ceiling.limit(size) + "x " + ceiling.reference() + " at " + size;
+                    var check = costCase.id() + "/" + ceiling.step() + (ceiling.counter().equals("work") ? "/ceiling/"
+                            : "/ceiling-" + ceiling.counter() + "/") + ceiling.reference() + "/" + size;
                     ledger.plan(check);
                     tests.add(DynamicTest.dynamicTest(name, () -> ledger.run(check,
                             () -> judgeCeiling(measured.report(), ceiling, size))));
@@ -232,7 +237,12 @@ public final class CostCheck {
             skipUnapproved("no baseline: observed " + figure + " " + counter.unit + " for " + units + " units at "
                     + size);
         }
-        // columns: case, step, counter, size, figure, units, status, source
+        // columns: case, step, counter, size, figure, units, status, gate, source
+        if (!baseline[7].equals("all") && !baseline[7].equals(PLATFORM)) {
+            // a row whose figure depends on the OS is compared only where it was measured, not a missing judge here
+            throw new TestAbortedException("the baseline is gated on " + baseline[7] + ", this JVM runs on " + PLATFORM
+                    + ": observed " + figure + " " + counter.unit + " for " + units + " units at " + size);
+        }
         var expected = Long.parseLong(baseline[4]);
         var expectedUnits = Long.parseLong(baseline[5]);
         var comparison = String.format(Locale.ROOT, "observed %d %s for %d units at %d (%.3f per unit), baseline %d "
@@ -264,29 +274,41 @@ public final class CostCheck {
         }
     }
 
-    /// Skips a per-unit check whose baseline is not approved, locally and in CI alike: until the owner approves a
-    /// figure there is nothing to meet, and the skip says how the run compares with the proposal.
+    /// The platform of this JVM as a gate of `per-unit-baseline.tsv` names it, `<os>-<arch>` in lower case
+    /// (`linux-amd64`, `windows-amd64`, `linux-aarch64`, `mac os x-aarch64`).
+    static final String PLATFORM = (System.getProperty("os.name") + "-" + System.getProperty("os.arch"))
+            .toLowerCase(Locale.ROOT);
+
+    /// Ends a per-unit check whose baseline is missing or not approved: until the owner approves a figure there is
+    /// nothing to meet, so it is a skip locally and, under `parley.harness.strict` (the CI test jobs), a failure, an
+    /// outside judge that is missing; either way the message says how the run compares with the proposal.
     private static void skipUnapproved(String reason) {
+        if (Boolean.getBoolean("parley.harness.strict")) {
+            throw new AssertionFailedError(reason);
+        }
         throw new TestAbortedException(reason);
     }
 
     /// Fails unless the work of the ceiling's step at `size` is at most its factor times the work of its reference
     /// step at the same size, and returns the ratio.
     static String judgeCeiling(Report report, CostCase.Ceiling ceiling, int size) {
-        var hostile = report.figure(ceiling.step(), size, Counter.WORK);
-        var ordinary = report.figure(ceiling.reference(), size, Counter.WORK);
+        var counter = ceiling.counter().equals("work") ? Counter.WORK : Counter.ALLOCATION;
+        var hostile = report.figure(ceiling.step(), size, counter);
+        var ordinary = report.figure(ceiling.reference(), size, counter);
         if (ordinary <= 0) {
-            throw new Rejected("no work counted for " + ceiling.reference() + " at " + size);
+            throw new Rejected("no " + counter.label + " counted for " + ceiling.reference() + " at " + size);
         }
         var ratio = (double) hostile / ordinary;
         var limit = ceiling.limit(size);
         if (hostile <= limit * ordinary) {
-            return String.format(Locale.ROOT, "%.2fx %s, at most %.2fx (%d to %d ticks)", ratio,
-                    ceiling.reference(), limit, ordinary, hostile);
+            return String.format(Locale.ROOT, "%.2fx %s, at most %.2fx (%d to %d %s)", ratio,
+                    ceiling.reference(), limit, ordinary, hostile, counter.unit);
         }
         var message = new StringBuilder(String.format(Locale.ROOT,
-                "%s work at size %d is %.2fx that of %s (%d to %d ticks), more than %.2fx (%s)", ceiling.step(), size,
-                ratio, ceiling.reference(), ordinary, hostile, limit, ceiling.source()));
+                "%s %s at size %d is %.2fx that of %s (%d to %d %s), more than %.2fx (%s)", ceiling.step(),
+                counter.label, size, ratio, ceiling.reference(), ordinary, hostile, counter.unit, limit,
+                ceiling.source()));
+        // allocation is not counted per method: the busiest methods by work are listed for it too
         var grown = report.grownMethods(ceiling.reference(), size, ceiling.step(), size, limit, Counter.WORK);
         if (!grown.isEmpty()) {
             message.append("; methods busier than the ordinary step allows:");
@@ -434,13 +456,14 @@ public final class CostCheck {
     /// @param instrumented the classes the measuring JVM instrumented
     record Report(Map<Integer, Long> units, Map<String, long[]> figures,
                   Map<String, Map<String, Long>> methods, Map<String, Map<String, Long>> jdkMethods,
-                  int instrumented) {
+                  Map<String, Map<String, Long>> bulkMethods, int instrumented) {
         /// {@return the report in `text`, rejected unless it holds exactly the steps and sizes `costCase` plans}
         static Report parse(CostCase costCase, String text) {
             var units = new HashMap<Integer, Long>();
             var figures = new HashMap<String, long[]>();
             var methods = new HashMap<String, Map<String, Long>>();
             var jdkMethods = new HashMap<String, Map<String, Long>>();
+            var bulkMethods = new HashMap<String, Map<String, Long>>();
             var steps = new LinkedHashMap<Integer, List<String>>();
             var ended = false;
             var instrumented = 0;
@@ -453,15 +476,17 @@ public final class CostCheck {
                         var size = Integer.parseInt(parts[2]);
                         steps.computeIfAbsent(size, ignored -> new ArrayList<>()).add(parts[1]);
                         var rest = parts[4].split(" ");
-                        if (rest.length != 2) {
-                            throw new Rejected("a step line without its three figures: " + line);
+                        if (rest.length != 3) {
+                            throw new Rejected("a step line without its four figures: " + line);
                         }
                         figures.put(parts[1] + " " + size, new long[]{Long.parseLong(parts[3]),
-                                Long.parseLong(rest[0]), Long.parseLong(rest[1])});
+                                Long.parseLong(rest[0]), Long.parseLong(rest[1]), Long.parseLong(rest[2])});
                     }
                     case "METHOD" -> methods.computeIfAbsent(parts[1] + " " + parts[2], ignored -> new HashMap<>())
                             .put(parts[4], Long.parseLong(parts[3]));
                     case "JDKMETHOD" -> jdkMethods.computeIfAbsent(parts[1] + " " + parts[2],
+                            ignored -> new HashMap<>()).put(parts[4], Long.parseLong(parts[3]));
+                    case "BULKMETHOD" -> bulkMethods.computeIfAbsent(parts[1] + " " + parts[2],
                             ignored -> new HashMap<>()).put(parts[4], Long.parseLong(parts[3]));
                     case "INSTRUMENTED" -> instrumented = Integer.parseInt(parts[1]);
                     case "UNINSTRUMENTED" -> uninstrumented.add(line);
@@ -491,7 +516,7 @@ public final class CostCheck {
                     throw new Rejected("a ceiling names a step the case does not plan: " + ceiling);
                 }
             }
-            return new Report(units, figures, methods, jdkMethods, instrumented);
+            return new Report(units, figures, methods, jdkMethods, bulkMethods, instrumented);
         }
 
         long units(int size) {
@@ -505,7 +530,7 @@ public final class CostCheck {
         /// {@return the busiest methods of `step` at `to` whose `counter` figure grew more than `allowed` from that of
         /// `fromStep` at `from`, with their figures; allocation, not counted per method, lists the work}
         List<String> grownMethods(String fromStep, int from, String step, int to, double allowed, Counter counter) {
-            var table = counter == Counter.JDK_WORK ? jdkMethods : methods;
+            var table = counter == Counter.JDK_WORK ? jdkMethods : counter == Counter.JDK_BULK ? bulkMethods : methods;
             var before = table.getOrDefault(fromStep + " " + from, Map.of());
             var after = table.getOrDefault(step + " " + to, Map.of());
             var grown = new ArrayList<String>();
@@ -513,7 +538,8 @@ public final class CostCheck {
                 var earlier = before.get(entry.getKey());
                 if (earlier == null || entry.getValue() > allowed * earlier) {
                     grown.add(entry.getKey() + ": " + (earlier == null ? "not among the busiest" : earlier) + " -> "
-                            + entry.getValue() + " " + (table == jdkMethods ? "JDK steps" : "ticks"));
+                            + entry.getValue() + " " + (table == jdkMethods ? "JDK steps"
+                            : table == bulkMethods ? "JDK bulk steps" : "ticks"));
                 }
             });
             return grown;

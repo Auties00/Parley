@@ -33,8 +33,9 @@ jobs:
   test:
     name: test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    # The suite takes about 30 minutes on the Linux and Windows runners and longer on macOS
-    timeout-minutes: 75
+    # The suite takes about 30 minutes on the Linux and Windows runners and longer on macOS, and a failed flaky class
+    # runs alone three times after it
+    timeout-minutes: 95
     strategy:
       fail-fast: false
       matrix:
@@ -69,10 +70,17 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python3 .github/scripts/test-accounting.test.py
 
-      # The tests of real-time pacing skip themselves on a host whose short sleeps overshoot (the macOS runners)
-      # On Ubuntu the coverage profile also measures the suite with JaCoCo and fails below the pom's floors
+      # The documents the literal table quotes, at the versions .github/literal-sources.tsv pins
+      - name: Fetch the literal sources
+        run: bash .github/scripts/fetch-literal-sources.sh "$RUNNER_TEMP/literal-sources"
+
+      # The tests of real-time pacing skip themselves on a host whose short sleeps overshoot (the macOS runners); on
+      # the other runners parley.test.realtime.required makes an overshooting host fail them instead
+      # On Ubuntu the coverage profile also measures the suite with JaCoCo and fails below the pom's floors.
+      # A failed test does not stop Maven (maven.test.failure.ignore), so every surefire execution runs and the coverage
+      # floors are checked; the accounting step below fails the job on any failed test
       - name: Test
-        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dparley.forkTimeoutSeconds=4200 -Dparley.fuzz.strict=true 2>&1 | tee maven-test.log
+        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dmaven.test.failure.ignore=true -Dparley.forkTimeoutSeconds=4200 -Dparley.fuzz.strict=true -Dparley.harness.strict=true ${{ matrix.os != 'macos-latest' && '-Dparley.test.realtime.required=true' || '' }} "-Dparley.harness.sources=$RUNNER_TEMP/literal-sources" 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -80,7 +88,7 @@ jobs:
         if: always()
         run: |
           python="$(command -v python3 || command -v python)"
-          "$python" .github/scripts/test-accounting.py check --job "test-${{ matrix.os }}" --log maven-test.log --out "target/test-outcomes/test-${{ matrix.os }}.tsv"
+          "$python" .github/scripts/test-accounting.py check --job "test-${{ matrix.os }}" --log maven-test.log --executions "default-test,heap${{ matrix.os == 'windows-latest' && ',exclusive-bind' || '' }}" --out "target/test-outcomes/test-${{ matrix.os }}.tsv"
 
       - name: Upload the coverage report
         if: always() && matrix.os == 'ubuntu-latest'
@@ -99,6 +107,7 @@ jobs:
           path: |
             target/surefire-reports/
             target/test-accounting/
+            target/cost/
             maven-test.log
           retention-days: 14
 
@@ -128,13 +137,29 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      # A failed test of a class .github/flaky-classes.txt names runs alone three times on this runner after the
+      # suite, so the known-failures matcher can tell a flake (it passes alone) from a regression with its message (it
+      # fails alone too); the job's result does not change
+      - name: Run the failed flaky classes alone
+        if: always()
+        run: bash .github/scripts/isolate-flakes.sh "${{ github.sha }}" -Dparley.forkTimeoutSeconds=1500
+
+      - name: Upload the isolation runs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: isolation-${{ matrix.os }}
+          path: target/isolation/
+          if-no-files-found: ignore
+          retention-days: 14
+
   # The same suite on the scalar byte kernels (the test job runs the vectorized ones, surefire resolving
   # jdk.incubator.vector), in a job of its own so it runs beside the test job; once per architecture is enough, the
   # kernels are pure Java
   scalar:
     name: scalar kernels on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
@@ -153,8 +178,12 @@ jobs:
       - name: Install the pinned dependencies
         run: bash .github/scripts/install-dependencies.sh
 
+      - name: Fetch the literal sources
+        run: bash .github/scripts/fetch-literal-sources.sh "$RUNNER_TEMP/literal-sources"
+
+      # A failed test does not stop Maven, so every surefire execution runs; the accounting step fails the job
       - name: Test on the scalar kernels
-        run: mvn -B -ntp test -Dparley.vector=false -Dparley.forkTimeoutSeconds=3300 -Dparley.fuzz.strict=true 2>&1 | tee maven-test.log
+        run: mvn -B -ntp test -Dparley.vector=false -Dmaven.test.failure.ignore=true -Dparley.forkTimeoutSeconds=3300 -Dparley.fuzz.strict=true -Dparley.harness.strict=true -Dparley.test.realtime.required=true "-Dparley.harness.sources=$RUNNER_TEMP/literal-sources" 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -162,7 +191,7 @@ jobs:
         if: always()
         run: |
           python="$(command -v python3 || command -v python)"
-          "$python" .github/scripts/test-accounting.py check --job "scalar-${{ matrix.os }}" --log maven-test.log --out "target/test-outcomes/scalar-${{ matrix.os }}.tsv"
+          "$python" .github/scripts/test-accounting.py check --job "scalar-${{ matrix.os }}" --log maven-test.log --executions default-test,heap --out "target/test-outcomes/scalar-${{ matrix.os }}.tsv"
 
       - name: Upload the test reports
         if: always()
@@ -172,6 +201,7 @@ jobs:
           path: |
             target/surefire-reports/
             target/test-accounting/
+            target/cost/
             maven-test.log
           retention-days: 14
 
@@ -198,6 +228,22 @@ jobs:
           path: |
             target/thread-dumps/
             target/lock-order/summary-*.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # A failed test of a class .github/flaky-classes.txt names runs alone three times on this runner after the
+      # suite, so the known-failures matcher can tell a flake (it passes alone) from a regression with its message (it
+      # fails alone too); the job's result does not change
+      - name: Run the failed flaky classes alone
+        if: always()
+        run: bash .github/scripts/isolate-flakes.sh "${{ github.sha }}" -Dparley.forkTimeoutSeconds=1500
+
+      - name: Upload the isolation runs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: isolation-scalar-${{ matrix.os }}
+          path: target/isolation/
           if-no-files-found: ignore
           retention-days: 14
 
@@ -228,7 +274,8 @@ jobs:
         run: bash .github/scripts/install-dependencies.sh
 
       - name: Run the hang tests
-        run: mvn -B -ntp test -Phang -Dparley.hang.iterations=10 -Dparley.forkTimeoutSeconds=2400 2>&1 | tee maven-test.log
+        # A failed test does not stop Maven, so hang-known runs after a failure of hang; the accounting step fails the job
+        run: mvn -B -ntp test -Phang -Dmaven.test.failure.ignore=true -Dparley.hang.iterations=10 -Dparley.forkTimeoutSeconds=2400 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -236,7 +283,7 @@ jobs:
         if: always()
         run: |
           python="$(command -v python3 || command -v python)"
-          "$python" .github/scripts/test-accounting.py check --job "hang-${{ matrix.os }}" --log maven-test.log --out "target/test-outcomes/hang-${{ matrix.os }}.tsv"
+          "$python" .github/scripts/test-accounting.py check --job "hang-${{ matrix.os }}" --log maven-test.log --executions hang,hang-known --out "target/test-outcomes/hang-${{ matrix.os }}.tsv"
 
       - name: Upload the test reports
         if: always()
@@ -721,7 +768,9 @@ jobs:
             --jobs test-ubuntu-latest,test-ubuntu-24.04-arm,test-windows-latest,test-macos-latest,scalar-ubuntu-latest,scalar-ubuntu-24.04-arm,hang-ubuntu-latest,hang-windows-latest,hang-macos-latest,chrome-ubuntu-latest,chrome-windows-latest,firefox,safari,codecs \
             outcomes/test-*.tsv outcomes/scalar-*.tsv outcomes/hang-*.tsv outcomes/chrome-*.tsv outcomes/firefox*.tsv outcomes/safari*.tsv outcomes/codecs*.tsv
 
+      # Runs whatever the check above found, so a failure there never hides this one
       - name: Fail the tests no contention round ran
+        if: always()
         run: |
           shopt -s nullglob
           jobs=""
@@ -757,10 +806,13 @@ jobs:
       - name: Install the pinned dependencies
         run: bash .github/scripts/install-dependencies.sh
 
+      # Maven Central answers bursts of requests with 429 Too Many Requests: the resolver retries those, more often and
+      # later than by default
       - name: Build the library and the benchmarks
         run: |
-          mvn -B -ntp -DskipTests install
-          mvn -B -ntp -f jmh/pom.xml package
+          retry='-Daether.connector.http.retryHandler.count=8 -Daether.connector.http.retryHandler.interval=15000'
+          mvn -B -ntp $retry -DskipTests install
+          mvn -B -ntp $retry -f jmh/pom.xml package
 
       # The checkers' own tests, and every benchmark in the jar having an allocation baseline
       - name: Test the allocation and park checks
@@ -827,15 +879,14 @@ jobs:
       - name: Build the release artifacts without signing
         run: mvn -B -ntp -Prelease -Dgpg.skip -DskipTests -Djavadoc.show=private verify
 
-  # The findings of the latest fuzzing run of main (fuzz.yml) whose inputs this commit does not replay, as warnings on
-  # the page of the run; the replay of every saved finding runs in the test job
-  # Fuzzes two targets for ten seconds each through tools/fuzz/fuzz.py, the way fuzz.yml does on every push, so a
-  # change that keeps Jazzer from starting a target (a checker of the test JVMs that does not belong in the fuzzing
-  # one, an option Jazzer refuses) fails here and not first in the fuzzing run
+  # Fuzzes every target for five seconds through tools/fuzz/fuzz.py, two at a time, the way fuzz.yml does on every
+  # push, so a change that keeps Jazzer from starting a target (a checker of the test JVMs that does not belong in the
+  # fuzzing one, an option Jazzer refuses, a resource one target needs, such as the test TURN server, the fixed DTLS
+  # identities or the SFrame vectors) fails here and not first in the fuzzing run
   fuzz-smoke:
     name: fuzzing starts
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -857,9 +908,22 @@ jobs:
       - name: Build the tests and record their class path
         run: python tools/fuzz/fuzz.py build --online
 
-      - name: Fuzz two targets briefly
-        run: python tools/fuzz/fuzz.py budget --no-build --select StunFuzzTargets.message,DtlsFuzzTargets.clientHello12 --time 10
+      - name: Fuzz every target briefly
+        run: python tools/fuzz/fuzz.py budget --no-build --time 5 --jobs 2 --report target/fuzz/smoke-report.tsv
 
+      - name: Upload the fuzzing logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-smoke
+          path: |
+            target/fuzz/*/fuzz.log
+            target/fuzz/smoke-report.tsv
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The findings of the latest fuzzing run of main (fuzz.yml) whose inputs this commit does not replay, as warnings on
+  # the page of the run; the replay of every saved finding runs in the test job
   fuzz-findings:
     name: open fuzzing findings
     runs-on: ubuntu-latest

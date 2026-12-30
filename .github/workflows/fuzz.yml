@@ -6,8 +6,10 @@
 # overlap each start from the corpus the last finished run left, and both their corpora stay: the next run takes
 # every corpus no other one was made from (pipeline.py fetch).
 #
-# FUZZ_SHARDS, the number of machines, is the one parameter of the schedule. It is planned together with the other
-# projects that share the account's job pool, and until it is set the plan fails and nothing is fuzzed.
+# The repository variable FUZZ_SHARDS, the number of machines, is the one parameter of the schedule. It is planned
+# together with the other projects that share the account's job pool, and until it is set a push runs no job at all
+# (the plan job's condition), so an unplanned schedule leaves no failed run behind. A trial by hand names its own
+# machines (the shards input) and runs whether or not the variable is set.
 #
 # It never runs for a pull request: a fork cannot start it, and nothing it reads or writes comes from one. A pull
 # request replays every seed and every saved finding in the tests of ci.yml. No job has a token that can write.
@@ -28,22 +30,27 @@ on:
       select:
         description: Targets, as fuzz.py takes them (empty for all; for a trial only)
         default: ''
+      shards:
+        description: Machines of a trial (empty for the repository variable FUZZ_SHARDS)
+        default: ''
 
 permissions:
   contents: read
 
 env:
   JAVA_VERSION: '26'
-  # The machines a run is spread over, each well under the six hours GitHub gives a job; planned with the projects
-  # that share the job pool. Empty: not planned yet, and the plan job fails.
-  FUZZ_SHARDS: ''
 
 defaults:
   run:
     shell: bash
 
 jobs:
+  # The machines a run is spread over, each well under the six hours GitHub gives a job: the repository variable
+  # FUZZ_SHARDS, planned with the projects that share the job pool, or the shards of a trial. A job condition cannot
+  # read the env context, so the variable is read from vars; without it a push runs nothing, and fuzz and finish,
+  # which need this job, are skipped with it
   plan:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.FUZZ_SHARDS != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -76,9 +83,10 @@ jobs:
           SECONDS_EACH: ${{ inputs.seconds || '1800' }}
           JOBS: ${{ inputs.jobs || '2' }}
           SELECT: ${{ inputs.select }}
+          SHARDS: ${{ inputs.shards || vars.FUZZ_SHARDS }}
         run: >
           python tools/fuzz/pipeline.py plan --time "$SECONDS_EACH" --jobs "$JOBS" --select "$SELECT"
-          ${FUZZ_SHARDS:+--shards "$FUZZ_SHARDS"} --times corpus/times.tsv --out plan.json
+          ${SHARDS:+--shards "$SHARDS"} --times corpus/times.tsv --out plan.json
 
       - uses: actions/upload-artifact@v4
         with:

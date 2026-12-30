@@ -244,6 +244,40 @@ class CheckTest(unittest.TestCase):
         code, output = build.check()
         self.assertEqual(0, code, output)
 
+    TWO_EXECUTIONS = ("[INFO] --- surefire:3.5.2:test (default-test) @ parley ---\n"
+                      "[INFO] Results:\n[WARNING] Tests run: 7, Failures: 0, Errors: 0, Skipped: 2\n"
+                      "[INFO] --- surefire:3.5.2:test (heap) @ parley ---\n"
+                      "[INFO] Results:\n[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0\n")
+
+    def test_every_named_execution_ran(self):
+        build = self.build()
+        with open(build.log, "w", encoding="utf-8") as file:
+            file.write(self.TWO_EXECUTIONS)
+        code, output = build.check("--executions", "default-test,heap")
+        self.assertEqual(0, code, output)
+        self.assertIn("execution heap: 4 test cases, 0 failures, 0 errors, 0 skipped", output)
+
+    def test_an_execution_maven_never_reached_fails(self):
+        # Maven stopped after a failed default-test: heap never started, and its tests are planned nowhere
+        build = self.build()
+        with open(build.log, "w", encoding="utf-8") as file:
+            file.write(self.TWO_EXECUTIONS.split("[INFO] --- surefire:3.5.2:test (heap)")[0]
+                       .replace("Tests run: 7", "Tests run: 11"))
+        code, output = build.check("--executions", "default-test,heap")
+        self.assertNotEqual(0, code)
+        self.assertEqual(["Maven log: the surefire execution heap never started, so none of its tests was planned or "
+                          "run (did Maven stop at a failed execution before it?)"], errors(output))
+
+    def test_an_execution_without_a_summary_fails(self):
+        build = self.build()
+        with open(build.log, "w", encoding="utf-8") as file:
+            file.write(self.TWO_EXECUTIONS.replace("[INFO] Results:\n[INFO] Tests run: 4, Failures: 0, Errors: 0, "
+                                                   "Skipped: 0\n", "[INFO] BUILD FAILURE\n")
+                       .replace("Tests run: 7", "Tests run: 11"))
+        code, output = build.check("--executions", "default-test,heap")
+        self.assertNotEqual(0, code)
+        self.assertIn("execution heap started and wrote no summary", errors(output)[0])
+
     def test_log_without_a_summary_fails(self):
         build = self.build()
         with open(build.log, "w", encoding="utf-8") as file:

@@ -358,6 +358,83 @@ public final class WatchdogProbe {
             }
         }
 
+        /// Waits on a latch, without a limit, while holding a monitor; the latch is open, so it returns at once.
+        public void waitUnderLock() throws InterruptedException {
+            synchronized (a) {
+                new CountDownLatch(0).await();
+            }
+        }
+
+        /// Waits on an open latch with no lock held.
+        public void waitUnlocked() throws InterruptedException {
+            new CountDownLatch(0).await();
+        }
+
+        /// Awaits a condition of the one lock held, which the wait releases; another thread signals it.
+        public void conditionUnderItsLock() throws InterruptedException {
+            awaitSignalled(false);
+        }
+
+        /// Awaits a condition of a lock while holding a monitor too, which the wait does not release.
+        public void conditionUnderTwoLocks() throws InterruptedException {
+            awaitSignalled(true);
+        }
+
+        private void awaitSignalled(boolean underMonitor) throws InterruptedException {
+            var condition = lockA.newCondition();
+            var signalled = new boolean[1];
+            var signaller = Thread.ofPlatform().start(() -> {
+                lockA.lock();
+                try {
+                    signalled[0] = true;
+                    condition.signalAll();
+                } finally {
+                    lockA.unlock();
+                }
+            });
+            if (underMonitor) {
+                synchronized (b) {
+                    awaitOn(condition, signalled);
+                }
+            } else {
+                awaitOn(condition, signalled);
+            }
+            signaller.join(10_000);
+        }
+
+        private void awaitOn(java.util.concurrent.locks.Condition condition, boolean[] signalled) {
+            lockA.lock();
+            try {
+                while (!signalled[0]) {
+                    condition.awaitUninterruptibly();
+                }
+            } finally {
+                lockA.unlock();
+            }
+        }
+
+        /// Calls a listener of the application with an ICE event, which the README lets block, while holding a
+        /// monitor.
+        public void listenerUnderLock() {
+            java.util.function.Consumer<Object> listener = event -> {
+            };
+            synchronized (a) {
+                listener.accept(new com.github.auties00.parley.ice.IceEvent.GatheringStateChanged(
+                        com.github.auties00.parley.ice.IceGatheringState.COMPLETE));
+            }
+        }
+
+        /// Calls the same listener with no lock held, and a consumer of another value under a lock.
+        public void listenerOutsideLock() {
+            java.util.function.Consumer<Object> listener = event -> {
+            };
+            listener.accept(new com.github.auties00.parley.ice.IceEvent.GatheringStateChanged(
+                    com.github.auties00.parley.ice.IceGatheringState.COMPLETE));
+            synchronized (a) {
+                listener.accept("a packet, not an event");
+            }
+        }
+
         public void nestedLoop(int iterations) {
             for (var index = 0; index < iterations; index++) {
                 synchronized (a) {
@@ -411,6 +488,12 @@ public final class WatchdogProbe {
         scenario("consistent", type, constructor.newInstance(), "monitorsAB", "monitorsAB", "locksAB");
         scenario("reentrant", type, constructor.newInstance(), "reentrantAThenB", "monitorsAB");
         scenario("threeLocks", type, constructor.newInstance(), "monitorsAB", "monitorsBC", "monitorsCA");
+        scenario("waitUnderLock", type, constructor.newInstance(), "waitUnderLock", "waitUnderLock");
+        scenario("waitUnlocked", type, constructor.newInstance(), "waitUnlocked");
+        scenario("conditionUnderItsLock", type, constructor.newInstance(), "conditionUnderItsLock");
+        scenario("conditionUnderTwoLocks", type, constructor.newInstance(), "conditionUnderTwoLocks");
+        scenario("listenerUnderLock", type, constructor.newInstance(), "listenerUnderLock");
+        scenario("listenerOutsideLock", type, constructor.newInstance(), "listenerOutsideLock");
         // synchronized methods: x holds itself while calling into y, then y into x
         var x = constructor.newInstance();
         var y = constructor.newInstance();

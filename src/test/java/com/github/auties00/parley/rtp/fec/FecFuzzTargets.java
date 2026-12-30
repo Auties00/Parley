@@ -48,22 +48,69 @@ class FecFuzzTargets {
         }
     }
 
-    /// Decodes a RED payload: the blocks must account for every byte of the payload, a four-byte header per
-    /// redundant block and one byte for the primary (RFC 2198 section 3).
+    /// The RTP timestamp of the RED packets of the target, from which each redundant block's offset is subtracted.
+    private static final long RED_TIMESTAMP = 90_000;
+
+    /// Decodes a RED payload and holds every block to an independent reading of the header list of RFC 2198 section 3:
+    /// a redundant block's header is the F bit, a 7-bit payload type, a 14-bit timestamp offset and a 10-bit block
+    /// length; the primary's is the F bit clear and a 7-bit payload type; the block data follows the last header, in
+    /// header order, and the primary takes what is left.
     private static void red(FuzzRun run, byte[] payload) throws Exception {
-        var blocks = run.value("RED", RtpFormatException.class, () -> Red.decode(ByteBuffer.wrap(payload), 90_000));
+        var blocks = run.value("RED", RtpFormatException.class, () -> Red.decode(ByteBuffer.wrap(payload),
+                RED_TIMESTAMP));
         if (blocks.isEmpty()) {
             return;
         }
         var list = blocks.get();
         run.require(!list.isEmpty() && list.getLast().primary(), () -> "RED blocks without the primary last: " + list);
-        var total = 4 * (list.size() - 1) + 1;
-        for (var block : list) {
-            total += block.data().remaining();
+        var types = new java.util.ArrayList<Integer>();
+        var offsets = new java.util.ArrayList<Integer>();
+        var lengths = new java.util.ArrayList<Integer>();
+        var at = 0;
+        while (true) {
+            var position = at;
+            run.require(at < payload.length, () -> "accepted a RED header list that ends at byte " + position
+                    + " without a primary header (RFC 2198 section 3)");
+            var first = payload[at] & 0xFF;
+            if ((first & 0x80) == 0) {
+                types.add(first & 0x7F);
+                at++;
+                break;
+            }
+            run.require(at + 4 <= payload.length, () -> "accepted a redundant header cut at byte " + position
+                    + " (RFC 2198 section 3: 4 bytes)");
+            var word = (payload[at + 1] & 0xFF) << 16 | (payload[at + 2] & 0xFF) << 8 | payload[at + 3] & 0xFF;
+            types.add(first & 0x7F);
+            offsets.add(word >>> 10);
+            lengths.add(word & 0x3FF);
+            at += 4;
         }
-        var sum = total;
-        run.require(sum == payload.length, () -> "RED blocks of " + sum + " bytes in a payload of " + payload.length
-                + " (RFC 2198 section 3)");
+        var redundant = lengths.size();
+        run.require(list.size() == redundant + 1, () -> list.size() + " blocks for " + (redundant + 1)
+                + " headers (RFC 2198 section 3)");
+        var data = at;
+        for (var index = 0; index < list.size(); index++) {
+            var block = list.get(index);
+            var position = index;
+            var primary = index == redundant;
+            run.require(block.primary() == primary, () -> "block " + position + " primary=" + block.primary());
+            run.require(block.payloadType() == types.get(index), () -> "block " + position + " payload type "
+                    + block.payloadType() + ", RFC 2198 reads " + types.get(position));
+            var offset = primary ? 0 : offsets.get(index);
+            var timestamp = (RED_TIMESTAMP - offset) & 0xFFFF_FFFFL;
+            run.require(block.timestamp() == timestamp, () -> "block " + position + " timestamp " + block.timestamp()
+                    + ", RFC 2198 reads the offset " + offset + ", so " + timestamp);
+            var length = primary ? payload.length - data : lengths.get(index);
+            var start = data;
+            run.require(length >= 0 && start + length <= payload.length, () -> "accepted redundant blocks of more bytes"
+                    + " than the payload holds after its headers (RFC 2198 section 3)");
+            var actual = new byte[block.data().remaining()];
+            block.data().duplicate().get(actual);
+            run.require(java.util.Arrays.equals(actual, Arrays.copyOfRange(payload, start, start + length)),
+                    () -> "block " + position + " holds " + actual.length + " bytes, RFC 2198 reads the " + length
+                            + " bytes at " + start);
+            data += length;
+        }
         run.output("Red");
     }
 

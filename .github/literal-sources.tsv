@@ -1,0 +1,40 @@
+# The documents the literal table quotes (src/test/resources/com/github/auties00/parley/harness/literals/literals.tsv),
+# which LiteralTableTest reads from the directory -Dparley.harness.sources names: the file name it looks for, a URL
+# that serves a version that never changes (an RFC, an archived draft, a dated W3C publication, a WHATWG commit
+# snapshot), and the SHA-256 of what that URL served when the quotes were checked against it. The CI test jobs fetch
+# them with .github/scripts/fetch-literal-sources.sh, which fails on any other content.
+# Columns, separated by tabs: file, URL, SHA-256.
+draft-alvestrand-rmcat-remb-03.txt	https://www.ietf.org/archive/id/draft-alvestrand-rmcat-remb-03.txt	9487cc9f9a486d6620c00fde66c7d054d90f0c1241607e24d272d4da2a39c0b7
+draft-holmer-rmcat-transport-wide-cc-extensions-01.txt	https://www.ietf.org/archive/id/draft-holmer-rmcat-transport-wide-cc-extensions-01.txt	0822907a0c7cdfd9e464b4ab2dacbee781fdd9e50bbc538325479f1e1c05773f
+draft-ietf-rmcat-gcc-02.txt	https://www.ietf.org/archive/id/draft-ietf-rmcat-gcc-02.txt	45e59069bc6fca072cc0f8a68cb55efa5f0b21df9c70ba91726595e945c28e87
+rfc2198.txt	https://www.rfc-editor.org/rfc/rfc2198.txt	86c433f7fae8d5bcee1175f459a1afa14a40fc42730d62013df5e811ee739ce4
+rfc3550.txt	https://www.rfc-editor.org/rfc/rfc3550.txt	4c210e9434b5b4c029e8536ad8991f3709bc3cbfa0999e951bcb4c2143c539e8
+rfc3611.txt	https://www.rfc-editor.org/rfc/rfc3611.txt	a365d4b99a1993b43bd0cefa68ef1b57a27ec716c752e3361cef21415de89f2d
+rfc3711.txt	https://www.rfc-editor.org/rfc/rfc3711.txt	dc58e15fd6f450cd64eb38105362e52e78701ed995b05bf80ca12bb0c3a9c324
+rfc4585.txt	https://www.rfc-editor.org/rfc/rfc4585.txt	5889ac58b83680fe9cc4c602840f336e352d711d663dbf349f06257b8992bdd5
+rfc4733.txt	https://www.rfc-editor.org/rfc/rfc4733.txt	60eebc200b29f0e35e2092e4a28dd0c32e6a8a5bc6e543e915026ee67c72844e
+rfc5104.txt	https://www.rfc-editor.org/rfc/rfc5104.txt	a41abdb27c1fcd0074f5501227b87f02597b4c7269ee9726989e7a3f7a708448
+rfc5246.txt	https://www.rfc-editor.org/rfc/rfc5246.txt	2ebe1b8e651696aeacc8ab3848bedb465505737901ea3b691acf40c392958feb
+rfc5764.txt	https://www.rfc-editor.org/rfc/rfc5764.txt	52a16add6006166ac3bff7898d46289b5e0b132843a19d09bd10edc59b1bab1c
+rfc5905.txt	https://www.rfc-editor.org/rfc/rfc5905.txt	8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268
+rfc6347.txt	https://www.rfc-editor.org/rfc/rfc6347.txt	16c851f2ee94586e653566cc3276c6c58256f0b54f3331a68784a6d55357104b
+rfc6762.txt	https://www.rfc-editor.org/rfc/rfc6762.txt	ede39b2b619d188d0920ebb18bfcb20f4301b05923a1435e9f8408f47da74196
+rfc6904.txt	https://www.rfc-editor.org/rfc/rfc6904.txt	589b92e40dff5680992fdcf4a3c1917603e6324ea2f55009aa360befbe61ca83
+rfc7675.txt	https://www.rfc-editor.org/rfc/rfc7675.txt	301ef56c53015c8e10ba42aac959d467bfc4e784cd2b5dbd59db41b835b949dd
+rfc7714.txt	https://www.rfc-editor.org/rfc/rfc7714.txt	342116b69f55f905522c358e3711cfc3d88a445f5361a8728bb49f72655b5350
+rfc7983.txt	https://www.rfc-editor.org/rfc/rfc7983.txt	be205744e19a0bb4d83f9a37c9d0662d2bfc6f373d1551c468397af46ea4cecc
+rfc8260.txt	https://www.rfc-editor.org/rfc/rfc8260.txt	fc7345af5beafa61a0c46341987c3073bb17cee7acde000c90bfba595349af68
+rfc8285.txt	https://www.rfc-editor.org/rfc/rfc8285.txt	e6fc1f0e6638560b6052f08d548b02b0418bb4f7b1f362a5ec340293e673d60a
+rfc8445.txt	https://www.rfc-editor.org/rfc/rfc8445.txt	60bb913e8c8b2007f284105eef2faa2ea7e359dd4b73d7992557b3b11180065e
+rfc8489.txt	https://www.rfc-editor.org/rfc/rfc8489.txt	3a1c97ec36576fda83b5f39fbe1d033c6c0b934e2209a29bb21b9ace57ef4289
+rfc8656.txt	https://www.rfc-editor.org/rfc/rfc8656.txt	271f4386bcf95cf94a31710dda6816a89cefdc2557581451e6a36d79b93b12b0
+rfc8831.txt	https://www.rfc-editor.org/rfc/rfc8831.txt	86bec13ce9ebb28dfea37ad2ea2ccd771ab7adb9a95668ed8736eee2b028ea5c
+rfc8832.txt	https://www.rfc-editor.org/rfc/rfc8832.txt	64f9addf6ff135f37c5ff8ec5b9b905ad882d6288400af144425cac3df507df5
+rfc8839.txt	https://www.rfc-editor.org/rfc/rfc8839.txt	8c9c5c2af624bfa0a1f781078cbfa76903a990883b92769442b420151e8ec44e
+rfc8841.txt	https://www.rfc-editor.org/rfc/rfc8841.txt	c4942cf98aa4ada20c69655e719dc9d353d45a819b06b294adb2cfa8bb2545b2
+rfc8888.txt	https://www.rfc-editor.org/rfc/rfc8888.txt	50ed7662fb0f803f1569924136a32dbfe12ee6baf6bee562b5a1dc766b315110
+rfc9147.txt	https://www.rfc-editor.org/rfc/rfc9147.txt	04e2142333923e36268eb565ec44bdda4db06390114897b819c2f022cb351ebe
+rfc9260.txt	https://www.rfc-editor.org/rfc/rfc9260.txt	04bdd3255e9e5ddf1e401e9d5d726ec2750e5269cb52485db3f7f4fe77500354
+fetch.html	https://fetch.spec.whatwg.org/commit-snapshots/a6bf6049c21a475a4eb11e747021201174f1d683/	8ca482c49a81629566f24aec29093c6c0354fd129107f793a77de961a0e8377b
+webrtc-priority.html	https://www.w3.org/TR/2021/CR-webrtc-priority-20210318/	10c953dfc7f3e9c0b28f6560e48f4bfd8a38e6ed167ef09ef5e0ea175f07e0c3
+webrtc.html	https://www.w3.org/TR/2025/REC-webrtc-20250313/	2418882f073a871e2f0e8244cba317c51afeb87fd0a7ff67acebac953e02e8b1

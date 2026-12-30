@@ -219,12 +219,16 @@ class DataChannelLiteralsTest {
         return largest;
     }
 
-    private static long absentMaxMessageSize() {
-        var pipe = LoopbackDatagramTransport.pair();
-        try (var transport = SctpTransport.overDatagrams(pipe[0], SctpConfig.defaults())) {
-            transport.negotiate(DtlsRole.CLIENT);
-            return transport.maxMessageSize();
+    /// {@return the `maxMessageSize` the answerer of two real peer connections reports when no description carries
+    /// `a=max-message-size`, where the value of the absent attribute flows: through the peer connection's own transport
+    /// set-up, not an `SctpTransport` negotiated on its own}
+    private static long absentMaxMessageSize() throws Exception {
+        var views = com.github.auties00.parley.it.MaxMessageSizeProbe.absent();
+        if (views[0] != views[1]) {
+            throw new AssertionError("the answerer reads " + views[0] + " and the offerer " + views[1]
+                    + " for the same absent attribute");
         }
+        return views[0];
     }
 
     /// The peer opens `units` channels on fresh streams and Parley takes none: the channels that wait to be taken

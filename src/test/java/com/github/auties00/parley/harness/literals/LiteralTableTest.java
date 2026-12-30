@@ -25,12 +25,17 @@ import static org.junit.jupiter.api.Assertions.fail;
 ///
 /// README and Javadoc quotes are checked against the files of this checkout on every run. RFC, W3C, WHATWG and draft
 /// quotes are checked against copies of those documents in the directory named by `parley.harness.sources`
-/// (`rfc6762.txt`, `webrtc.html`, `webrtc-extensions.html`, `fetch.html`, `draft-ietf-rmcat-gcc-02.txt`); without
-/// the property those quotes are skipped by name, never passed.
+/// (`rfc6762.txt`, `webrtc.html`, `fetch.html`, `draft-ietf-rmcat-gcc-02.txt`, ...: `.github/literal-sources.tsv`
+/// names each with a URL of a version that never changes and its SHA-256); without the property those quotes are
+/// skipped by name, never passed, and under `parley.harness.strict` they fail.
 @DisplayName("the literal table")
 class LiteralTableTest {
     /// The system property naming the directory of source documents.
     static final String SOURCES_PROPERTY = "parley.harness.sources";
+
+    /// The system property that turns the skip of a quote whose source cannot be read into a failure; the CI test
+    /// jobs set it, with the sources of `.github/literal-sources.tsv`.
+    static final String STRICT_PROPERTY = "parley.harness.strict";
 
     private static final Pattern RFC = Pattern.compile("RFC (\\d+).*");
 
@@ -80,16 +85,25 @@ class LiteralTableTest {
             if (local) {
                 assertTrue(Files.exists(document), () -> row.id() + ": " + document + " is missing");
             } else if (sources == null) {
-                Assumptions.abort(row.id() + ": " + SOURCES_PROPERTY + " is not set, so " + row.source()
-                        + " cannot be read");
+                missing(row.id() + ": " + SOURCES_PROPERTY + " is not set, so " + row.source() + " cannot be read");
             } else if (!Files.exists(document)) {
-                Assumptions.abort(row.id() + ": " + document + " is not in " + SOURCES_PROPERTY);
+                missing(row.id() + ": " + document + " is not in " + SOURCES_PROPERTY);
             }
             var html = document.toString().endsWith(".html");
             var text = cache.computeIfAbsent(document.toString(), key -> normalise(read(document), html));
             var quote = normalise(row.quote(), false);
             assertTrue(text.contains(quote), () -> row.id() + ": \"" + row.quote() + "\" is not in " + document);
         }));
+    }
+
+    /// Skips a quote whose source cannot be read, or fails it under [#STRICT_PROPERTY]: an outside judge that is
+    /// missing is a visible skip locally and a failure in CI.
+    private static void missing(String reason) {
+        if (Boolean.getBoolean(STRICT_PROPERTY)) {
+            fail(reason + " (" + STRICT_PROPERTY + " is set: the CI test jobs fetch the sources with"
+                    + " .github/scripts/fetch-literal-sources.sh)");
+        }
+        Assumptions.abort(reason);
     }
 
     /// {@return the file of a source: the README, a main source file, or a copy in the sources directory}

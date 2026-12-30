@@ -48,14 +48,17 @@ the reason (`-Dparley.fuzz.strict=true` makes them fail), and the fuzzing run of
 | `TurnFuzzTargets.channelData` | `ChannelData` over UDP, the TCP framing of the TURN client | RFC 8656 section 12 (channel range, length) and 12.5 (padding on a stream), RFC 8489 section 5 |
 | `DtlsFuzzTargets.<message>12`, `<message>13` (22 targets) | the reader of each handshake message in the side that receives it, DTLS 1.2 and 1.3 | the genuine handshake completes; a handshake whose changed message enters the transcript never completes (RFC 5246 section 7.4.9, RFC 8446 section 4.4.4) |
 | `DtlsFuzzTargets.records` | the record layer, DTLS 1.2 and the 1.3 unified header | an encrypted record is delivered at most once |
-| `DtlsFuzzTargets.reassembler` | the handshake fragment reassembly | every released byte is a byte an offered fragment holds at that offset; messages released in sequence order (RFC 6347 section 4.2.2) |
+| `DtlsFuzzTargets.reassembler` | the handshake fragment reassembly | every released byte is a byte an offered fragment holds at that offset; a message is released only when it is `next_receive_seq`, a hello before the peer is verified within the window a client's retried hellos take (RFC 6347 section 4.2.2) |
 | `RtpFuzzTargets.packet` | `RtpPacket.parse` with RFC 8285 and aliased layouts | an independent reading of RFC 3550 section 5.1 and RFC 8285 accepts exactly the same packets and reads the same fields, CSRCs, payload, padding and extension elements |
-| `RtcpFuzzTargets.compound` | `RtcpPacket.parseCompound` and the parser of every packet type | RFC 3550 section 6.4: an accepted compound has version 2 and fitting lengths everywhere, one packet per header |
+| `RtcpFuzzTargets.compound` | `RtcpPacket.parseCompound` and the parser of every packet type | RFC 3550 section 6.4: an accepted compound has version 2 and fitting lengths everywhere, one packet per header, padding that counts itself; the fields of SR and RR (6.4.1, 6.4.2), SDES (6.5), BYE (6.6), the generic NACK's PID and BLP (RFC 4585 section 6.2.1), PLI (6.3.1), FIR (RFC 5104 section 4.3.1) and REMB read again independently |
 | `ExtensionFuzzTargets.extension`, `dependencyDescriptor` | the 15 header extension parsers, the dependency descriptor with its template structure across packets | the mandatory descriptor fields are the first three bytes (AV1 RTP specification, appendix A.8.2) |
-| `FecFuzzTargets.repair`, `fecDecoder` | RED, ULPFEC, FlexFEC, RTX and FlexFEC retransmissions, the FEC decoder | RED blocks account for every byte (RFC 2198 section 3); RTX restores the OSN and the payload after it (RFC 4588 section 4); a recovered packet is RTP of the protected stream |
+| `FecFuzzTargets.repair`, `fecDecoder` | RED, ULPFEC, FlexFEC, RTX and FlexFEC retransmissions, the FEC decoder | every RED block's payload type, timestamp offset, length and bytes as an independent reading of the header list of RFC 2198 section 3 gives them; RTX restores the OSN and the payload after it (RFC 4588 section 4); a recovered packet is RTP of the protected stream |
 | `PayloadFuzzTargets.h264`, `h265`, `vp8`, `vp9`, `av1`, `genericVideo`, `audio` | every depacketizer, the `a=fmtp` parameters of its stream, G.711, `telephone-event`, comfort noise | a frame has the RTP timestamp of its packets; the events of RFC 4733 section 2.3 |
 | `SdpFuzzTargets.description`, `attribute` | `SessionDescription.parse`, every typed attribute | an attribute value never throws |
 | `IceFuzzTargets.candidate` | `IceCandidate.parse` | the component range of RFC 8445 section 5.1.2.1 |
+| `IceFuzzTargets.mux` | the reader of the shared UDP port before authentication: `IceUdpMux.isStunHeader`, `localUfrag`, the transaction key | the first byte of RFC 7983 section 7 and the header of RFC 8489 section 5; the local fragment as the first `USERNAME` attribute's part before its colon (RFC 8489 section 14.3, RFC 8445 section 7.2.2), and as `StunMessage.decode` reads it; the 96-bit transaction id |
+| `NetFuzzTargets.demux` | `PacketClassifier.RFC7983`, `DatagramDemux` | the ranges of RFC 7983 section 7, every datagram delivered once, unchanged, to the route of its class |
+| `SrtpFuzzTargets.unprotect` | the SRTP and SRTCP receive path of `SrtpTransport`: header and SSRC, cryptex, the rollover counter and index estimate, the SRTCP `E` bit and index | RFC 3711: a protected packet unprotects once to what was protected (section 3.3), a packet with any byte changed never does (3.4), a replay is dropped (3.3.2), and bytes never protected never unprotect; under the keys of RFC 3711 appendix B.3 and RFC 7714 section 16.1 |
 | `DcepFuzzTargets.message` | `DcepMessage.parse` | the header fields and the UTF-8 label and protocol of RFC 8832 section 5.1 |
 | `MdnsFuzzTargets.message` | `MdnsMessage.decode` | `OPCODE` and `RCODE` zero (RFC 6762 sections 18.3 and 18.11), header counts |
 | `SFrameFuzzTargets.decrypt`, `header` | `SFrameContext.decrypt`, the RFC 9605 header codec | the RFC 9605 Appendix C.3 ciphertexts decrypt to its plaintext; a frame decrypts once; the header of section 4.3 read independently |
@@ -69,8 +72,10 @@ genuine handshake, which must complete.
 
 ## Input sizes, budgets and seeds
 
-`targets.tsv` gives for every target the largest input, which libFuzzer mutates up to (`-max_len`), the size of a
-realistic input of its format and not a blanket cap; the seconds one input may take before it is a finding, in a replay
+`targets.tsv` gives for every target the largest input, which libFuzzer mutates up to (`-max_len`), not a blanket cap:
+for a parser of datagrams or stream frames the network delivers, what its receive path admits from an attacker (up to
+the 64 KiB a datagram of the ICE and TURN framing holds, with the size of a genuine input in the reason), and for a
+parser of signalled text or of a format bounded by its own fields, the size of a realistic input of its format; the seconds one input may take before it is a finding, in a replay
 and while fuzzing (`-timeout`); and the parsers it covers. A new target needs a row, and the build fails without one.
 
 Seeds are committed under `src/test/resources/<package>/<Class>Inputs/<method>/`, where Jazzer looks for them. Every
@@ -124,15 +129,30 @@ line per target and exits with 1 when one found something, tried no new input, o
 ## The run of every push
 
 `.github/workflows/fuzz.yml` fuzzes every target for 30 minutes on every push to `main`, the replay of its corpus not
-counted, with no reduced run anywhere. `pipeline.py plan` spreads the targets over `FUZZ_SHARDS` machines (each fuzzing
-two targets at a time, the longest first, each machine under the six hours of a job), the one parameter of the
-schedule: it is planned with the projects that share the account's job pool, and until it is set the plan fails and
-nothing is fuzzed. No run is cancelled by a newer push. Every machine starts from the corpus the earlier runs left and
-gives back what it found; the last job merges the corpus, names the findings no build replays yet, and holds the run to
-its plan: it fails unless every target was planned, fuzzed for its whole time and found nothing, and states how many
-targets were planned, run, skipped and rejected.
+counted, with no reduced run anywhere. `pipeline.py plan` spreads the targets over the machines of the repository
+variable `FUZZ_SHARDS` (each fuzzing two targets at a time, the longest first, each machine under the six hours of a
+job), the one parameter of the schedule: it is planned with the projects that share the account's job pool, and until
+it is set a push runs no job of the workflow at all. A trial by hand (`workflow_dispatch`) names its own machines in
+its `shards` input, and its targets in `select`. No run is cancelled by a newer push. Every machine starts from the
+corpus the earlier runs left and gives back what it found; the last job merges the corpus, names the findings no build
+replays yet, and holds the run to its plan: it fails unless every target was planned, fuzzed for its whole time and
+found nothing. It states how many targets were planned, run (clean or failed), skipped (their machine left no row) and
+rejected (refused by the plan: planned twice, or no target of this commit), and checks those counts against records
+made apart from each other: every row of a machine's report must be a target that machine planned, no target may be
+reported by two machines, and each machine's rows must agree with the line its `budget` wrote (`# planned N, run R`).
 
-With 46 targets of 30 minutes and the start, replay and pruning around each (about 35 minutes a target until a run
+With 54 targets of 30 minutes and the start, replay and pruning around each (about 35 minutes a target until a run
 has measured them), a run is about 27 target-hours, or about 14 machine-hours at two targets a machine: at least 3
 shards of about 5 hours (`pipeline.py plan --shards 2` refuses the 7 hours two would need), 4 of about 3.2, 6 of about
 2.1 or 8 of about 1.5.
+
+## What no target fuzzes yet
+
+- The SCTP chunks of a data channel's association are parsed by the `sctp` library (the commit
+  `.github/dependencies.txt` pins), behind the DTLS records `DtlsFuzzTargets.established` fuzzes; Parley has no target
+  over the association's receive of a decrypted payload, and nothing here says that the library fuzzes its own chunks.
+  A target needs an established association to address its packets to (its verification tag and the CRC-32c of each
+  packet), which the structured fuzzing of phase B builds.
+- The RFC 4571 framing of ICE-TCP (`IcePath`'s frame reader, `IceTcpMux.classify`) reads from a `StreamConnection`;
+  its frames reach the STUN readers `IceFuzzTargets.mux` and `StunFuzzTargets.message` fuzz, and the framing itself
+  is left to phase B, through a byte-array connection.

@@ -1353,21 +1353,24 @@ class RtpSessionTest {
         @DisplayName("records the feedback of each stream in the parley.RtcpFeedback event of the period")
         void feedbackRecorded() throws Exception {
             try (var jfr = JfrCapture.of("parley.RtcpFeedback")) {
-                var pair = new Pair();
+                // the events of this pair alone: another session of the JVM may send feedback for the same SSRC
+                var connection = "rtc" + java.util.UUID.randomUUID().toString().substring(0, 12);
+                var pair = com.github.auties00.parley.diagnostics.LogContext.EMPTY.withConnection(connection)
+                        .call(Pair::new);
                 var feedback = Set.of(FeedbackMechanism.NACK, FeedbackMechanism.PLI);
                 var stream = pair.left.createSendStream(video().feedback(feedback).build());
                 var rx = pair.receive(videoReceiver().ssrc(VIDEO_SSRC).feedback(feedback).build());
                 rx.requestKeyFrame(KeyFrameMethod.PLI);
                 rx.requestRetransmission(List.of(1, 2));
                 pair.net.deliver();
-                var sent = jfr.await("parley.RtcpFeedback", event -> "sent".equals(event.getString("direction"))
-                        && event.getLong("plis") > 0);
+                var sent = jfr.await("parley.RtcpFeedback", event -> connection.equals(event.getString("connection"))
+                        && "sent".equals(event.getString("direction")) && event.getLong("plis") > 0);
                 assertEquals(VIDEO_SSRC, sent.getLong("ssrc"));
                 assertEquals("rtp", sent.getString("component"));
-                jfr.await("parley.RtcpFeedback", event -> "sent".equals(event.getString("direction"))
-                        && event.getLong("nacks") > 0);
-                var received = jfr.await("parley.RtcpFeedback",
-                        event -> "received".equals(event.getString("direction")) && event.getLong("plis") > 0);
+                jfr.await("parley.RtcpFeedback", event -> connection.equals(event.getString("connection"))
+                        && "sent".equals(event.getString("direction")) && event.getLong("nacks") > 0);
+                var received = jfr.await("parley.RtcpFeedback", event -> connection.equals(event.getString(
+                        "connection")) && "received".equals(event.getString("direction")) && event.getLong("plis") > 0);
                 assertEquals("v", received.getString("mid"));
                 assertEquals(1, stream.statistics().pliCount());
             }

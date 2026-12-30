@@ -25,7 +25,21 @@ public record CostCase(String id, Class<? extends CostWorkload> workload, int[] 
     /// @param factor    the most `step` may cost, in multiples of `reference`, per size unit when `perSize`
     /// @param perSize   whether the bound grows with the size
     /// @param source    where the factor comes from
-    public record Ceiling(String step, String reference, double factor, boolean perSize, String source) {
+    /// @param counter   the counter compared, `work` (ticks) or `allocated` (bytes)
+    public record Ceiling(String step, String reference, double factor, boolean perSize, String source,
+                          String counter) {
+        /// A ceiling of the work counter.
+        public Ceiling(String step, String reference, double factor, boolean perSize, String source) {
+            this(step, reference, factor, perSize, source, "work");
+        }
+
+        /// Checks the counter.
+        public Ceiling {
+            if (!counter.equals("work") && !counter.equals("allocated")) {
+                throw new IllegalArgumentException("a ceiling compares work or allocated: " + counter);
+            }
+        }
+
         /// {@return the most `step` may cost at `size`, in multiples of `reference`}
         public double limit(int size) {
             return perSize ? factor * size : factor;
@@ -66,6 +80,16 @@ public record CostCase(String id, Class<? extends CostWorkload> workload, int[] 
     /// {@return this case with one more ceiling, `factor` times the size times `reference`}
     public CostCase withCeilingPerSize(String step, String reference, double factor, String source) {
         return with(new Ceiling(step, reference, factor, true, source));
+    }
+
+    /// {@return this case with one more ceiling of the bytes allocated, `factor` times `reference` at every size}
+    public CostCase withAllocationCeiling(String step, String reference, double factor, String source) {
+        return with(new Ceiling(step, reference, factor, false, source, "allocated"));
+    }
+
+    /// {@return this case with one more ceiling of the bytes allocated, `factor` times the size times `reference`}
+    public CostCase withAllocationCeilingPerSize(String step, String reference, double factor, String source) {
+        return with(new Ceiling(step, reference, factor, true, source, "allocated"));
     }
 
     private CostCase with(Ceiling ceiling) {

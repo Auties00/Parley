@@ -349,7 +349,10 @@ class AudioPlayoutBufferTest {
     @DisplayName("reports a lost frame as missing and a late one as discarded")
     void lossAndLate() throws Exception {
         var jfr = JfrCapture.of("parley.AudioPlayout");
-        var buffer = opus(AudioPlayoutConfig.defaults().withDelayRange(Duration.ofMillis(20), Duration.ofSeconds(1)));
+        // the event of this buffer alone: another buffer of the JVM may report late packets too
+        var connection = "los" + java.util.UUID.randomUUID().toString().substring(0, 12);
+        var buffer = com.github.auties00.parley.diagnostics.LogContext.EMPTY.withConnection(connection).call(() ->
+                opus(AudioPlayoutConfig.defaults().withDelayRange(Duration.ofMillis(20), Duration.ofSeconds(1))));
         var outcomes = new ArrayList<AudioPlayout>();
         for (var i = 0; i < 10; i++) {
             if (i != 4) {
@@ -366,7 +369,8 @@ class AudioPlayoutBufferTest {
         var statistics = buffer.statistics();
         assertEquals(1, statistics.packetsLate());
         try (jfr) {
-            var event = jfr.await("parley.AudioPlayout", recorded -> recorded.getLong("packetsLate") > 0);
+            var event = jfr.await("parley.AudioPlayout", recorded -> connection.equals(recorded.getString("connection"))
+                    && recorded.getLong("packetsLate") > 0);
             assertEquals(1, event.getLong("packetsLate"));
             assertEquals("jitter", event.getString("component"));
         }

@@ -182,6 +182,8 @@ public final class TestTurnServer implements AutoCloseable {
 
     /// ChannelBind requests.
     private final AtomicInteger channelBinds = new AtomicInteger();
+    /// The channel number of every ChannelBind request received, valid or not, in arrival order.
+    private final java.util.List<Integer> channelNumbersRequested = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     /// Send indications relayed.
     private final AtomicInteger sendIndications = new AtomicInteger();
@@ -431,6 +433,11 @@ public final class TestTurnServer implements AutoCloseable {
     /// {@return the ChannelBind requests granted}
     public int channelBinds() {
         return channelBinds.get();
+    }
+
+    /// {@return the channel number of every ChannelBind request received, valid or not, in arrival order}
+    public java.util.List<Integer> channelNumbersRequested() {
+        return java.util.List.copyOf(channelNumbersRequested);
     }
 
     /// {@return the Send indications relayed}
@@ -881,6 +888,7 @@ public final class TestTurnServer implements AutoCloseable {
             return request.errorResponse(ErrorCode.ALLOCATION_MISMATCH, "Allocation Mismatch", List.of());
         }
         var channel = request.attribute(StunAttribute.ChannelNumber.class).map(StunAttribute.ChannelNumber::channel);
+        channel.ifPresent(channelNumbersRequested::add);
         var peer = request.attribute(StunAttribute.XorPeerAddress.class).map(StunAttribute.XorPeerAddress::address);
         if (channel.isEmpty() || peer.isEmpty() || channel.get() < 0x4000 || channel.get() > 0x4FFF) {
             return request.errorResponse(ErrorCode.BAD_REQUEST, "Bad Request", List.of());

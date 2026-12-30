@@ -100,7 +100,8 @@ public final class FuzzRun {
     }
 
     /// Runs a step whose entry point documents an unchecked exception for bad input, which is accepted as a
-    /// rejection only through a row of `fuzz-differences.tsv` ([FuzzDifferences]).
+    /// rejection only through a row of `fuzz-differences.tsv` ([FuzzDifferences]), and only when neither the
+    /// exception nor any of its causes is an internal failure ([Fuzz#checkCaught]).
     ///
     /// @param name       the step, for messages
     /// @param difference the id of the row that names the documented exception
@@ -121,7 +122,10 @@ public final class FuzzRun {
             if (exception.getClass() != documented && !documentedSubclass(exception, documented)) {
                 throw exception;
             }
+            // the documented exception itself is vetted too, not only its causes: an IllegalArgumentException a JDK
+            // method throws on arguments of Parley's making is the same class as the documented one
             Fuzz.check(target + ": " + name, exception);
+            Fuzz.checkCaught(target + ": " + name, exception);
             rejections.add(name + ": " + exception);
             if (!differences.contains(difference)) {
                 differences.add(difference);

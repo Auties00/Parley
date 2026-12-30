@@ -115,8 +115,11 @@ class IceTimingTest {
                 .clock(time).scheduler(time.scheduler()).tcpCandidates(false).role(IceRole.CONTROLLING);
         var second = IceAgent.builder().networkStack(new MemoryNetworkStack(network, List.of(address("10.0.0.2"))))
                 .clock(time).scheduler(time.scheduler()).tcpCandidates(false).role(IceRole.CONTROLLED);
+        // the events of these agents alone: another agent of the JVM may lose consent too
+        var connection = "con" + java.util.UUID.randomUUID().toString().substring(0, 12);
         try (var jfr = JfrCapture.of("parley.IceConsentExpired", "parley.IceTransportState");
-             var peers = new IceTestPeers(first, second, candidate -> true, candidate -> true)) {
+             var peers = com.github.auties00.parley.diagnostics.LogContext.EMPTY.withConnection(connection)
+                     .call(() -> new IceTestPeers(first, second, candidate -> true, candidate -> true))) {
             peers.gather();
             await(() -> peers.first.localCandidates().size() == 1 && peers.second.localCandidates().size() == 1
                     && !peers.first.remoteCandidates().isEmpty() && !peers.second.remoteCandidates().isEmpty());
@@ -142,13 +145,15 @@ class IceTimingTest {
             assertTrue(time.nanos() - dropped >= Duration.ofSeconds(24).toNanos(), "FAILED needs 30 s without consent");
             assertTrue(peers.first.selectedPair().isEmpty());
             assertTrue(peers.firstEvents.contains(new IceEvent.StateChanged(IceTransportState.DISCONNECTED)));
-            var expired = jfr.await("parley.IceConsentExpired", _ -> true);
+            var expired = jfr.await("parley.IceConsentExpired", event -> connection.equals(event.getString(
+                    "connection")));
             assertTrue(expired.getDuration("silence").compareTo(Duration.ofSeconds(30)) >= 0);
             assertEquals("ice", expired.getString("component"));
             assertTrue(jfr.dumped("parley.IceConsentExpired").stream()
+                    .filter(event -> connection.equals(event.getString("connection")))
                     .anyMatch(event -> event.getString("localCandidate").startsWith("host udp 10.0.0.1:")));
-            jfr.await("parley.IceTransportState", event -> "DISCONNECTED".equals(event.getString("previousState"))
-                    && "FAILED".equals(event.getString("state")));
+            jfr.await("parley.IceTransportState", event -> connection.equals(event.getString("connection"))
+                    && "DISCONNECTED".equals(event.getString("previousState")) && "FAILED".equals(event.getString("state")));
         }
     }
 

@@ -245,19 +245,23 @@ class DtlsFuzzTargets {
 
     /// Handshake fragments separated by the packet marker, each the 12-byte header of RFC 6347 section 4.2.2 and its
     /// bytes, offered in epoch 0 to one reassembler; the first byte of the input relaxes it (bit 0), as once the
-    /// peer is verified. Every released message must come after the one released before it, have the length its fragments
-    /// declare, and hold at each offset a byte some offered fragment of it holds there.
+    /// peer is verified. Every released message must be next_receive_seq (RFC 6347 section 4.2.2), or before the
+    /// peer is verified a hello within the window a client's retried hellos take, have the length its fragments
+    /// declare, and hold at each offset a byte some offered fragment of it holds there: a message is released only
+    /// once it is complete.
     @FuzzTest
     void reassembler(byte[] data) throws Exception {
         var run = Fuzz.start();
         var input = FuzzBytes.of(data);
         var reassembler = new HandshakeReassembler();
-        if ((input.u8() & 1) == 1) {
+        var relaxed = (input.u8() & 1) == 1;
+        if (relaxed) {
             reassembler.relax();
         }
         var offered = new HashMap<Integer, List<int[]>>();
         var bytes = new HashMap<Integer, List<byte[]>>();
-        var last = -1;
+        // next_receive_seq of RFC 6347 section 4.2.2, kept here apart from the reassembler's own
+        var next = 0;
         for (var fragment : input.packets()) {
             if (fragment.length < HandshakeMessage.DTLS_HEADER_LENGTH) {
                 run.reject("fragment: shorter than the header");
@@ -283,16 +287,33 @@ class DtlsFuzzTargets {
             bytes.computeIfAbsent(seq, k -> new ArrayList<>()).add(body);
             for (var received = reassembler.poll(); received.isPresent(); received = reassembler.poll()) {
                 var message = received.get().message();
-                var previous = last;
-                run.require(message.messageSeq() > previous, () -> "released message " + message.messageSeq()
-                        + " after message " + previous + " (RFC 6347 section 4.2.2: in sequence order)");
-                last = message.messageSeq();
+                var expected = next;
+                var released = message.messageSeq();
+                if (relaxed || !isHello(message.type())) {
+                    // once the peer is verified, and for any message but a hello before, a message is released only
+                    // when it is next_receive_seq: never one past a message still missing
+                    run.require(released == expected, () -> "released message " + released + " while " + expected
+                            + " is the next expected (RFC 6347 section 4.2.2)");
+                } else {
+                    // before the peer is verified, a hello may take any of the next HELLO_WINDOW numbers: each hello a
+                    // client sends after a HelloVerifyRequest or a HelloRetryRequest takes the next one (RFC 6347
+                    // section 4.2.2, RFC 9147 section 5.2); the reassembler's documented window is 8 such hellos
+                    run.require(released >= expected && released < expected + 8, () -> "released hello " + released
+                            + " outside the 8 numbers from " + expected + " a hello may take");
+                }
+                next = released + 1;
                 checkBytes(run, message, offered.get(message.messageSeq()), bytes.get(message.messageSeq()));
                 run.output("Reassembled");
             }
         }
         reassembler.bufferedBytes();
         reassembler.retainedBytes();
+    }
+
+    /// {@return whether a handshake type is a hello: `ClientHello` (1), `ServerHello` (2) or `HelloVerifyRequest` (3),
+    /// RFC 6347 section 4.3.2}
+    private static boolean isHello(int type) {
+        return type == 1 || type == 2 || type == 3;
     }
 
     /// Requires that every byte of a released message is the byte some offered fragment of it holds at that offset.

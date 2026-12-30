@@ -77,13 +77,30 @@ class CostLimitsTest {
         return CostCheck.of("cost-rtp", List.of(
                 // 18 to 288 blocks: 288 of four bytes is the most that fit a 1200-byte packet
                 CostCase.of("red-blocks", RtpCostWorkloads.RedBlocks.class, 18, "ordinary", "receive")
-                        .withCeilingPerSize("receive", "ordinary", RED_BLOCK_CEILING, RED_CEILING_SOURCE),
+                        .withCeilingPerSize("receive", "ordinary", RED_BLOCK_CEILING, RED_CEILING_SOURCE)
+                        .withAllocationCeilingPerSize("receive", "ordinary", RED_BLOCK_CEILING, RED_CEILING_SOURCE),
                 // 500 to 8000 past the newest packet: past the 288 blocks' reach, so every block's place lies beyond
                 // the packets taken, at every size
                 CostCase.of("red-distance", RtpCostWorkloads.RedDistance.class, 500, "ordinary", "receive")
-                        .withCeiling("receive", "ordinary", RED_BLOCK_CEILING * RED_BLOCKS, RED_CEILING_SOURCE),
+                        .withCeiling("receive", "ordinary", RED_BLOCK_CEILING * RED_BLOCKS, RED_CEILING_SOURCE)
+                        .withAllocationCeiling("receive", "ordinary", RED_BLOCK_CEILING * RED_BLOCKS,
+                                RED_CEILING_SOURCE),
                 CostCase.of("red-after-dropout", RtpCostWorkloads.RedAfterDropout.class, 500, "ordinary", "receive")
-                        .withCeiling("receive", "ordinary", RED_BLOCK_CEILING * RED_BLOCKS, RED_CEILING_SOURCE)));
+                        .withCeiling("receive", "ordinary", RED_BLOCK_CEILING * RED_BLOCKS, RED_CEILING_SOURCE)
+                        .withAllocationCeiling("receive", "ordinary", RED_BLOCK_CEILING * RED_BLOCKS,
+                                RED_CEILING_SOURCE),
+                // 250 to 4000 packets through the receive path, after a history of 3000
+                CostCase.of("rtp-received", RtpCostWorkloads.Received.class, 250, "receive")));
+    }
+
+    @TestFactory
+    @DisplayName("decoding and encoding STUN messages")
+    Stream<DynamicNode> stun() {
+        return CostCheck.of("cost-stun", List.of(
+                // 500 to 8000 attributes of eight bytes: 64,000 bytes at the largest, under the 65,535 the 16-bit
+                // message length allows (RFC 8489 section 5)
+                new CostCase("stun-attributes", com.github.auties00.parley.stun.StunCostWorkloads.Attributes.class,
+                        new int[]{500, 2000, 8000}, List.of("decode", "encode"))));
     }
 
     @TestFactory

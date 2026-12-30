@@ -20,8 +20,8 @@ Commands:
         what there was and what was found
   verify --plan FILE --shards DIR
         fails unless every target was planned, and every planned target was fuzzed for its whole time and found
-        nothing: the run states how many targets it planned, ran, skipped and rejected, and fails when these do not
-        add up
+        nothing: the run states how many targets it planned, ran (clean or failed), skipped and rejected, and fails
+        when these, the rows of each machine's report and the budget line it wrote, do not agree
 """
 import argparse
 import csv
@@ -74,7 +74,7 @@ def plan(targets, times, duration, jobs, shards):
         sys.exit(f'{duration} s are no time to fuzz')
     if shards is None or shards <= 0:
         sys.exit('the shard count is not planned yet: it is set together with the projects that share the job pool'
-                 ' (FUZZ_SHARDS in .github/workflows/fuzz.yml)')
+                 ' (the repository variable FUZZ_SHARDS, read by .github/workflows/fuzz.yml)')
     lanes = shards * jobs
     chosen = [[] for _ in range(lanes)]
     loads = [0.0] * lanes
@@ -158,12 +158,31 @@ def collect(plan_file, name, out):
 
 
 def rows(shards):
-    """Returns the measurements of all shards by target."""
+    """Returns the measurements of all shards by target, for merging; a target two shards report keeps the last."""
+    found = {}
+    for reported in reports(shards).values():
+        for row in reported['rows']:
+            found[row['target']] = row
+    return found
+
+
+BUDGET_LINE = re.compile(r'^# planned (\d+), run (\d+)\s*$')
+
+
+def reports(shards):
+    """Returns what each shard reported, by shard name (the artifact fuzz-shard-<name>): its rows, in order, and the
+    counts its budget wrote at the end of the report (`# planned N, run R`), or None when it wrote none."""
     found = {}
     for file in sorted(Path(shards).glob('*/report.tsv')):
-        with open(file, encoding='utf-8', newline='') as source:
-            for row in csv.DictReader(source, delimiter='\t'):
-                found[row['target']] = row
+        name = re.sub(r'^fuzz-shard-', '', file.parent.name)
+        lines = file.read_text(encoding='utf-8').splitlines()
+        budget = None
+        for line in lines:
+            match = BUDGET_LINE.match(line)
+            if match:
+                budget = (int(match.group(1)), int(match.group(2)))
+        table = [line for line in lines if line and not line.startswith('#')]
+        found[name] = {'rows': list(csv.DictReader(table, delimiter='\t')), 'budget': budget}
     return found
 
 
@@ -268,38 +287,88 @@ def merge(previous, shards, out):
     print(f'corpus: {found} inputs of this run, {kept} kept for targets that were not pruned')
 
 
-def verify(planned, measured, discovered):
-    """Returns the lines of the page and whether the run is clean, from the plan, the measurements by target and the
-    names of every target there is."""
+def verify(planned, reported, discovered):
+    """Returns the lines of the page and whether the run is clean, from the plan, what each shard reported (as
+    `reports` returns it) and the names of every target there is.
+
+    The counts come from records made apart from each other, so they can disagree: the plan names what was planned
+    and by which machine, each machine's report holds a row per target it fuzzed, and its budget line what that
+    machine believed it planned and ran. A target is rejected when the plan cannot be fuzzed as written (planned twice,
+    or no target of this commit), skipped when its machine left no row for it, and run otherwise, clean or failed."""
     names = [target for entry in planned['shards'] for target in entry['targets']]
+    owner = {}
     bad = []
+    rejected = []
     if not names or not planned['time'] > 0:
         bad.append(('the plan', 'it holds no target or no time: nothing was fuzzed'))
-    if len(set(names)) != len(names):
-        bad.append(('the plan', 'a target is planned twice'))
+    for entry in planned['shards']:
+        for target in entry['targets']:
+            if target in owner:
+                rejected.append(target)
+                bad.append((target, f'planned twice, on {owner[target]} and {entry["name"]}'))
+            elif target not in discovered:
+                rejected.append(target)
+                bad.append((target, 'planned, but no target of this commit'))
+            else:
+                owner[target] = entry['name']
     missing = [] if planned.get('selected') else sorted(set(discovered) - set(names))
     for name in missing:
         bad.append((name, 'not in the plan'))
-    ran = skipped = rejected = 0
-    for name in names:
-        row = measured.get(name)
-        if row is None:
+    measured = {}
+    for shard_name, report in sorted(reported.items()):
+        entry = next((entry for entry in planned['shards'] if entry['name'] == shard_name), None)
+        if entry is None:
+            bad.append((f'shard {shard_name}', 'reported, but the plan has no such machine'))
+            continue
+        own = set(entry['targets'])
+        for row in report['rows']:
+            target = row['target']
+            if target not in own:
+                bad.append((target, f'reported by shard {shard_name}, which did not plan it'))
+            elif target in measured:
+                bad.append((target, f'reported twice'))
+            else:
+                measured[target] = (shard_name, row)
+        if report['budget'] is None:
+            bad.append((f'shard {shard_name}', 'its report holds no budget line: it did not finish'))
+        else:
+            budget_planned, budget_run = report['budget']
+            if budget_planned != len(entry['targets']):
+                bad.append((f'shard {shard_name}', f'its budget planned {budget_planned} targets, the plan'
+                                                    f' {len(entry["targets"])}'))
+            if budget_run != len(report['rows']):
+                bad.append((f'shard {shard_name}', f'its budget ran {budget_run} targets, its report holds'
+                                                    f' {len(report["rows"])} rows'))
+    for target, (shard_name, _) in list(measured.items()):
+        if owner.get(target) != shard_name:
+            del measured[target]
+    ran = skipped = failed = 0
+    for name in owner:
+        found = measured.get(name)
+        if found is None:
             skipped += 1
-            bad.append((name, 'not fuzzed: its machine failed or was cancelled'))
+            bad.append((name, 'not fuzzed: its machine failed, was cancelled or left no row'))
             continue
         ran += 1
+        row = found[1]
         if row['result'] != 'ok':
-            rejected += 1
+            failed += 1
             bad.append((name, row['result']))
         elif not planned['time'] <= float(row['fuzzing']) < math.inf:
-            rejected += 1
+            failed += 1
             bad.append((name, f'fuzzed for {float(row["fuzzing"]):.0f} of {planned["time"]} s'))
-    clean = ran - rejected
-    counts = f'planned {len(names)}, run {ran} (clean {clean}, rejected {rejected}), skipped {skipped}'
-    if len(names) != ran + skipped or ran != clean + rejected:
+    clean = ran - failed
+    budget_ran = sum(report['budget'][1] for report in reported.values() if report['budget'])
+    counts = (f'planned {len(names)}, run {ran} (clean {clean}, failed {failed}), skipped {skipped},'
+              f' rejected {len(rejected)}')
+    if len(names) != ran + skipped + len(rejected):
         bad.append(('the counts', f'{counts} do not add up'))
-    hours = sum(float(row['fuzzing']) for row in measured.values()) / 3600
-    replay = sum(float(row['replay']) for row in measured.values()) / 3600
+    if budget_ran != sum(len(report['rows']) for report in reported.values()):
+        bad.append(('the counts', f'the budget lines ran {budget_ran} targets, the reports hold'
+                                  f' {sum(len(report["rows"]) for report in reported.values())} rows'))
+    rows_ = [row for _, row in measured.values()]
+    hours = sum(float(row['fuzzing']) for row in rows_) / 3600
+    replay = sum(float(row['replay']) for row in rows_) / 3600
     lines = [f'### Fuzzing: {clean} of {len(names)} targets clean', '', counts + '.', '',
              f'{hours:.1f} hours of new inputs, after {replay:.1f} hours of replay that do not count,'
              f' on {len(planned["shards"])} machines.', '']
@@ -363,7 +432,7 @@ def main():
         merge(args.previous, args.shards, args.out)
     elif args.command == 'verify':
         planned = json.loads(Path(args.plan).read_text(encoding='utf-8'))
-        lines, clean = verify(planned, rows(args.shards), list(by_name()))
+        lines, clean = verify(planned, reports(args.shards), list(by_name()))
         print('\n'.join(lines))
         if os.environ.get('GITHUB_STEP_SUMMARY'):
             with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:

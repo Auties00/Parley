@@ -1,7 +1,8 @@
 """Accounts for every test a build planned: what ran, failed, was skipped and why, and whether the totals add up.
 
 Usage:
-  python3 test-accounting.py check --job JOB [--log FILE] [--reports DIR] [--accounting DIR] [--out FILE]
+  python3 test-accounting.py check --job JOB [--log FILE] [--executions ID,ID,...] [--reports DIR] [--accounting DIR]
+                                   [--out FILE]
   python3 test-accounting.py cover --jobs JOB,JOB,... [--approved FILE] OUTCOMES...
   python3 test-accounting.py rounds [--classes NAME,NAME,...] OUTCOMES...
 
@@ -18,7 +19,9 @@ check reads three records of one build and fails unless they agree:
   those a failed container blocked, which it reports as one test case with an empty name). Any flakyFailure,
   flakyError, rerunFailure or rerunError fails: a test that failed and then passed is a failure.
 - the Maven log, when given: the totals of every surefire execution's summary must equal the reports', and a forked
-  JVM that crashed or timed out fails.
+  JVM that crashed or timed out fails. --executions names the surefire executions the build plans (default-test, heap,
+  ...): each must have started and written its summary, since the tests of an execution Maven never reached (it stops
+  at the first failed execution unless the build ignores test failures) would otherwise drop out of every total.
 It lists every failed test, and every skipped test by name with its reason, on standard output and, on CI, in the
 job summary. It fails when a test failed, too, so a build that ignored test failures to finish (the contention job)
 fails here. --out writes one row per test (job, class, name, outcome, milliseconds, reason) for cover and rounds.
@@ -59,6 +62,8 @@ FORK_FAILURES = (
 )
 
 REPORT_SUFFIX = re.compile(r"\([^()]*\)$")
+# The start of one surefire execution in the Maven log: "--- surefire:3.5.2:test (heap) @ parley ---"
+EXECUTION = re.compile(r"^\[INFO\] --- (?:maven-)?surefire(?:-plugin)?:[^:\s]+:test \(([^)]+)\) @ ")
 
 Row = collections.namedtuple("Row", "id top cls name kind outcome millis reason source")
 
@@ -209,14 +214,25 @@ def cross_check(rows, cases, problems):
         problems.add("the accounting holds a failed container of %s that surefire did not report" % cls)
 
 
-def read_log(path, totals, problems):
-    """Checks the summaries of a Maven log against the reports' totals and looks for crashed forks."""
+def read_log(path, totals, problems, expected=()):
+    """Checks the summaries of a Maven log against the reports' totals and looks for crashed forks; returns the
+    summary of each surefire execution, by id. Every execution `expected` names must have started and written its
+    summary: Maven stops at the first execution that fails unless the build ignores test failures, and the tests of an
+    execution that never ran are planned nowhere, so without this check they would drop out of every total."""
     sums = collections.Counter()
     executions = 0
     after_results = False
+    current = None
+    started = []
+    by_execution = collections.OrderedDict()
     with open(path, encoding="utf-8", errors="replace") as file:
         for line in file:
             line = line.rstrip("\r\n")
+            execution = EXECUTION.match(line)
+            if execution:
+                current = execution.group(1)
+                started.append(current)
+                continue
             if re.match(r"^\[(?:INFO|WARNING|ERROR)\] Results:\s*$", line):
                 after_results = True
                 continue
@@ -226,17 +242,28 @@ def read_log(path, totals, problems):
             if match and after_results:
                 after_results = False
                 executions += 1
+                counts = tuple(int(match.group(index)) for index in range(1, 5))
+                if current is not None:
+                    by_execution[current] = counts
                 for index, key in enumerate(("tests", "failures", "errors", "skipped"), 1):
                     sums[key] += int(match.group(index))
                 if match.group(5) and int(match.group(5)):
                     problems.add("Maven log: %s flaky test(s) in one execution" % match.group(5))
+    for name in expected:
+        if name not in started:
+            problems.add("Maven log: the surefire execution %s never started, so none of its tests was planned or run "
+                         "(did Maven stop at a failed execution before it?)" % name)
+        elif name not in by_execution:
+            problems.add("Maven log: the surefire execution %s started and wrote no summary: it ran no test or did "
+                         "not finish" % name)
     if executions == 0:
         problems.add("Maven log %s holds no surefire summary: no test execution finished" % path)
-        return
+        return by_execution
     for key in ("tests", "failures", "errors", "skipped"):
         if sums[key] != totals[key]:
             problems.add("Maven log totals %s=%d over %d execution(s), the reports %d"
                          % (key, sums[key], executions, totals[key]))
+    return by_execution
 
 
 def summary_file():
@@ -262,8 +289,12 @@ def check(arguments):
                 problems.add("planned and never reported: %s.%s" % (row.cls, row.name))
     cases, totals = read_reports(arguments.reports, problems)
     cross_check(rows, cases, problems)
+    expected = [name for name in (arguments.executions or "").split(",") if name]
+    by_execution = {}
     if arguments.log:
-        read_log(arguments.log, totals, problems)
+        by_execution = read_log(arguments.log, totals, problems, expected) or {}
+    elif expected:
+        problems.add("--executions needs --log: the executions are read from the Maven log")
     failed = [row for row in tests if row.outcome in (FAILED, BLOCKED)]
     failed += [row for row in rows if row.kind == "container" and row.outcome == FAILED]
     skips = sorted((row for row in tests if row.outcome in (SKIPPED, ABORTED)), key=lambda row: (row.cls, row.name))
@@ -275,6 +306,9 @@ def check(arguments):
                                                        skipped, counts[SKIPPED], counts[ABORTED], blocked, rejected,
                                                        totals["tests"]))
     print(line)
+    for name, (tests, failures, errors, skipped_tests) in by_execution.items():
+        print("  execution %s: %d test cases, %d failures, %d errors, %d skipped" % (name, tests, failures, errors,
+                                                                                  skipped_tests))
     print("skipped tests (%d):" % len(skips))
     for row in skips:
         print("  %s %s.%s: %s" % (row.outcome, row.cls, row.name, row.reason))
@@ -436,6 +470,7 @@ def main():
     checking.add_argument("--reports", default=os.path.join("target", "surefire-reports"))
     checking.add_argument("--accounting", default=os.path.join("target", "test-accounting"))
     checking.add_argument("--out")
+    checking.add_argument("--executions", help="the surefire executions the build must have run, by id")
     covering = commands.add_parser("cover")
     covering.add_argument("--jobs", required=True)
     covering.add_argument("--approved")

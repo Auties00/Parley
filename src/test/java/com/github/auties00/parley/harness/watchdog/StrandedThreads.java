@@ -24,6 +24,12 @@ import java.util.regex.Pattern;
 /// - with the innermost frame outside the JDK in Parley's main code, so a test's own latch or a JUnit worker is not
 ///   one.
 ///
+/// A thread busy in Parley is stranded too, though it never waits: one created after the class started and, in both
+/// dumps, a virtual thread `RUNNABLE` with a frame of Parley's main code (it holds a carrier it never gives back, so
+/// the virtual threads of every later class starve), or a platform thread `RUNNABLE` there or `TIMED_WAITING` with
+/// its innermost frame outside the JDK in Parley's main code that spent at least a tenth of the grace period on a processor
+/// between the dumps (a loop that spins, or keeps waking up, after its owner was closed).
+///
 /// Each stranded thread is reported once. `-Dparley.watchdog.stranded=false` turns the check off.
 final class StrandedThreads {
     /// How long a thread may still be winding down after its class ended.
@@ -72,12 +78,16 @@ final class StrandedThreads {
 
     /// {@return the threads created after `mark` that are stranded in Parley, not reported before}
     static List<Stranded> since(long mark) throws IOException, InterruptedException {
-        var first = candidates(mark);
-        if (first.isEmpty()) {
+        var firstGraph = dump();
+        var first = strandedIn(firstGraph, mark);
+        var busyFirst = busyIn(firstGraph, mark);
+        if (first.isEmpty() && busyFirst.isEmpty()) {
             return List.of();
         }
+        var cpuFirst = cpuTimes(busyFirst);
         Thread.sleep(GRACE_MILLIS);
-        var second = candidates(mark);
+        var secondGraph = dump();
+        var second = strandedIn(secondGraph, mark);
         var result = new ArrayList<Stranded>();
         for (var thread : second) {
             var earlier = first.stream().filter(candidate -> candidate.thread().tid().equals(thread.thread().tid()))
@@ -87,7 +97,101 @@ final class StrandedThreads {
                 result.add(thread);
             }
         }
+        for (var thread : spinning(busyFirst, busyIn(secondGraph, mark), cpuFirst, cpuTimes(busyIn(secondGraph, mark)))) {
+            if (REPORTED.add(thread.thread().tid())) {
+                result.add(thread);
+            }
+        }
         return result;
+    }
+
+    /// The share of the grace period a platform thread must spend on a processor, between the two dumps, to count as
+    /// busy: a tenth of it, more than a thread winding down or waiting for a timer spends, and less than a spinning
+    /// thread gets on a host the other processes load (a half was missed under the load of two other builds).
+    static final double BUSY_SHARE = 0.1;
+
+    /// {@return the threads of `graph` created after `mark` that may be busy in Parley: `RUNNABLE` with a frame of
+    /// Parley's main code anywhere on the stack (a loop that never parks), or a platform thread `TIMED_WAITING` with
+    /// the innermost frame outside the JDK in Parley's main code (a loop that keeps waking up)}
+    static List<Stranded> busyIn(WaitGraph graph, long mark) {
+        var result = new ArrayList<Stranded>();
+        var seen = new HashSet<String>();
+        for (var thread : graph.threads()) {
+            if (!seen.add(thread.tid()) || !createdAfter(thread, mark)) {
+                continue;
+            }
+            if (thread.state().equals("RUNNABLE")) {
+                for (var frame : thread.stack()) {
+                    if (isParleyMain(className(frame))) {
+                        result.add(new Stranded(thread, frame));
+                        break;
+                    }
+                }
+            } else if (thread.state().equals("TIMED_WAITING") && !thread.virtual()) {
+                var frame = innermostOutsideJdk(thread.stack());
+                if (frame != null && isParleyMain(className(frame))) {
+                    result.add(new Stranded(thread, frame));
+                }
+            }
+        }
+        return result;
+    }
+
+    /// {@return the threads busy in both dumps: a virtual thread `RUNNABLE` in both (mounted on a carrier it never
+    /// gives back, which starves every other virtual thread of the JVM), and a platform thread that spent at least
+    /// [#BUSY_SHARE] of the grace period on a processor between them; a thread that ended between the dumps is none}
+    static List<Stranded> spinning(List<Stranded> first, List<Stranded> second, Map<String, Long> cpuFirst,
+                                   Map<String, Long> cpuSecond) {
+        var result = new ArrayList<Stranded>();
+        for (var thread : second) {
+            var tid = thread.thread().tid();
+            var earlier = first.stream().filter(candidate -> candidate.thread().tid().equals(tid)).findFirst();
+            if (earlier.isEmpty()) {
+                continue;
+            }
+            if (thread.thread().virtual()) {
+                if (thread.thread().state().equals("RUNNABLE") && earlier.get().thread().state().equals("RUNNABLE")) {
+                    result.add(thread);
+                }
+                continue;
+            }
+            var before = cpuFirst.getOrDefault(tid, -1L);
+            var after = cpuSecond.getOrDefault(tid, -1L);
+            if (before >= 0 && after >= 0 && after - before >= BUSY_SHARE * GRACE_MILLIS * 1_000_000) {
+                result.add(thread);
+            }
+        }
+        return result;
+    }
+
+    /// {@return the processor time each platform thread of `threads` has used, in nanoseconds, by id; a virtual
+    /// thread, or one the JVM cannot measure, has none}
+    private static Map<String, Long> cpuTimes(List<Stranded> threads) {
+        var bean = ManagementFactory.getThreadMXBean();
+        var result = new java.util.HashMap<String, Long>();
+        if (!bean.isThreadCpuTimeSupported()) {
+            return result;
+        }
+        for (var thread : threads) {
+            if (!thread.thread().virtual()) {
+                try {
+                    var time = bean.getThreadCpuTime(Long.parseLong(thread.thread().tid()));
+                    if (time >= 0) {
+                        result.put(thread.thread().tid(), time);
+                    }
+                } catch (NumberFormatException | UnsupportedOperationException _) {
+                }
+            }
+        }
+        return result;
+    }
+
+    private static boolean createdAfter(WaitGraph.DumpedThread thread, long mark) {
+        try {
+            return Long.parseLong(thread.tid()) > mark;
+        } catch (NumberFormatException _) {
+            return false;
+        }
     }
 
     /// {@return every thread of the JVM stranded in Parley now, reported or not, for the end-of-run summary}
@@ -96,19 +200,22 @@ final class StrandedThreads {
     }
 
     private static List<Stranded> candidates(long mark) throws IOException {
+        return strandedIn(dump(), mark);
+    }
+
+    /// {@return a JSON thread dump of the JVM, virtual threads included}
+    private static WaitGraph dump() throws IOException {
         var directory = ThreadDumps.directory().resolve("scan");
         Files.createDirectories(directory);
         var file = directory.resolve("stranded-" + ProcessHandle.current().pid() + ".json");
         Files.deleteIfExists(file);
-        WaitGraph graph;
         try {
             ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class)
                     .dumpThreads(file.toAbsolutePath().toString(), HotSpotDiagnosticMXBean.ThreadDumpFormat.JSON);
-            graph = WaitGraph.read(file);
+            return WaitGraph.read(file);
         } finally {
             Files.deleteIfExists(file);
         }
-        return strandedIn(graph, mark);
     }
 
     /// {@return the threads of `graph` created after `mark` that wait forever in Parley's main code}

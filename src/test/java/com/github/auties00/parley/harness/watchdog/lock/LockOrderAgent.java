@@ -68,6 +68,7 @@ public final class LockOrderAgent {
             if (instrumentation == null) {
                 return status = new Status(true, "the agent loaded without receiving the instrumentation", location, 0);
             }
+            LockOrder.mainLocation(location);
             transformer = new LockOrderTransformer(location);
             instrumentation.addTransformer(transformer, true);
             var loaded = new ArrayList<Class<?>>();

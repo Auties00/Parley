@@ -19,8 +19,18 @@ public final class RealtimeTimer {
     private RealtimeTimer() {
     }
 
-    /// Skips the calling test unless this host wakes sleeping threads on time.
+    /// The system property that turns the skip of a host that overshoots into a failure: set where every host is
+    /// expected to keep time (the CI test jobs on Linux and Windows, a local full run), so a load that makes the host
+    /// overshoot fails the run instead of skipping its real-time tests without a trace.
+    public static final String REQUIRED_PROPERTY = "parley.test.realtime.required";
+
+    /// Skips the calling test unless this host wakes sleeping threads on time, or fails it under
+    /// [#REQUIRED_PROPERTY].
     public static void assumeRealtime() {
+        if (!precise() && Boolean.getBoolean(REQUIRED_PROPERTY)) {
+            throw new AssertionError("this host overshoots short sleeps too far for a real-time pacing test, and "
+                    + REQUIRED_PROPERTY + " requires one");
+        }
         assumeTrue(precise(), "this host overshoots short sleeps too far for a real-time pacing test");
     }
 

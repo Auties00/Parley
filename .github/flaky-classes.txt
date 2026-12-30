@@ -1,0 +1,10 @@
+# The test classes with a test known to fail now and then under load. When one of them fails in a CI test job,
+# .github/scripts/isolate-flakes.sh runs the class alone three times on the same runner after the suite, so a failure
+# can be told from a regression that fails the same way: a flake passes alone, a regression fails alone as well. The
+# runs never change the job's result: the failure in the suite fails it either way.
+com.github.auties00.parley.datachannel.SctpTransportResetBoundsTest
+com.github.auties00.parley.rtp.session.RedBlockPlacementCpuTest
+com.github.auties00.parley.it.ReadmeSamplesTest
+com.github.auties00.parley.peer.AudioPlayoutsTest
+com.github.auties00.parley.peer.SetParametersEncodingEventRaceTest
+com.github.auties00.parley.transport.PathMigrationTest

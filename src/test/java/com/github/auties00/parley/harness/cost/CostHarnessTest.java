@@ -122,6 +122,30 @@ class CostHarnessTest {
     }
 
     @Test
+    @DisplayName("counts the JDK work of a quadratic made only of a bulk array method, which allocates nothing")
+    void bulkJdkQuadraticFails() throws Exception {
+        var costCase = CostCase.of("fill-quadratic", HarnessWorkloads.FillQuadratic.class, 64, "fill");
+        var report = measure(costCase);
+        // fill i visits the i slots of its range (Arrays.fill sets each element of the range)
+        assertEquals(1024L * 1023 / 2, report.figure("fill", 1024, CostCheck.Counter.JDK_BULK));
+        assertEquals(0, report.figure("fill", 1024, CostCheck.Counter.JDK_WORK));
+        assertDoesNotThrow(() -> CostCheck.judge(report, costCase, "fill", CostCheck.Counter.WORK, 1, 2));
+        assertDoesNotThrow(() -> CostCheck.judge(report, costCase, "fill", CostCheck.Counter.ALLOCATION, 1, 2));
+        var failure = assertThrows(AssertionFailedError.class,
+                () -> CostCheck.judge(report, costCase, "fill", CostCheck.Counter.JDK_BULK, 1, 2));
+        assertTrue(failure.getMessage().contains("Subjects.fillQuadratic(I)I"), failure.getMessage());
+    }
+
+    @Test
+    @DisplayName("counts the JDK work of linear bulk fills as linear, and passes them")
+    void bulkJdkLinearPasses() throws Exception {
+        var costCase = CostCase.of("fill-linear", HarnessWorkloads.FillLinear.class, 64, "fill");
+        var report = measure(costCase);
+        assertEquals(1024, report.figure("fill", 1024, CostCheck.Counter.JDK_BULK));
+        assertDoesNotThrow(() -> CostCheck.judge(report, costCase, "fill", CostCheck.Counter.JDK_BULK, 1, 2));
+    }
+
+    @Test
     @DisplayName("counts no JDK work for appends at the end of a list, and passes them")
     void jdkLinearPasses() throws Exception {
         var costCase = CostCase.of("end-insert", HarnessWorkloads.EndInsert.class, 64, "insert");

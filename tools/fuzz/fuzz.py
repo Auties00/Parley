@@ -129,13 +129,29 @@ class Target:
         return WORK / self.slug
 
 
+# A @FuzzTest method in code (not in a comment): the annotation, with or without arguments, other annotations and
+# modifiers, then the method. FuzzRegressionTest finds the same methods by reflection over the compiled tests, and
+# both hold them to targets.tsv, so the two discoveries cannot disagree without a build failing
+FUZZ_TEST = re.compile(r'^\s*@FuzzTest\b(?:\s*\([^)]*\))?\s*(?:@\w+(?:\([^)]*\))?\s*)*'
+                       r'(?:(?:public|protected|private|static|final|synchronized)\s+)*void\s+(\w+)\s*\(', re.M)
+
+
 def discover():
     found = []
-    for source in sorted(TEST_SOURCES.rglob('*FuzzTargets.java')):
+    outside = []
+    for source in sorted(TEST_SOURCES.rglob('*.java')):
         text = source.read_text(encoding='utf-8')
+        methods = FUZZ_TEST.findall(text)
+        if not methods:
+            continue
+        if not source.stem.endswith('FuzzTargets'):
+            outside.append(f'{source.relative_to(ROOT).as_posix()} ({", ".join(methods)})')
+            continue
         package = re.search(r'^package\s+([\w.]+);', text, re.M).group(1)
-        for match in re.finditer(r'@FuzzTest[^\n]*\n\s*(?:public\s+)?void\s+(\w+)\s*\(byte\[\]\s+\w+\)', text):
-            found.append(Target(package, source.stem, match.group(1)))
+        for method in methods:
+            found.append(Target(package, source.stem, method))
+    if outside:
+        sys.exit(f'@FuzzTest outside a *FuzzTargets class, which no replay or run would find: {"; ".join(outside)}')
     missing = [t.name for t in found if t.max_len is None]
     if missing:
         sys.exit(f'{TARGETS_FILE} gives no row for {", ".join(missing)}')
@@ -387,10 +403,14 @@ def status(result):
     if result['new'] <= 0:
         # a run that only replays its corpus has not fuzzed: it must not look like one that found nothing
         return 'no new input tried'
-    if result['added'] == 0 and result['cov'] <= result['cov_start'] \
-            and result['cov'] < USUAL_COVERAGE * result.get('usual', float('inf')):
-        return f'the coverage stayed at {result["cov"]}, ' + (
-            f'usual is {result["usual"]:.0f}' if 'usual' in result else 'and no earlier run says that this is all')
+    if result['added'] == 0 and result['cov'] <= result['cov_start']:
+        # A target whose corpus already reaches everything it can adds nothing. With an earlier run to compare with,
+        # it must have kept most of that run's coverage; without one (the first run, or after the corpus artifact
+        # expired) nothing says what it should reach, and only a target that reached no instrumented code fails
+        if 'usual' in result and result['cov'] < USUAL_COVERAGE * result['usual']:
+            return f'the coverage stayed at {result["cov"]}, usual is {result["usual"]:.0f}'
+        if 'usual' not in result and result['cov'] <= 0:
+            return 'no instrumented code was reached, and no earlier run says what should be'
     return ''
 
 
@@ -411,11 +431,14 @@ MEASURES = ['startup', 'replay', 'prune', 'fuzzing', 'corpus_files', 'corpus_byt
             'added', 'cov_start', 'cov']
 
 
-def write_report(results, file):
+def write_report(results, file, planned):
+    """Writes the measurements of the targets run so far, and last the counts of the budget (`# planned N, run R`),
+    which pipeline.py verify holds against the rows and the plan."""
     lines = ['\t'.join(['target', 'max_len', 'result'] + MEASURES)]
     for result in results:
         values = [f'{result[name]:.1f}' if isinstance(result[name], float) else str(result[name]) for name in MEASURES]
         lines.append('\t'.join([result['target'].name, str(result['target'].max_len), status(result) or 'ok'] + values))
+    lines.append(f'# planned {planned}, run {len(results)}')
     Path(file).write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
@@ -456,8 +479,11 @@ def failure(finding):
         if thrown:
             frames = [match.group(1) for match in (re.match(r'\s+at (com\.github\.auties00\.parley\.\S+)', frame)
                                                    for frame in lines[index + 1:index + 60]) if match]
+            # the first frame of the code under test, else of the target that states the failed fact (a harness
+            # frame such as FuzzRun.require names no fact), else whatever frame there is
             own = [frame for frame in frames if '.fuzz.' not in frame and 'FuzzTargets' not in frame]
-            return thrown.group(1), (own or frames or [''])[0].replace('com.github.auties00.parley.', '')
+            stated = [frame for frame in frames if 'FuzzTargets' in frame]
+            return thrown.group(1), (own or stated or frames or [''])[0].replace('com.github.auties00.parley.', '')
     for line in lines:
         error = re.search(r'ERROR: libFuzzer: (.*)', line)
         if error:
@@ -465,9 +491,28 @@ def failure(finding):
     return kind, ''
 
 
+def orphans(targets):
+    """Returns the saved findings and seed directories that name no current target: a renamed or removed target's
+    inputs, which no replay runs (FuzzRegressionTest fails on them too)."""
+    names = {(target.cls, target.method) for target in targets}
+    seeds = {(target.package.replace('.', '/'), target.cls, target.method) for target in targets}
+    found = [path for path in (TEST_RESOURCES / 'fuzz-regressions').glob('*/*')
+             if path.is_dir() and (path.parent.name, path.name) not in names]
+    for path in TEST_RESOURCES.rglob('*Inputs'):
+        if path.is_dir():
+            package = path.parent.relative_to(TEST_RESOURCES).as_posix()
+            found += [child for child in path.iterdir()
+                      if child.is_dir() and (package, path.name[:-len('Inputs')], child.name) not in seeds]
+    return sorted(found)
+
+
 def saved_inputs():
+    """Returns the hashes of the saved findings of current targets; a finding saved under a target that no longer
+    exists is never replayed, so it does not count as saved."""
+    names = {(target.cls, target.method) for target in discover()}
     return {hashlib.sha1(path.read_bytes()).hexdigest()
-            for path in (TEST_RESOURCES / 'fuzz-regressions').glob('*/*/*') if path.is_file()}
+            for path in (TEST_RESOURCES / 'fuzz-regressions').glob('*/*/*')
+            if path.is_file() and (path.parent.parent.name, path.parent.name) in names}
 
 
 def collect(directories, saved=frozenset()):
@@ -573,6 +618,8 @@ def main():
             build(args.online)
         usual = usual_coverage(args.usual)
         results = []
+        if args.report:
+            write_report(results, args.report, len(chosen))
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             def work(target):
                 result = fuzz(target, args.time, args.memory, args.keep_going)
@@ -585,7 +632,7 @@ def main():
                 report(finished.result())
                 results.append(finished.result())
                 if args.report:
-                    write_report(results, args.report)
+                    write_report(results, args.report, len(chosen))
         failed = [r for r in results if status(r)]
         print(f'planned {len(chosen)}, run {len(results)}, clean {len(results) - len(failed)}, failed {len(failed)}')
         for name, reason in unapproved():

@@ -32,8 +32,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 /// metadata), and the counter-based anti-replay of RFC 3711 section 3.3.2 that RFC 9605 section 9.3 points receivers to
 /// (an index already received, or older than the window, is refused; the window moves only for a packet that
 /// authenticated), applied to every key a receiver still decrypts with. A frame under a key whose grace period ended
-/// decrypts nothing (the key no longer exists). Every case runs under every standard suite and is accounted by
-/// [CaseLedger] (`target/harness/sframe-lying-peer.tsv`).
+/// decrypts nothing (the key no longer exists). Every case runs under every standard suite and every buffer
+/// [Layout] (heap and direct frames, heap, direct and read-only metadata, mixed), and is accounted by [CaseLedger]
+/// (`target/harness/sframe-lying-peer.tsv`).
 @Tag("harness")
 @DisplayName("A lying SFrame peer")
 class SFrameLiarTest {
@@ -64,6 +65,50 @@ class SFrameLiarTest {
         /// The key was retired and is in its grace period.
         RETIRING
     }
+
+    /// Where the frames and their metadata live: the receiver reads a direct buffer through other paths than a heap
+    /// one, and a read-only metadata buffer through other paths again, so every attack runs over each layout.
+    enum Layout {
+        /// Frame and metadata in heap buffers.
+        HEAP(false, false, false),
+        /// Frame and metadata in direct buffers.
+        DIRECT(true, true, false),
+        /// The frame in a heap buffer, the metadata in a direct one.
+        HEAP_FRAME_DIRECT_METADATA(false, true, false),
+        /// The frame in a direct buffer, the metadata in a heap one.
+        DIRECT_FRAME_HEAP_METADATA(true, false, false),
+        /// The frame in a heap buffer, the metadata in a read-only view of a heap buffer.
+        READ_ONLY_METADATA(false, false, true),
+        /// The frame in a direct buffer, the metadata in a read-only view of a direct buffer.
+        DIRECT_READ_ONLY_METADATA(true, true, true);
+
+        private final boolean directFrame;
+        private final boolean directMetadata;
+        private final boolean readOnlyMetadata;
+
+        Layout(boolean directFrame, boolean directMetadata, boolean readOnlyMetadata) {
+            this.directFrame = directFrame;
+            this.directMetadata = directMetadata;
+            this.readOnlyMetadata = readOnlyMetadata;
+        }
+
+        /// {@return a frame buffer of `length` bytes holding `bytes` from `offset`}
+        ByteBuffer frame(int length, byte[] bytes, int offset) {
+            var buffer = directFrame ? ByteBuffer.allocateDirect(length) : ByteBuffer.allocate(length);
+            buffer.put(offset, bytes);
+            return buffer;
+        }
+
+        /// {@return a buffer holding `metadata`}
+        ByteBuffer metadata(byte[] metadata) {
+            var buffer = directMetadata ? ByteBuffer.allocateDirect(metadata.length) : ByteBuffer.allocate(metadata.length);
+            buffer.put(0, metadata);
+            return readOnlyMetadata ? buffer.asReadOnlyBuffer() : buffer;
+        }
+    }
+
+    /// The layout of the case running on this thread, which every [Scene] it builds uses.
+    private static final ThreadLocal<Layout> LAYOUT = ThreadLocal.withInitial(() -> Layout.HEAP);
 
     /// A sender, a receiver with a hand-driven clock, and the attacker's own sender.
     private static final class Scene {
@@ -101,10 +146,10 @@ class SFrameLiarTest {
 
         /// {@return the ciphertext of `plaintext` from a sender, with `metadata` authenticated when not `null`}
         private static byte[] seal(SFrameContext from, byte[] plaintext, byte[] metadata) {
-            var buffer = ByteBuffer.allocate(from.headroom() + plaintext.length + from.tailroom());
-            buffer.put(from.headroom(), plaintext);
+            var layout = LAYOUT.get();
+            var buffer = layout.frame(from.headroom() + plaintext.length + from.tailroom(), plaintext, from.headroom());
             var range = metadata == null ? from.encrypt(KID, buffer, from.headroom(), plaintext.length)
-                    : from.encrypt(KID, buffer, from.headroom(), plaintext.length, ByteBuffer.wrap(metadata), 0,
+                    : from.encrypt(KID, buffer, from.headroom(), plaintext.length, layout.metadata(metadata), 0,
                     metadata.length);
             var out = new byte[FrameTransform.lengthOf(range)];
             buffer.get(FrameTransform.offsetOf(range), out);
@@ -118,9 +163,10 @@ class SFrameLiarTest {
 
         /// {@return the plaintext the receiver makes of a copy of `ciphertext` with `metadata`, or `null`}
         private byte[] open(byte[] ciphertext, byte[] metadata) {
-            var buffer = ByteBuffer.wrap(ciphertext.clone());
+            var layout = LAYOUT.get();
+            var buffer = layout.frame(ciphertext.length, ciphertext, 0);
             var range = metadata == null ? receiver.decrypt(buffer, 0, ciphertext.length)
-                    : receiver.decrypt(buffer, 0, ciphertext.length, ByteBuffer.wrap(metadata), 0, metadata.length);
+                    : receiver.decrypt(buffer, 0, ciphertext.length, layout.metadata(metadata), 0, metadata.length);
             if (range == FrameTransform.DROP) {
                 return null;
             }
@@ -146,12 +192,22 @@ class SFrameLiarTest {
         void run(SFrameCipherSuite suite, KeyState state) throws Exception;
     }
 
-    /// Adds a case for every suite and key state.
+    /// Adds a case for every suite, key state and buffer layout; the heap layout keeps the ids it had.
     private static void add(List<DynamicTest> tests, String name, Attack attack) {
         for (var suite : SFrameCipherSuite.Standard.values()) {
             for (var state : KeyState.values()) {
-                var id = name + "/" + suite.name().toLowerCase(Locale.ROOT) + "/" + state.name().toLowerCase(Locale.ROOT);
-                tests.add(LEDGER.test(id, () -> attack.run(suite, state)));
+                for (var layout : Layout.values()) {
+                    var id = name + "/" + suite.name().toLowerCase(Locale.ROOT) + "/" + state.name().toLowerCase(Locale.ROOT)
+                            + (layout == Layout.HEAP ? "" : "/" + layout.name().toLowerCase(Locale.ROOT).replace('_', '-'));
+                    tests.add(LEDGER.test(id, () -> {
+                        LAYOUT.set(layout);
+                        try {
+                            attack.run(suite, state);
+                        } finally {
+                            LAYOUT.remove();
+                        }
+                    }));
+                }
             }
         }
     }

@@ -270,3 +270,14 @@ gcc.loss.increase	equals	1.05	decimal	draft-ietf-rmcat-gcc-02 6	As long as less 
 cc.default.min-bitrate	equals	30000	bps	README Congestion control	30 kbit/s minimum, 300 kbit/s start and 10 Mbit/s maximum by default	com.github.auties00.parley.cc.CcLiteralsTest
 cc.default.start-bitrate	equals	300000	bps	README Congestion control	30 kbit/s minimum, 300 kbit/s start and 10 Mbit/s maximum by default	com.github.auties00.parley.cc.CcLiteralsTest
 cc.default.max-bitrate	equals	10000000	bps	README Congestion control	30 kbit/s minimum, 300 kbit/s start and 10 Mbit/s maximum by default	com.github.auties00.parley.cc.CcLiteralsTest
+turn.channel-data.min	equals	0x4000	int	RFC 8656 12	| 0x4000 through 0x4FFF: | These values are the allowed channel |	com.github.auties00.parley.turn.TurnLiteralsTest
+turn.channel-data.max	equals	0x4FFF	int	RFC 8656 12	| 0x4000 through 0x4FFF: | These values are the allowed channel |	com.github.auties00.parley.turn.TurnLiteralsTest
+ice.type-preference.host	equals	126	int	RFC 8445 5.1.2.2	The RECOMMENDED values for type preferences are 126 for host candidates, 110 for peer-reflexive candidates, 100 for server- reflexive candidates, and 0 for relayed candidates.	com.github.auties00.parley.ice.IceLiteralsTest
+ice.type-preference.prflx	equals	110	int	RFC 8445 5.1.2.2	The RECOMMENDED values for type preferences are 126 for host candidates, 110 for peer-reflexive candidates, 100 for server- reflexive candidates, and 0 for relayed candidates.	com.github.auties00.parley.ice.IceLiteralsTest
+ice.type-preference.srflx	equals	100	int	RFC 8445 5.1.2.2	The RECOMMENDED values for type preferences are 126 for host candidates, 110 for peer-reflexive candidates, 100 for server- reflexive candidates, and 0 for relayed candidates.	com.github.auties00.parley.ice.IceLiteralsTest
+ice.type-preference.relay	equals	0	int	RFC 8445 5.1.2.2	The RECOMMENDED values for type preferences are 126 for host candidates, 110 for peer-reflexive candidates, 100 for server- reflexive candidates, and 0 for relayed candidates.	com.github.auties00.parley.ice.IceLiteralsTest
+ice.type-preference.prflx-over-srflx	at-least	1	int	RFC 8445 5.1.2.1	The type preference for peer-reflexive candidates MUST be higher than that of server-reflexive candidates.	com.github.auties00.parley.ice.IceLiteralsTest
+ice.cap.remote-candidates	cap-refuse	100	int	Javadoc ice/IceAgent	public static final int MAX_REMOTE_CANDIDATES = 100;	com.github.auties00.parley.ice.IceLiteralsTest
+ice.cap.pending-resolutions	cap-refuse	32	int	Javadoc ice/IceAgent	public static final int MAX_PENDING_RESOLUTIONS = 32;	com.github.auties00.parley.ice.IceLiteralsTest
+remb.cap.ssrcs	cap-drop-oldest	64	int	Javadoc cc/RembGenerator	public static final int MAX_SSRCS = 64;	com.github.auties00.parley.cc.CcLiteralsTest
+ice.cap.peer-reflexive	cap-refuse	16	int	Javadoc ice/IceAgent	public static final int MAX_PEER_REFLEXIVE_CANDIDATES = 16;	com.github.auties00.parley.ice.IceLiteralsTest

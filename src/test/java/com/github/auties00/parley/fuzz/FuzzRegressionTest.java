@@ -34,10 +34,12 @@ class FuzzRegressionTest {
             "com.github.auties00.parley.ice.IceFuzzTargets",
             "com.github.auties00.parley.datachannel.DcepFuzzTargets",
             "com.github.auties00.parley.mdns.MdnsFuzzTargets",
-            "com.github.auties00.parley.sframe.SFrameFuzzTargets");
+            "com.github.auties00.parley.sframe.SFrameFuzzTargets",
+            "com.github.auties00.parley.net.NetFuzzTargets",
+            "com.github.auties00.parley.transport.SrtpFuzzTargets");
 
-    /// A `@FuzzTest` method, as Jazzer's annotation marks it.
-    private static final java.util.regex.Pattern FUZZ_TEST = java.util.regex.Pattern.compile("@FuzzTest\\s*\\n\\s*void ");
+    /// The compiled tests, where the classes declaring `@FuzzTest` methods are found by reflection.
+    private static final Path TEST_CLASSES = Path.of("target", "test-classes");
 
     static Class<?>[] classes() throws ClassNotFoundException {
         var classes = new Class<?>[CLASSES.size()];
@@ -54,19 +56,84 @@ class FuzzRegressionTest {
     }
 
     @Test
-    @DisplayName("lists every class that declares a fuzz target")
+    @DisplayName("lists every class that declares a fuzz target, and declares none outside a *FuzzTargets class")
     void everyClassListed() throws IOException {
+        // by reflection over every compiled test class, nested ones included, so neither the form of the annotation
+        // (arguments, modifiers, other annotations) nor the name of the file can hide a target; tools/fuzz/fuzz.py
+        // scans the sources, and both hold the targets to targets.tsv
         var declared = new TreeSet<String>();
-        var root = Path.of("src", "test", "java");
-        try (var files = Files.walk(root)) {
-            for (var file : files.filter(path -> path.toString().endsWith("FuzzTargets.java")).toList()) {
-                if (FUZZ_TEST.matcher(Files.readString(file)).find()) {
-                    var name = root.relativize(file).toString().replace('\\', '/').replace('/', '.');
-                    declared.add(name.substring(0, name.length() - ".java".length()));
+        var outside = new TreeSet<String>();
+        var loader = FuzzRegressionTest.class.getClassLoader();
+        try (var files = Files.walk(TEST_CLASSES)) {
+            for (var file : files.filter(path -> path.toString().endsWith(".class")).toList()) {
+                var name = TEST_CLASSES.relativize(file).toString().replace('\\', '/').replace('/', '.');
+                name = name.substring(0, name.length() - ".class".length());
+                if (name.endsWith("module-info") || name.endsWith("package-info")) {
+                    continue;
+                }
+                Class<?> type;
+                try {
+                    type = Class.forName(name, false, loader);
+                } catch (ClassNotFoundException | LinkageError exception) {
+                    throw new AssertionError("cannot load the test class " + name, exception);
+                }
+                if (FuzzTargets.methods(type).isEmpty()) {
+                    continue;
+                }
+                if (type.getSimpleName().endsWith("FuzzTargets") && type.getEnclosingClass() == null) {
+                    declared.add(type.getName());
+                } else {
+                    outside.add(type.getName());
                 }
             }
         }
+        assertEquals(new TreeSet<String>(), outside, "@FuzzTest methods outside a top-level *FuzzTargets class, which "
+                + "neither the replay nor tools/fuzz/fuzz.py runs");
         assertEquals(declared, new TreeSet<>(CLASSES), "the classes of the replay and those declaring @FuzzTest");
+    }
+
+    @Test
+    @DisplayName("keeps no seed or saved finding of a target that no longer exists")
+    void noOrphanedInputs() throws IOException, ClassNotFoundException {
+        // the inputs of a renamed or removed target are never replayed, and a finding there would look saved
+        var targets = new TreeSet<String>();
+        var seedDirectories = new TreeSet<Path>();
+        for (var fuzzClass : classes()) {
+            for (var method : FuzzTargets.methods(fuzzClass)) {
+                targets.add(fuzzClass.getSimpleName() + "/" + method.getName());
+                seedDirectories.add(FuzzTargets.seeds(fuzzClass, method.getName()));
+            }
+        }
+        var orphans = new TreeSet<String>();
+        var regressions = Path.of("src", "test", "resources", "fuzz-regressions");
+        if (Files.isDirectory(regressions)) {
+            try (var classDirectories = Files.list(regressions)) {
+                for (var classDirectory : classDirectories.filter(Files::isDirectory).toList()) {
+                    try (var methods = Files.list(classDirectory)) {
+                        for (var method : methods.toList()) {
+                            if (!Files.isDirectory(method) || !targets.contains(classDirectory.getFileName() + "/"
+                                    + method.getFileName())) {
+                                orphans.add(method.toString().replace('\\', '/'));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        var resources = Path.of("src", "test", "resources");
+        try (var files = Files.walk(resources)) {
+            for (var inputs : files.filter(path -> Files.isDirectory(path)
+                    && path.getFileName().toString().endsWith("Inputs")).toList()) {
+                try (var methods = Files.list(inputs)) {
+                    for (var method : methods.toList()) {
+                        if (!seedDirectories.contains(method)) {
+                            orphans.add(method.toString().replace('\\', '/'));
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(new TreeSet<String>(), orphans, "inputs of no current target, never replayed");
     }
 
     @Test

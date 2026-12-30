@@ -182,14 +182,19 @@ class GoogleCongestionControllerTest {
         @DisplayName("records target changes in parley.CongestionEstimate, at most ten a second")
         void recorded() throws Exception {
             try (var jfr = JfrCapture.of("parley.CongestionEstimate")) {
-                var simulation = new CongestionSimulation(config(300_000, 5_000_000), 2_000_000);
+                // the events of this controller alone: another controller of the JVM records its targets too
+                var connection = "con" + java.util.UUID.randomUUID().toString().substring(0, 12);
+                var simulation = com.github.auties00.parley.diagnostics.LogContext.EMPTY.withConnection(connection)
+                        .call(() -> new CongestionSimulation(config(300_000, 5_000_000), 2_000_000));
                 var started = System.nanoTime();
                 simulation.run(5_000);
                 var elapsedSeconds = Math.max(1, (System.nanoTime() - started) / 1_000_000_000.0);
-                var event = jfr.await("parley.CongestionEstimate", recorded -> recorded.getLong("targetBitrate") > 0);
+                var event = jfr.await("parley.CongestionEstimate", recorded -> connection.equals(recorded.getString(
+                        "connection")) && recorded.getLong("targetBitrate") > 0);
                 assertEquals("cc", event.getString("component"));
                 assertTrue(event.getLong("stableTargetBitrate") <= event.getLong("targetBitrate"));
-                var recorded = jfr.events("parley.CongestionEstimate").size();
+                var recorded = jfr.events("parley.CongestionEstimate").stream()
+                        .filter(estimate -> connection.equals(estimate.getString("connection"))).count();
                 assertTrue(recorded <= Math.min(simulation.targets.size(), 10 * (elapsedSeconds + 2)),
                         recorded + " events for " + simulation.targets.size() + " changes in " + elapsedSeconds + " s");
             }

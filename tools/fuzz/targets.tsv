@@ -1,5 +1,7 @@
-# The fuzz targets: the largest input of each, in bytes, which libFuzzer mutates up to (-max_len), and the size of a
-# realistic input of its format; the seconds one input may take before it is a finding, in a replay and while fuzzing
+# The fuzz targets: the largest input of each, in bytes, which libFuzzer mutates up to (-max_len): for a parser of
+# datagrams or stream frames the network delivers, what its receive path admits from an attacker (the reason names
+# that bound and the size of a genuine input), for a parser of signalled text or of a format bounded by its own fields,
+# the size of a realistic input of its format; the seconds one input may take before it is a finding, in a replay and while fuzzing
 # (-timeout); and the parsers it reaches, each of which needs a seed valid-<Parser>... the target accepts with an
 # output of that kind (tools/fuzz/README.md). A new target needs a row: the build fails without one.
 # The timeout is a bound against an input that never ends, not a cost check: how cost grows with the input is the
@@ -8,9 +10,9 @@
 # DTLS targets, each of which runs a whole handshake with signatures. fuzz.py reports an input slower than a tenth of the timeout as a slow unit (-report_slow_units), apart
 # from the findings.
 # Columns, separated by tabs: target, max_len, timeout, covers, reason.
-StunFuzzTargets.message	1500	10	StunMessage,Integrity,XorMappedAddress	a STUN datagram stays under the path MTU (RFC 8489 section 6.1): 1500 bytes of Ethernet
-TurnFuzzTargets.channelData	4097	10	ChannelData,StreamFrame	a ChannelData datagram stays under the 1500-byte MTU; a read of a TURN stream holds a few messages
-TurnFuzzTargets.route	4097	10	Routed	a few messages from a TURN server, each under the 1500-byte MTU
+StunFuzzTargets.message	65536	10	StunMessage,Integrity,XorMappedAddress	the attacker bound: a UDP datagram of up to 64 KiB reaches the shared port (IceUdpMux.MAX_DATAGRAM, IP fragmentation delivers up to 65507 bytes), and the STUN length is 16 bits; a genuine message stays under the 1500-byte MTU (RFC 8489 section 6.1)
+TurnFuzzTargets.channelData	65541	10	ChannelData,StreamFrame	the attacker bound: the choice byte and one ChannelData message of the 16-bit length (RFC 8656 section 12.4) with its header, as a TURN stream frames it; a genuine one stays under the 1500-byte MTU
+TurnFuzzTargets.route	65541	10	Routed	the attacker bound: messages from a TURN server up to one of the 16-bit STUN or ChannelData length with its header; a genuine one stays under the 1500-byte MTU
 DtlsFuzzTargets.clientHello12	4096	30	ClientHello	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
 DtlsFuzzTargets.helloRetryRequest13	4096	30	HelloRetryRequest	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
 DtlsFuzzTargets.clientHelloWithCookie12	4096	30	ClientHello	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
@@ -37,13 +39,13 @@ DtlsFuzzTargets.serverFinished13	4096	30	Finished	16 edits of up to 255 bytes, o
 DtlsFuzzTargets.clientCertificate13	4096	30	Certificate	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
 DtlsFuzzTargets.clientCertificateVerify13	4096	30	CertificateVerify	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
 DtlsFuzzTargets.clientFinished13	4096	30	Finished	16 edits of up to 255 bytes, or a raw body: the largest message of a WebRTC handshake, a self-signed certificate, is under 1 KB
-DtlsFuzzTargets.records	8192	10	Plaintext,Record12,Record13	a few datagrams of one flight, each under the 1500-byte MTU
+DtlsFuzzTargets.records	65536	10	Plaintext,Record12,Record13	the attacker bound: datagrams of up to 64 KiB reach the DTLS receive path, and a record length is 16 bits (RFC 9147 section 4); a genuine flight is a few datagrams under the 1500-byte MTU
 DtlsFuzzTargets.reassembler	8192	10	Reassembled	the fragments of one flight: a certificate message cut at the MTU, and its neighbours
-RtpFuzzTargets.packet	1501	10	RtpPacket,OneByteExtension,TwoByteExtension	one RTP packet under the 1500-byte MTU, after the layout byte
-RtcpFuzzTargets.compound	1500	10	SenderReport,ReceiverReport,SourceDescription,Bye,App,ExtendedReport,Nack,PictureLossIndication,FullIntraRequest,Remb,TransportFeedback,CongestionControlFeedback,UnknownRtcp	one compound RTCP packet under the 1500-byte MTU
+RtpFuzzTargets.packet	65537	10	RtpPacket,OneByteExtension,TwoByteExtension	the attacker bound: the layout byte and one RTP packet of up to 64 KiB, the longest datagram the ICE and TURN framing deliver (SrtpOptions.MAX_RECEIVED_PACKET_LENGTH); a genuine one stays under the 1500-byte MTU
+RtcpFuzzTargets.compound	65536	10	SenderReport,ReceiverReport,SourceDescription,Bye,App,ExtendedReport,Nack,PictureLossIndication,FullIntraRequest,Remb,TransportFeedback,CongestionControlFeedback,UnknownRtcp	the attacker bound: one compound of up to 64 KiB, the longest datagram the ICE and TURN framing deliver, and RTCP lengths are 16-bit word counts; a genuine compound stays under the 1500-byte MTU
 ExtensionFuzzTargets.extension	256	10	Mid,RtpStreamId,RepairedRtpStreamId,AbsSendTime,TransportSequenceNumber,AudioLevel,CsrcAudioLevels,TransmissionTimeOffset,VideoOrientation,AbsCaptureTime,PlayoutDelay,VideoContentType,VideoTiming,ColorSpace,VideoLayersAllocation	the choice byte and an element value, at most 255 bytes in the two-byte form of RFC 8285
 ExtensionFuzzTargets.dependencyDescriptor	2048	10	DependencyDescriptor	the descriptors of a few packets, a key frame's with its template structure taking up to 255 bytes
-FecFuzzTargets.repair	1501	10	Red,Ulpfec,Flexfec,Flexfec03,Rtx,FlexfecRetransmission	the choice byte and one repair payload under the 1500-byte MTU
+FecFuzzTargets.repair	65537	10	Red,Ulpfec,Flexfec,Flexfec03,Rtx,FlexfecRetransmission	the attacker bound: the choice byte and one repair payload of up to 64 KiB, the longest datagram the ICE and TURN framing deliver; a genuine one stays under the 1500-byte MTU
 FecFuzzTargets.fecDecoder	16384	10	Recovered	an FEC block of about a dozen media packets of 1200 bytes and its parity packets
 PayloadFuzzTargets.h264	32768	10	H264	a video frame of about 25 packets of 1200 bytes; a larger key frame repeats the same packet code
 PayloadFuzzTargets.h265	32768	10	H265	a video frame of about 25 packets of 1200 bytes; a larger key frame repeats the same packet code
@@ -55,7 +57,10 @@ PayloadFuzzTargets.audio	8192	10	Opus,Pcmu,Pcma,G722,TelephoneEvent,ComfortNoise
 SdpFuzzTargets.description	32768	10	SessionDescription,MediaDescription	a browser offer with several media sections and simulcast is 5 to 20 KB
 SdpFuzzTargets.attribute	2048	10	Rtpmap,Fmtp,RtcpFb,Extmap,Ssrc,SsrcGroup,Msid,Group,Rid,Simulcast,Fingerprint,Setup,Rtcp,SctpPort,MaxMessageSize,Crypto,Ptime,IcePacing,RemoteCandidates,Candidate,IceOptions	one attribute line; an a=fmtp with H.264 parameter sets is under 1 KB
 IceFuzzTargets.candidate	512	10	IceCandidate	one a=candidate value with its extensions is under 200 bytes
-DcepFuzzTargets.message	1024	10	Open,Ack	a DATA_CHANNEL_OPEN with a label and a protocol of a few hundred bytes
-MdnsFuzzTargets.message	9000	10	MdnsMessage,Question,Answer	RFC 6762 section 17: a multicast DNS message is at most 9000 bytes
+DcepFuzzTargets.message	131083	10	Open,Ack	the attacker bound: a DATA_CHANNEL_OPEN of 12 bytes and a label and a protocol of up to 65535 bytes each (RFC 8832 section 5.1), below the SCTP message limit; a genuine one holds a few hundred bytes
+MdnsFuzzTargets.message	65536	10	MdnsMessage,Question,Answer	the attacker bound: any UDP datagram of up to 64 KiB reaches the multicast socket; a genuine message is at most 9000 bytes (RFC 6762 section 17)
 SFrameFuzzTargets.decrypt	8192	10	Plaintext	a few encrypted audio or video frames of a few kilobytes
 SFrameFuzzTargets.header	32	10	Header	an SFrame header is at most 17 bytes (RFC 9605 section 4.3)
+IceFuzzTargets.mux	65537	10	Mux	the attacker bound: the position byte and one datagram of up to 64 KiB, which the shared UDP port reads from any remote before authentication (IceUdpMux.MAX_DATAGRAM)
+NetFuzzTargets.demux	131072	10	Demux	the attacker bound: a few datagrams, the longest 64 KiB, the size the ICE and TURN framing deliver to the demultiplexer
+SrtpFuzzTargets.unprotect	65536	10	Unprotected,UnprotectedRtcp	the attacker bound: packets of up to 64 KiB, past the 2048 bytes SrtpOptions.DEFAULT_MAX_RECEIVED_PACKET_LENGTH unprotects, so the bound itself is fuzzed; a genuine packet stays under the 1500-byte MTU

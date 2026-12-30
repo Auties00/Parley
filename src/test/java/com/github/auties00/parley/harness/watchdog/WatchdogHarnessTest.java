@@ -146,6 +146,12 @@ class WatchdogHarnessTest {
             assertEquals("0", only(results, "tryLock"), "a tryLock cannot block, so it orders nothing");
             assertEquals("0", only(results, "consistent"));
             assertEquals("0", only(results, "reentrant"));
+            assertEquals("1", only(results, "waitUnderLock"), "a wait without a limit under a lock, reported once");
+            assertEquals("0", only(results, "waitUnlocked"));
+            assertEquals("0", only(results, "conditionUnderItsLock"), "a condition releases its own lock");
+            assertEquals("1", only(results, "conditionUnderTwoLocks"));
+            assertEquals("1", only(results, "listenerUnderLock"), "a listener the README lets block, under a lock");
+            assertEquals("0", only(results, "listenerOutsideLock"));
             assertEquals("0", only(results, "heldAfterThrow"), "a synchronized method that threw left its monitor held");
             assertEquals("0", only(results, "heldAfterAll"));
             assertEquals("true", only(results, "descriptionNamesSite"));
@@ -288,6 +294,54 @@ class WatchdogHarnessTest {
                 ending.join(5000);
             }
             assertFalse(parked.isAlive());
+        }
+
+        @Test
+        @DisplayName("a thread left spinning in a Parley loop is found, though it never waits")
+        void spinning() throws Exception {
+            var mark = StrandedThreads.mark();
+            var stop = new java.util.concurrent.atomic.AtomicBoolean();
+            var scheduler = com.github.auties00.parley.net.Scheduler.ofThread(Thread.ofPlatform().name("spinning-in-parley")
+                    .daemon().factory());
+            var started = new CountDownLatch(1);
+            scheduler.schedule(0, () -> {
+                started.countDown();
+                var sum = 0L;
+                while (!stop.get()) {
+                    sum += System.nanoTime();
+                }
+                if (sum == 42) {
+                    System.out.print("");
+                }
+            });
+            assertTrue(started.await(10, TimeUnit.SECONDS), "the task never ran");
+            try {
+                var found = StrandedThreads.since(mark);
+                assertEquals(List.of("spinning-in-parley"), found.stream().map(thread -> thread.thread().name())
+                        .toList(), found.toString());
+                assertEquals("RUNNABLE", found.getFirst().thread().state());
+            } finally {
+                stop.set(true);
+                scheduler.close();
+            }
+        }
+
+        @Test
+        @DisplayName("a thread that spends no processor time between the dumps is not busy")
+        void idleIsNotBusy() {
+            var thread = new WaitGraph.DumpedThread("100", "idle", false, "TIMED_WAITING", null, null,
+                    List.of("com.github.auties00.parley.net.ThreadScheduler.run(ThreadScheduler.java:1)"));
+            var stranded = new StrandedThreads.Stranded(thread, thread.stack().getFirst());
+            assertEquals(List.of(), StrandedThreads.spinning(List.of(stranded), List.of(stranded),
+                    java.util.Map.of("100", 0L), java.util.Map.of("100", 1_000L)));
+            assertEquals(1, StrandedThreads.spinning(List.of(stranded), List.of(stranded), java.util.Map.of("100", 0L),
+                    java.util.Map.of("100", StrandedThreads.GRACE_MILLIS * 1_000_000)).size());
+            var virtual = new WaitGraph.DumpedThread("101", "vt", true, "RUNNABLE", null, null, thread.stack());
+            var busy = new StrandedThreads.Stranded(virtual, virtual.stack().getFirst());
+            assertEquals(1, StrandedThreads.spinning(List.of(busy), List.of(busy), java.util.Map.of(),
+                    java.util.Map.of()).size());
+            assertEquals(List.of(), StrandedThreads.spinning(List.of(), List.of(busy), java.util.Map.of(),
+                    java.util.Map.of()), "a thread first seen in the second dump has not been busy for the grace");
         }
 
         @Test

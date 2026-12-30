@@ -558,8 +558,11 @@ class SrtpTransportTest {
         @Test
         @DisplayName("records refused packets in the parley.SrtpErrors event of the period")
         void recorded() throws Exception {
+            // the events of this pair alone: another transport of the JVM may count failures too
+            var connection = "srt" + java.util.UUID.randomUUID().toString().substring(0, 12);
             try (var jfr = JfrCapture.of("parley.SrtpErrors");
-                 var pair = Pair.sdes(SrtpCryptoSuite.AES_CM_128_HMAC_SHA1_80, SrtpOptions.DEFAULT)) {
+                 var pair = com.github.auties00.parley.diagnostics.LogContext.EMPTY.withConnection(connection)
+                         .call(() -> Pair.sdes(SrtpCryptoSuite.AES_CM_128_HMAC_SHA1_80, SrtpOptions.DEFAULT))) {
                 pair.link().left.dropFilter = _ -> true;
                 for (var sequence = 0; sequence < 3; sequence++) {
                     pair.left().sendRtp(ByteBuffer.wrap(rtp(7, sequence, 40)));
@@ -568,9 +571,11 @@ class SrtpTransportTest {
                     pair.link().left.inject(wire);
                 }
                 pair.link().left.inject(pair.link().left.sent.getLast());
-                var event = jfr.await("parley.SrtpErrors", recorded -> recorded.getLong("authenticationFailures") > 0);
+                var event = jfr.await("parley.SrtpErrors", recorded -> connection.equals(recorded.getString(
+                        "connection")) && recorded.getLong("authenticationFailures") > 0);
                 assertEquals("srtp", event.getString("component"));
                 var total = jfr.events("parley.SrtpErrors").stream()
+                        .filter(recorded -> connection.equals(recorded.getString("connection")))
                         .mapToLong(recorded -> recorded.getLong("authenticationFailures")).sum();
                 assertTrue(total <= 4, "failures are counted once: " + total);
                 pair.link().left.dropFilter = null;

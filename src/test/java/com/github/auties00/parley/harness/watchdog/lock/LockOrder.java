@@ -28,15 +28,155 @@ import java.util.concurrent.locks.Lock;
 /// two ends of an association) are two locks. A `tryLock` cannot block, so it adds no order, but locks taken while it
 /// is held do; a thread waiting on a condition or in `Object.wait` is counted as still holding its lock.
 ///
+/// It also reports two hangs no cycle shows: a wait without a limit (`CountDownLatch.await()`, `Future.get()`,
+/// `BlockingQueue.take()`, `Thread.join()`, ...) made while a lock is held, whose end nothing guarantees and which no
+/// deadlock search can see since the wait has no owner, and a listener that the README lets block (those of the peer
+/// layer, of an `IceAgent` and of a `MediaTransport`, [#BLOCKING_EVENTS]) called while a lock is held.
+///
 /// The calls made on every acquisition allocate nothing once a lock and its orders are known, so the allocation tests
 /// still measure Parley.
 public final class LockOrder {
-    /// A cycle the checker found.
+    /// A problem the checker found: a cycle, a wait without a limit while a lock is held, or a listener that may
+    /// block called while a lock is held.
     ///
     /// @param sequence its number in this JVM, from 1
     /// @param key the sites of the cycle's edges, equal for every occurrence of the same inversion
     /// @param description the threads, locks, sites and the stack of the thread that closed the cycle
-    public record Violation(long sequence, String key, String description) {
+    /// @param kind `cycle`, `wait` or `callback`
+    public record Violation(long sequence, String key, String description, String kind) {
+        /// {@return what the checker found, for a test's failure: "a cycle", "a wait without a limit", ...}
+        public String what() {
+            return switch (kind) {
+                case "wait" -> "a wait without a limit with a lock held";
+                case "callback" -> "a listener that may block called with a lock held";
+                default -> "a cycle";
+            };
+        }
+    }
+
+    /// The events whose listeners the README lets block, since they run on threads of their own: those of the peer
+    /// layer and the event listeners of an `IceAgent` and a `MediaTransport` ("Threads" of the README). A listener
+    /// of one of them called while Parley holds a lock would block that lock for as long as it waits.
+    private static final java.util.Set<String> BLOCKING_EVENTS = java.util.Set.of(
+            "com.github.auties00.parley.peer.PeerConnectionEvent", "com.github.auties00.parley.peer.LocalTrackEvent",
+            "com.github.auties00.parley.peer.RemoteTrackEvent", "com.github.auties00.parley.peer.PeerIceTransportEvent",
+            "com.github.auties00.parley.peer.DtmfSender$ToneChange",
+            "com.github.auties00.parley.datachannel.DataChannelEvent", "com.github.auties00.parley.ice.IceEvent",
+            "com.github.auties00.parley.transport.MediaTransportEvent");
+
+    /// Whether the objects of a class are an event of [#BLOCKING_EVENTS].
+    private static final ClassValue<Boolean> IS_BLOCKING_EVENT = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            for (var current = type; current != null; current = current.getSuperclass()) {
+                if (BLOCKING_EVENTS.contains(current.getName())) {
+                    return true;
+                }
+                for (var parent : current.getInterfaces()) {
+                    if (computeValue(parent)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    };
+
+    /// The code source of Parley's main classes, set by the agent; a listener of another code source is the
+    /// application's (or a test's).
+    private static volatile String mainLocation;
+
+    /// Whether a class comes from Parley's main code.
+    private static final ClassValue<Boolean> IS_MAIN = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            var domain = type.getProtectionDomain();
+            var source = domain == null ? null : domain.getCodeSource();
+            return source != null && source.getLocation() != null
+                    && source.getLocation().toString().equals(mainLocation);
+        }
+    };
+
+    /// Names the code source of Parley's main classes; called by the agent once it is installed.
+    static void mainLocation(String location) {
+        mainLocation = location;
+    }
+
+    /// Runs before a call of a wait without a limit in Parley's code (`CountDownLatch.await()`, `Future.get()`,
+    /// `BlockingQueue.take()`, `Thread.join()`, `Semaphore.acquire()`, `LockSupport.park()`, ...): fails when the
+    /// thread holds a lock, since nothing ends that wait and every thread that wants the lock waits with it, a hang the
+    /// deadlock search cannot see because the wait has no owner.
+    public static void beforeWait(String call, String site) {
+        var held = HELD.get();
+        if (held.size > 0) {
+            reportHeld("wait", call + " at " + site, held, -1);
+        }
+    }
+
+    /// Runs before a `Condition.await()` in Parley's code: the condition releases its own lock, so the thread may hold
+    /// that one, the last it took, and no other.
+    public static void beforeConditionWait(String call, String site) {
+        var held = HELD.get();
+        if (held.size > 1) {
+            reportHeld("wait", call + " at " + site, held, held.size - 1);
+        }
+    }
+
+    /// Runs before an `Object.wait()` in Parley's code: the wait releases `monitor`, so the thread may hold that one
+    /// and no other.
+    public static void beforeObjectWait(Object monitor, String site) {
+        var held = HELD.get();
+        var own = held.indexOf(monitor);
+        if (held.size > (own >= 0 ? 1 : 0)) {
+            reportHeld("wait", "Object.wait() at " + site, held, own);
+        }
+    }
+
+    /// Runs before a `Consumer.accept` in Parley's code: fails when the consumer is the application's (its class is
+    /// not Parley's main code), the value an event whose listeners may block ([#BLOCKING_EVENTS]), and the thread holds
+    /// a lock.
+    public static void beforeCallback(Object consumer, Object value, String site) {
+        var held = HELD.get();
+        if (held.size == 0 || consumer == null || value == null || !IS_BLOCKING_EVENT.get(value.getClass())
+                || IS_MAIN.get(consumer.getClass())) {
+            return;
+        }
+        reportHeld("callback", "a listener of " + value.getClass().getName() + " at " + site, held, -1);
+    }
+
+    /// The scope a wait or a listener call is reported once in: one per test class, which [#newScope()] starts.
+    private static volatile long scope;
+
+    /// Starts a new scope: a wait or a listener call already reported is reported again from now on, once.
+    public static void newScope() {
+        scope++;
+    }
+
+    private static void reportHeld(String kind, String what, Held held, int except) {
+        var key = new StringBuilder(kind).append('@').append(scope).append(": ").append(what.replaceAll("@\\w+", ""));
+        var description = new StringBuilder(kind.equals("wait") ? "a wait without a limit, " : "")
+                .append(what).append(", in thread \"").append(threadName()).append("\" while holding:\n");
+        for (var index = 0; index < held.size; index++) {
+            if (index == except) {
+                continue;
+            }
+            var node = node(held.locks[index], held.sites[index]);
+            description.append("  ").append(node.describe()).append(", acquired at ").append(held.sites[index])
+                    .append('\n');
+            key.append(" | ").append(held.sites[index]);
+        }
+        description.append("  stack:\n");
+        for (var frame : new Throwable().getStackTrace()) {
+            if (!frame.getClassName().equals(LockOrder.class.getName())) {
+                description.append("    at ").append(frame).append('\n');
+            }
+        }
+        synchronized (GRAPH) {
+            // the same wait or call with the same locks held repeats on every packet: it is one problem, counted
+            if (OCCURRENCES.merge(key.toString(), 1, Integer::sum) == 1) {
+                VIOLATIONS.add(new Violation(VIOLATIONS.size() + 1, key.toString(), description.toString(), kind));
+            }
+        }
     }
 
     /// The locks one thread holds, in acquisition order, with their hold counts and the sites they were taken at.
@@ -413,7 +553,7 @@ public final class LockOrder {
                 description.append("    at ").append(frame).append('\n');
             }
         }
-        VIOLATIONS.add(new Violation(VIOLATIONS.size() + 1, key, description.toString()));
+        VIOLATIONS.add(new Violation(VIOLATIONS.size() + 1, key, description.toString(), "cycle"));
         OCCURRENCES.merge(key, 1, Integer::sum);
     }
 

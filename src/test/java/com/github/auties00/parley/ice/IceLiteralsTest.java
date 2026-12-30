@@ -62,7 +62,16 @@ class IceLiteralsTest {
                 .value("ice.pwd.length", () -> IceParameters.generate().password().length())
                 .value("ice.credentials.non-ice-chars", IceLiteralsTest::nonIceChars)
                 .value("ice.bad-ports.list", IceLiteralsTest::badPorts)
-                .value("ice.bad-ports.dropped", IceLiteralsTest::droppedOnBadPorts));
+                .value("ice.bad-ports.dropped", IceLiteralsTest::droppedOnBadPorts)
+                .value("ice.type-preference.host", () -> typePreferences().host())
+                .value("ice.type-preference.prflx", () -> typePreferences().peerReflexive())
+                .value("ice.type-preference.srflx", () -> IceCandidateType.SERVER_REFLEXIVE.typePreference())
+                .value("ice.type-preference.relay", () -> IceCandidateType.RELAY.typePreference())
+                .value("ice.type-preference.prflx-over-srflx", () -> typePreferences().peerReflexive()
+                        - IceCandidateType.SERVER_REFLEXIVE.typePreference())
+                .cap("ice.cap.remote-candidates", IceLiteralsTest::remoteCandidates)
+                .cap("ice.cap.pending-resolutions", IceLiteralsTest::pendingResolutions)
+                .cap("ice.cap.peer-reflexive", IceLiteralsTest::peerReflexive));
     }
 
     private static NetworkInterfaceAddress address(String ip) {
@@ -180,6 +189,128 @@ class IceLiteralsTest {
             }
             return new Lone(Duration.ofNanos(toSecond.getFirst().nanos() - toFirst.getFirst().nanos()),
                     Duration.ofNanos(toFirst.get(1).nanos() - toFirst.getFirst().nanos()));
+        }
+    }
+
+    /// The type preferences an agent puts on the wire: the high byte of the priority of a gathered host candidate,
+    /// and of the `PRIORITY` its checks carry, which RFC 8445 section 7.1.1 computes as for a peer-reflexive candidate.
+    private record TypePreferences(int host, int peerReflexive) {
+    }
+
+    /// The type preferences, once for the class.
+    private static volatile TypePreferences typePreferences;
+
+    private static synchronized TypePreferences typePreferences() throws Exception {
+        if (typePreferences == null) {
+            var clocked = new Clocked();
+            var events = new CopyOnWriteArrayList<IceEvent>();
+            try (var agent = IceAgent.builder().runtime(clocked.runtime()).networkStack(clocked.stack("10.0.0.1"))
+                    .role(IceRole.CONTROLLING).tcpCandidates(false).eventListener(events::add).build()) {
+                agent.gather();
+                await(() -> events.contains(new IceEvent.GatheringStateChanged(IceGatheringState.COMPLETE)));
+                var host = events.stream().filter(event -> event instanceof IceEvent.CandidateGathered gathered
+                                && gathered.candidate().type() == IceCandidateType.HOST)
+                        .map(event -> ((IceEvent.CandidateGathered) event).candidate()).findFirst().orElseThrow();
+                agent.setRemoteParameters(IceParameters.generate());
+                agent.addRemoteCandidate(IceCandidate.parse("candidate:1 1 udp 2130706431 10.0.0.2 9000 typ host"));
+                agent.endOfRemoteCandidates();
+                var start = clocked.scheduler.nanos();
+                clocked.runUntil(start + Duration.ofSeconds(5).toNanos(), () -> !requestsTo(clocked, "10.0.0.2")
+                        .isEmpty());
+                var check = requestsTo(clocked, "10.0.0.2").getFirst();
+                var priority = com.github.auties00.parley.stun.StunMessage.decode(ByteBuffer.wrap(check.bytes()))
+                        .attribute(com.github.auties00.parley.stun.StunAttribute.Priority.class).orElseThrow()
+                        .priority();
+                typePreferences = new TypePreferences((int) (host.priority() >>> 24), (int) (priority >>> 24));
+            }
+        }
+        return typePreferences;
+    }
+
+    /// Offers `units` remote candidates of distinct addresses to a fresh agent: those it keeps are accepted, those
+    /// its statistics count as dropped are refused.
+    private static com.github.auties00.parley.harness.literals.CapProbe.Outcome remoteCandidates(int units)
+            throws Exception {
+        var clocked = new Clocked();
+        try (var agent = IceAgent.builder().runtime(clocked.runtime()).networkStack(clocked.stack("10.0.0.1"))
+                .tcpCandidates(false).build()) {
+            agent.setRemoteParameters(IceParameters.generate());
+            for (var index = 0; index < units; index++) {
+                agent.addRemoteCandidate(IceCandidate.parse("candidate:" + index + " 1 udp 2130706431 10."
+                        + (1 + index / 65_536) + "." + (index / 256 % 256) + "." + (index % 256) + " 9000 typ host"));
+            }
+            var kept = agent.remoteCandidates().size();
+            return new com.github.auties00.parley.harness.literals.CapProbe.Outcome(kept,
+                    agent.statistics().remoteCandidatesDropped(), kept);
+        }
+    }
+
+    /// Offers `units` remote candidates, each with a `.local` name of its own that nothing answers, to a fresh agent:
+    /// the names that wait for resolution are accepted and retained, the candidates dropped are refused.
+    private static com.github.auties00.parley.harness.literals.CapProbe.Outcome pendingResolutions(int units)
+            throws Exception {
+        var clocked = new Clocked();
+        try (var agent = IceAgent.builder().runtime(clocked.runtime()).networkStack(clocked.stack("10.0.0.1"))
+                .tcpCandidates(false).mdnsFactory(IceTestPeers.memoryMdns(new com.github.auties00.parley.mdns
+                        .MemoryMdnsLink(), "10.0.0.9")).build()) {
+            agent.setRemoteParameters(IceParameters.generate());
+            for (var index = 0; index < units; index++) {
+                agent.addRemoteCandidate(IceCandidate.parse("candidate:" + index + " 1 udp 2130706431 "
+                        + java.util.UUID.randomUUID() + ".local 9000 typ host"));
+            }
+            var pending = agent.pendingResolutionCount();
+            return new com.github.auties00.parley.harness.literals.CapProbe.Outcome(pending,
+                    agent.statistics().remoteCandidatesDropped(), pending);
+        }
+    }
+
+    /// Sends a fresh agent one authentic check from each of `units` addresses no candidate signalled (RFC 8445
+    /// section 7.3.1.3: each source is a peer-reflexive candidate): the peer-reflexive candidates it keeps are accepted
+    /// and retained, the addresses beyond them refused.
+    private static com.github.auties00.parley.harness.literals.CapProbe.Outcome peerReflexive(int units)
+            throws Exception {
+        var clocked = new Clocked();
+        var events = new CopyOnWriteArrayList<IceEvent>();
+        var remote = IceParameters.generate();
+        var addresses = new ArrayList<NetworkInterfaceAddress>();
+        for (var index = 0; index < units; index++) {
+            addresses.add(address("10.1." + (index / 250) + "." + (1 + index % 250)));
+        }
+        var peers = new MemoryNetworkStack(clocked.network, addresses);
+        try (var agent = IceAgent.builder().runtime(clocked.runtime()).networkStack(clocked.stack("10.0.0.1"))
+                .role(IceRole.CONTROLLING).tcpCandidates(false).eventListener(events::add).build()) {
+            agent.gather();
+            await(() -> events.contains(new IceEvent.GatheringStateChanged(IceGatheringState.COMPLETE)));
+            agent.setRemoteParameters(remote);
+            var host = events.stream().filter(event -> event instanceof IceEvent.CandidateGathered gathered
+                            && gathered.candidate().type() == IceCandidateType.HOST)
+                    .map(event -> ((IceEvent.CandidateGathered) event).candidate()).findFirst().orElseThrow()
+                    .socketAddress().orElseThrow();
+            var local = agent.localParameters();
+            var sockets = new ArrayList<com.github.auties00.parley.net.DatagramEndpoint>();
+            try {
+                for (var address : addresses) {
+                    var socket = peers.bindUdp(new InetSocketAddress(address.address(), 9000));
+                    sockets.add(socket);
+                    var request = com.github.auties00.parley.stun.StunMessage.request(
+                            com.github.auties00.parley.stun.StunMethod.BINDING, List.of(
+                                    new com.github.auties00.parley.stun.StunAttribute.Username(
+                                            local.usernameFragment() + ":" + remote.usernameFragment()),
+                                    new com.github.auties00.parley.stun.StunAttribute.Priority(
+                                            IceCandidate.computePriority(110, 65535, 1)),
+                                    new com.github.auties00.parley.stun.StunAttribute.IceControlled(42L)));
+                    socket.send(request.encode(local.key(), com.github.auties00.parley.stun.StunIntegrity.HMAC_SHA1,
+                            true), host);
+                }
+                clocked.settle();
+                var kept = agent.remoteCandidates().stream()
+                        .filter(candidate -> candidate.type() == IceCandidateType.PEER_REFLEXIVE).count();
+                return new com.github.auties00.parley.harness.literals.CapProbe.Outcome(kept, units - kept, kept);
+            } finally {
+                for (var socket : sockets) {
+                    socket.close();
+                }
+            }
         }
     }
 

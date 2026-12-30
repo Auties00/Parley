@@ -241,8 +241,16 @@ class WorkflowConfigTest {
                 }
                 assertTrue(job.contains("2>&1 | tee maven-test.log"), name + " " + id + " keeps the Maven log");
                 var check = Pattern.compile("- name: Account for the tests\n\\s+if: always\\(\\)\n\\s+run: \\|\n.*\n"
-                        + ".*test-accounting\\.py check --job \"[^\"]+\" --log maven-test\\.log --out").matcher(job);
+                        + ".*test-accounting\\.py check --job \"[^\"]+\" --log maven-test\\.log "
+                        + "(?:--executions (?:\"[^\"]*\"|\\S+) )?--out").matcher(job);
                 assertTrue(check.find(), name + " " + id + " accounts for its tests whatever their result");
+                if (name.equals("ci.yml") && List.of("test", "scalar", "hang").contains(id)) {
+                    // Maven stops at the first failed surefire execution unless it ignores test failures, and the
+                    // tests of the executions it never reached would be planned nowhere
+                    assertTrue(job.contains("-Dmaven.test.failure.ignore=true"), name + " " + id
+                            + " runs every surefire execution whatever the first one found");
+                    assertTrue(job.contains("--executions "), name + " " + id + " names the executions it must run");
+                }
                 var upload = job.substring(job.indexOf("- name: Upload the test reports"));
                 assertTrue(upload.contains("target/surefire-reports/") && upload.contains("target/test-accounting/")
                         && upload.contains("maven-test.log"), name + " " + id + " uploads reports, accounting and log");

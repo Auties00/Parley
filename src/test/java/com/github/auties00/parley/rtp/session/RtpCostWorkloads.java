@@ -97,4 +97,34 @@ public final class RtpCostWorkloads {
             return hostile(sequence + size + 1, timestamp + 50_001, BLOCKS);
         }
     }
+
+    /// `size` consecutive ordinary packets received through the session, one tick apart, after the same history of
+    /// [#ORDINARY] packets: each costs what any packet costs, so the step grows with the packets and not with what the
+    /// stream took before them (an allocation or a scan per packet that grows with its history fails here).
+    public static final class Received implements CostWorkload {
+        @Override
+        public Run prepare(int size) {
+            var net = new TestNetwork();
+            var session = net.session(net.right, 20).build();
+            session.createReceiveStream(ReceiveStreamConfig.builder(OPUS, 48_000).ssrc(SSRC).redPayloadType(RED)
+                    .build(), packet -> {
+            }, sequence -> {
+            });
+            var receiver = net.right.rtpReceiver;
+            var sequence = 1000;
+            var timestamp = 100_000L;
+            for (var index = 0; index < ORDINARY; index++) {
+                receiver.receive(plain(sequence++, timestamp++), net.clock.nanos());
+            }
+            var packets = new java.util.ArrayList<ByteBuffer>(size);
+            for (var index = 0; index < size; index++) {
+                packets.add(plain(sequence++, timestamp++));
+            }
+            return new Run(size, List.of(new Step("receive", () -> {
+                for (var packet : packets) {
+                    receiver.receive(packet, net.clock.nanos());
+                }
+            })), session::close);
+        }
+    }
 }

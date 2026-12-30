@@ -70,6 +70,7 @@ public final class WatchdogExtension implements BeforeAllCallback, AfterAllCallb
     @Override
     public void beforeAll(ExtensionContext context) {
         context.getStore(NAMESPACE).put("threadMark", StrandedThreads.mark());
+        LockOrder.newScope();
         var status = LockOrderAgent.install();
         if (status.enabled() && status.failure() != null) {
             throw new AssertionError(status.failure());
@@ -92,19 +93,33 @@ public final class WatchdogExtension implements BeforeAllCallback, AfterAllCallb
         if (nearTimeout != null && context.getExecutionException().isEmpty()) {
             ThreadDumps.delete(nearTimeout);
         }
-        check("during or before " + context.getDisplayName());
+        check("during or before " + context.getDisplayName(), false);
     }
 
     @Override
     public void afterAll(ExtensionContext context) throws IOException, InterruptedException {
+        // both checks run and neither hides the other: a class that strands threads fails with them, and what the
+        // lock-order checker found rides along, suppressed
+        AssertionError found = null;
         try {
-            check("in " + context.getDisplayName() + ", outside its test methods");
-        } finally {
+            check("in " + context.getDisplayName(), true);
+        } catch (AssertionError failure) {
+            found = failure;
+        }
+        try {
             checkStranded(context);
+        } catch (AssertionError stranded) {
+            if (found != null) {
+                stranded.addSuppressed(found);
+            }
+            throw stranded;
+        }
+        if (found != null) {
+            throw found;
         }
     }
 
-    /// Fails with the threads the class of `context` left waiting forever in Parley.
+    /// Fails with the threads the class of `context` left waiting forever, or busy, in Parley.
     private static void checkStranded(ExtensionContext context) throws IOException, InterruptedException {
         var mark = context.getStore(NAMESPACE).get("threadMark", Long.class);
         if (mark == null || !StrandedThreads.enabled()) {
@@ -114,8 +129,11 @@ public final class WatchdogExtension implements BeforeAllCallback, AfterAllCallb
         if (stranded.isEmpty()) {
             return;
         }
+        var busy = stranded.stream().filter(thread -> !thread.thread().state().equals("WAITING")
+                && !thread.thread().state().equals("BLOCKED")).count();
         var message = new StringBuilder(context.getDisplayName()).append(" left ").append(stranded.size())
-                .append(" thread(s) waiting forever in Parley, ").append(StrandedThreads.GRACE_MILLIS)
+                .append(busy == 0 ? " thread(s) waiting forever in Parley, " : " thread(s) waiting forever or busy"
+                        + " in Parley (" + busy + " busy), ").append(StrandedThreads.GRACE_MILLIS)
                 .append(" ms after it ended");
         try {
             var dump = ThreadDumps.write(label(context) + "-stranded", message.toString());
@@ -181,15 +199,38 @@ public final class WatchdogExtension implements BeforeAllCallback, AfterAllCallb
         }
     }
 
-    /// Fails with every deadlock and lock order inversion found since the last check.
-    private static void check(String where) {
+    /// The waits without a limit and the blocking listeners called under a lock that the tests of the running class
+    /// raised, reported when the class ends: each is reported once per class, whichever of its tests reached it first,
+    /// so the class, not that test, is what fails.
+    private static final List<LockOrder.Violation> HELD = new java.util.ArrayList<>();
+
+    /// Fails with every deadlock and lock order inversion found since the last check, and at the end of a class
+    /// (`classEnd`) with the waits and listener calls under a lock its tests raised.
+    private static void check(String where, boolean classEnd) {
         List<HangWatchdog.Deadlock> deadlocks;
         List<LockOrder.Violation> violations;
         synchronized (MARKS) {
             deadlocks = HangWatchdog.instance().deadlocksSince(deadlockMark);
-            violations = LockOrder.violationsSince(violationMark);
+            var found = LockOrder.violationsSince(violationMark);
             deadlockMark += deadlocks.size();
-            violationMark += violations.size();
+            violationMark += found.size();
+            violations = new java.util.ArrayList<>();
+            for (var violation : found) {
+                if (violation.kind().equals("cycle")) {
+                    violations.add(violation);
+                } else {
+                    HELD.add(violation);
+                }
+            }
+            if (classEnd) {
+                violations.addAll(HELD);
+                HELD.clear();
+            }
+        }
+        if (classEnd && !violations.isEmpty() && violations.stream().allMatch(v -> !v.kind().equals("cycle"))) {
+            where = "in " + where.substring("in ".length());
+        } else if (classEnd) {
+            where = where + ", outside its test methods";
         }
         // a checker that stopped working fails too, so a run that checked nothing cannot pass
         var broken = new ArrayList<String>();
@@ -221,8 +262,8 @@ public final class WatchdogExtension implements BeforeAllCallback, AfterAllCallb
         }
         // the first few in full; the same inversion repeats once per pair of instances
         for (var violation : violations.subList(0, Math.min(violations.size(), 3))) {
-            message.append("the lock-order checker found a cycle ").append(where).append(": ")
-                    .append(violation.description());
+            message.append("the lock-order checker found ").append(violation.what()).append(' ').append(where)
+                    .append(": ").append(violation.description());
         }
         if (violations.size() > 3) {
             message.append("and ").append(violations.size() - 3).append(" more cycles:\n");

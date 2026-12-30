@@ -59,6 +59,22 @@ final class HarnessWorkloads {
         }
     }
 
+    /// `size` fills of a growing prefix of one array: quadratic JDK work behind linear Parley work, without allocation.
+    public static final class FillQuadratic implements CostWorkload {
+        @Override
+        public Run prepare(int size) {
+            return new Run(size, List.of(new Step("fill", () -> Subjects.fillQuadratic(size))));
+        }
+    }
+
+    /// Fills of one array in blocks of 64: linear in both counters.
+    public static final class FillLinear implements CostWorkload {
+        @Override
+        public Run prepare(int size) {
+            return new Run(size, List.of(new Step("fill", () -> Subjects.fillLinear(size))));
+        }
+    }
+
     /// `size` insertions at the end of a list: linear in both counters.
     public static final class EndInsert implements CostWorkload {
         @Override

@@ -25,9 +25,11 @@ import java.util.stream.Stream;
 /// with the production timers (no timer is given), on a clock the test moves one second at a time: after each second
 /// the client is made to look at its timers again (a `CreatePermission` for a new peer wakes its refresh thread), and
 /// the first second after which the server sees a refresh of the permission, the channel or the allocation is its
-/// interval. The server grants the 10-minute lifetime of RFC 8656 section 7.2. The channel numbers are found by
-/// offering every number from `0x3000` to `0x6000` in a ChannelData header (RFC 8656 section 12.4: the channel number,
-/// then the 16-bit length of the data) and seeing which the client takes for one.
+/// interval. The server grants the 10-minute lifetime of RFC 8656 section 7.2. The channel numbers a client binds are
+/// read by the test server from its ChannelBind requests, binding a new peer each time until the client reports that
+/// every number is bound; the numbers a ChannelData header may carry are found by offering every number from `0x3000`
+/// to `0x6000` in one (RFC 8656 section 12.4: the channel number, then the 16-bit length of the data) and seeing which
+/// the client takes for one.
 @DisplayName("TURN literals")
 @Timeout(300)
 class TurnLiteralsTest {
@@ -50,8 +52,10 @@ class TurnLiteralsTest {
                 .value("turn.permission.refresh", () -> Duration.ofSeconds(intervals().permission()))
                 .value("turn.channel.refresh", () -> Duration.ofSeconds(intervals().channel()))
                 .value("turn.allocation.margin", () -> Duration.ofSeconds(intervals().allocationMargin()))
-                .value("turn.channel.min", () -> channelRange()[0])
-                .value("turn.channel.max", () -> channelRange()[1]));
+                .value("turn.channel.min", () -> boundRange()[0])
+                .value("turn.channel.max", () -> boundRange()[1])
+                .value("turn.channel-data.min", () -> channelRange()[0])
+                .value("turn.channel-data.max", () -> channelRange()[1]));
     }
 
     /// The refresh intervals of a client with the production timers, in seconds of its clock.
@@ -152,6 +156,42 @@ class TurnLiteralsTest {
             Thread.sleep(3);
         }
         throw new AssertionError("the TURN client never settled");
+    }
+
+    /// The smallest and largest channel number the client asked the server to bind, once for the class.
+    private static volatile int[] bound;
+
+    /// {@return the smallest and largest channel number a client asks a server to bind, binding a new peer each time
+    /// until it reports that every channel number is bound: where the allowed range of RFC 8656 section 12 governs
+    /// the client, the numbers it puts on the wire, read by the server, not by the client}
+    private static synchronized int[] boundRange() throws Exception {
+        if (bound == null) {
+            try (var server = TestTurnServer.start();
+                 var client = TurnClient.connect(server.turnServer(TurnTransport.UDP), server.credentials(),
+                         NetworkStack.system(Thread.ofVirtual().name("turn-channels-", 0).factory()),
+                         MonotonicClock.system(), TIMEOUT)) {
+                var allocation = client.allocate(TurnAllocationOptions.IPV4, TIMEOUT);
+                String refusal = null;
+                // one more peer than the range holds numbers, so a client that never runs out is seen too
+                for (var index = 0; index <= 0x1000 && refusal == null; index++) {
+                    // peers of RFC 2544's benchmarking block, 198.18.0.0/15
+                    var peer = new InetSocketAddress(InetAddress.getByAddress(new byte[]{(byte) 198, (byte) 18,
+                            (byte) (index >>> 8), (byte) index}), 9);
+                    try {
+                        allocation.bindChannel(peer, TIMEOUT);
+                    } catch (TurnException exception) {
+                        refusal = exception.getMessage();
+                    }
+                }
+                var requested = server.channelNumbersRequested();
+                if (requested.isEmpty()) {
+                    throw new AssertionError("the client bound no channel");
+                }
+                bound = new int[]{requested.stream().mapToInt(Integer::intValue).min().orElseThrow(),
+                        requested.stream().mapToInt(Integer::intValue).max().orElseThrow()};
+            }
+        }
+        return bound;
     }
 
     /// {@return the smallest and largest channel number a ChannelData header is read with}
