@@ -238,12 +238,13 @@
                 <executions>
                     <!--
                         The tests tagged interop check the payload formats against external programs (FFmpeg,
-                        OpenH264's decoder) and run only in the interop profile.
+                        OpenH264's decoder) and run only in the interop profile; the tests tagged matrix check DTLS and
+                        SRTP against OpenSSL, GnuTLS and FFmpeg and run only in the matrix profile.
                     -->
                     <execution>
                         <id>default-test</id>
                         <configuration>
-                            <excludedGroups>interop,hang</excludedGroups>
+                            <excludedGroups>interop,hang,matrix</excludedGroups>
                         </configuration>
                     </execution>
                 </executions>
@@ -382,7 +383,7 @@
                             <execution>
                                 <id>default-test</id>
                                 <configuration>
-                                    <excludedGroups>heap,interop,hang</excludedGroups>
+                                    <excludedGroups>heap,interop,hang,matrix</excludedGroups>
                                 </configuration>
                             </execution>
                             <execution>
@@ -444,6 +445,56 @@
                                 <configuration>
                                     <groups>interop</groups>
                                     <reportNameSuffix>interop</reportNameSuffix>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!--
+            Runs only the tests tagged matrix (test/.../harness/matrix): DTLS 1.2 and DTLS-SRTP against OpenSSL's
+            s_server and s_client and GnuTLS's gnutls-serv and gnutls-cli, and SRTP against FFmpeg's srtp, at the
+            versions tools/oracles/oracles.tsv pins, which tools/oracles/install.sh builds. A program is found through
+            the system property parley.test.<name>, the environment variable PARLEY_TEST_<NAME> or the PATH; a case
+            whose program is missing or of another version skips itself, unless parley.interop.required is true.
+            Declared after isolated-heap-tests and windows-exclusive-bind, whose executions it turns off:
+            mvn test -Pmatrix
+        -->
+        <profile>
+            <id>matrix</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>default-test</id>
+                                <configuration>
+                                    <skipTests>true</skipTests>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>heap</id>
+                                <configuration>
+                                    <skipTests>true</skipTests>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>exclusive-bind</id>
+                                <configuration>
+                                    <skipTests>true</skipTests>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>matrix</id>
+                                <goals>
+                                    <goal>test</goal>
+                                </goals>
+                                <configuration>
+                                    <groups>matrix</groups>
+                                    <reportNameSuffix>matrix</reportNameSuffix>
                                 </configuration>
                             </execution>
                         </executions>
