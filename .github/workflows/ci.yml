@@ -338,6 +338,7 @@ jobs:
           path: |
             target/surefire-reports/
             target/test-accounting/
+            target/browser-checks/
             maven-test.log
             ${{ runner.temp }}/interop-*.txt
           retention-days: 14
@@ -445,6 +446,7 @@ jobs:
           path: |
             target/surefire-reports/
             target/test-accounting/
+            target/browser-checks/
             maven-test.log
             ${{ runner.temp }}/interop-*.txt
           retention-days: 14
@@ -523,6 +525,7 @@ jobs:
           path: |
             target/surefire-reports/
             target/test-accounting/
+            target/browser-checks/
             maven-test.log
             ${{ runner.temp }}/interop-*.txt
           retention-days: 14
@@ -691,7 +694,8 @@ jobs:
           retention-days: 14
 
   # A test skipped (disabled, or by an assumption) in every job that planned it and passed in none runs nowhere: it
-  # fails here unless .github/test-accounting/approved-skips.tsv lists it with the owner's approval. The outcomes of
+  # fails here unless .github/test-accounting/approved-skips.tsv lists it with the owner's approval, or it is a browser
+  # scenario an approved row of the browser differences list (it/browser-differences.tsv) skips. The outcomes of
   # every test job count, the browser and codec jobs included, since the tests of a browser skip themselves in the
   # other jobs; the contention rounds are checked the same way among themselves. A job whose outcomes are missing
   # fails it too, since its tests would look skipped everywhere else
@@ -718,6 +722,7 @@ jobs:
         run: |
           shopt -s nullglob
           python3 .github/scripts/test-accounting.py cover --approved .github/test-accounting/approved-skips.tsv \
+            --differences src/test/resources/com/github/auties00/parley/it/browser-differences.tsv \
             --jobs test-ubuntu-latest,test-ubuntu-24.04-arm,test-windows-latest,test-macos-latest,scalar-ubuntu-latest,scalar-ubuntu-24.04-arm,hang-ubuntu-latest,hang-windows-latest,hang-macos-latest,chrome-ubuntu-latest,chrome-windows-latest,firefox,safari,codecs \
             outcomes/test-*.tsv outcomes/scalar-*.tsv outcomes/hang-*.tsv outcomes/chrome-*.tsv outcomes/firefox*.tsv outcomes/safari*.tsv outcomes/codecs*.tsv
 

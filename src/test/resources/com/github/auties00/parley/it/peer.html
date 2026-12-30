@@ -15,6 +15,14 @@
   starts with "chat" greets with "hello from <browser>" as it opens; every channel echoes text as "echo:<text>" and
   answers a binary message with "sha256:<length>:<hex digest>". The current connection's state is POSTed to /report
   every 500 ms as key=value lines, and the number of the script it starts to /running, for the test's diagnostics.
+
+  For the checks that judge Parley by the browser's own reading (BrowserChecks): `transportInfo` reports the transport
+  and certificate statistics, `counters` every field of the RTP stream and data channel statistics, and, once
+  `recordFrames` is set before `create`, an Encoded Transform (RTCRtpScriptTransform, or Chrome's
+  createEncodedStreams where the browser has no script transform) records every encoded frame the browser receives,
+  and every frame `recordSender` is asked to watch, as "<first 8 bytes of its SHA-256 in hex> <RTP timestamp> <type>
+  <length>" in `frameLog`. `selfCheck` runs a call between two connections of the page itself, and `sourceHealth`
+  reports whether the page's own media sources produce anything, so a failure can be told apart from the source.
 -->
 <audio id="audio" autoplay></audio>
 <video id="video" autoplay muted playsinline></video>
@@ -37,6 +45,44 @@ const deliver = async (path, body) => {
 };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+
+// What the Encoded Transforms record of a frame: the first 8 bytes of the SHA-256 of its data, its RTP timestamp
+// ("<absent>" when the browser gives none), its type (video: key, delta or empty; audio: audio) and its length
+const DESCRIBE_FRAME = `async function describeFrame(frame) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', frame.data));
+  const hash = Array.from(digest.subarray(0, 8), b => b.toString(16).padStart(2, '0')).join('');
+  const metadata = frame.getMetadata ? frame.getMetadata() : {};
+  const timestamp = metadata.rtpTimestamp !== undefined ? metadata.rtpTimestamp
+      : frame.timestamp !== undefined ? frame.timestamp : '<absent>';
+  return hash + ' ' + timestamp + ' ' + (frame.type || 'audio') + ' ' + frame.data.byteLength;
+}`;
+const describeFrame = new Function(DESCRIBE_FRAME + '; return describeFrame;')();
+// The worker of RTCRtpScriptTransform: it describes every frame, posts the description with the transform's key and
+// passes the frame on unchanged
+// passes the frame on unchanged; once told to stop, it drops every frame unrecorded, so every recorded frame went on
+// to the packetizer and the sender keeps its track
+const FRAME_WORKER = DESCRIBE_FRAME + `
+let stopped = false;
+onmessage = message => {
+  if (message.data === 'stop') stopped = true;
+};
+onrtctransform = event => {
+  const transformer = event.transformer;
+  const key = transformer.options.key;
+  const reader = transformer.readable.getReader();
+  const writer = transformer.writable.getWriter();
+  (async () => {
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) return;
+      if (stopped && key.startsWith('out.')) continue;
+      self.postMessage({key, entry: await describeFrame(value)});
+      await writer.write(value);
+    }
+  })();
+};`;
+// The most frames a log keeps, a minute of 30 fps video
+const FRAME_LOG_LIMIT = 6000;
 
 function syntheticMedia(constraints) {
   const tracks = [];
@@ -61,6 +107,7 @@ function syntheticMedia(constraints) {
   }
   if (constraints.audio) {
     const audio = new (window.AudioContext || window.webkitAudioContext)();
+    ctx.audioContexts.push(audio);
     const oscillator = audio.createOscillator();
     oscillator.frequency.value = 440;
     const destination = audio.createMediaStreamDestination();
@@ -79,6 +126,10 @@ const ctx = {
   channels: {},
   received: {},
   timers: [],
+  audioContexts: [],
+  recordFrames: false,
+  frameLog: {},
+  frameWorker: null,
   state: {dcOpen: 0, dcReceived: '', tracks: 0},
   log, sleep, post, hex,
 
@@ -97,9 +148,13 @@ const ctx = {
   },
 
   create(configuration = {}) {
+    if (this.recordFrames && this.transformMode() === 'streams') {
+      configuration = Object.assign({encodedInsertableStreams: true}, configuration);
+    }
     const pc = new RTCPeerConnection(configuration);
     pc.ontrack = event => {
       this.state.tracks++;
+      if (this.recordFrames) this.record(event.receiver, 'in.' + event.track.kind);
       const element = document.getElementById(event.track.kind);
       if (element) {
         element.srcObject = new MediaStream([event.track]);
@@ -221,6 +276,167 @@ const ctx = {
     if (!pair) pair = all.find(s => s.type === 'candidate-pair' && s.selected);
     if (!pair) return null;
     return {local: byId[pair.localCandidateId], remote: byId[pair.remoteCandidateId], transport};
+  },
+
+  // How this browser exposes encoded frames: 'script' (RTCRtpScriptTransform), 'streams' (createEncodedStreams,
+  // which needs encodedInsertableStreams when the connection is created) or 'none'
+  transformMode() {
+    if (window.RTCRtpScriptTransform) return 'script';
+    if (window.RTCRtpSender && RTCRtpSender.prototype.createEncodedStreams) return 'streams';
+    return 'none';
+  },
+
+  // Records every encoded frame passing `senderOrReceiver` under `key` of frameLog
+  record(senderOrReceiver, key) {
+    const entries = this.frameLog[key] = this.frameLog[key] || [];
+    const push = entry => {
+      if (entries.length < FRAME_LOG_LIMIT) entries.push(entry);
+    };
+    if (this.transformMode() === 'script') {
+      if (!this.frameWorker) {
+        this.frameWorker = new Worker(URL.createObjectURL(new Blob([FRAME_WORKER], {type: 'text/javascript'})));
+        this.frameWorker.onmessage = message => {
+          const target = this.frameLog[message.data.key];
+          if (target && target.length < FRAME_LOG_LIMIT) target.push(message.data.entry);
+        };
+      }
+      senderOrReceiver.transform = new RTCRtpScriptTransform(this.frameWorker, {key});
+    } else if (this.transformMode() === 'streams') {
+      const {readable, writable} = senderOrReceiver.createEncodedStreams();
+      const self = this;
+      readable.pipeThrough(new TransformStream({
+        async transform(frame, controller) {
+          if (self.sendersStopped && key.startsWith('out.')) return;
+          push(await describeFrame(frame));
+          controller.enqueue(frame);
+        }
+      })).pipeTo(writable).catch(error => log('frame recorder ' + key + ': ' + error));
+    } else {
+      throw new Error('this browser exposes no encoded frames');
+    }
+  },
+
+  // Records the frames `sender` sends under 'out.<kind>'
+  recordSender(sender, kind) {
+    this.record(sender, 'out.' + kind);
+  },
+
+  // Makes every recording sender drop its frames from now on, unrecorded, so nothing it recorded is lost to a track
+  // change
+  stopRecordedSenders() {
+    this.sendersStopped = true;
+    if (this.frameWorker) this.frameWorker.postMessage('stop');
+  },
+
+  // The frames recorded under `key`, one description per line
+  frames(key) {
+    return (this.frameLog[key] || []).join('\n');
+  },
+
+  // The statistics that name what the transport negotiated, as key=value lines; '<absent>' for a field the browser
+  // does not report
+  async transportInfo(pc = this.pc) {
+    const all = await this.stats(pc);
+    const byId = Object.fromEntries(all.map(s => [s.id, s]));
+    const transports = all.filter(s => s.type === 'transport');
+    const lines = ['transports=' + transports.length,
+      'certificates=' + all.filter(s => s.type === 'certificate').map(s => s.id).join(',')];
+    const transport = transports.find(s => s.dtlsState === 'connected') || transports[0];
+    if (!transport) return lines.join('\n');
+    const field = (stats, name) => stats && stats[name] !== undefined && stats[name] !== '' ? stats[name] : '<absent>';
+    for (const name of ['dtlsState', 'tlsVersion', 'dtlsCipher', 'srtpCipher', 'dtlsRole', 'iceRole',
+      'iceLocalUsernameFragment', 'iceState', 'selectedCandidatePairId', 'localCertificateId',
+      'remoteCertificateId']) {
+      lines.push(name + '=' + field(transport, name));
+    }
+    for (const [side, key] of [['local', 'localCertificateId'], ['remote', 'remoteCertificateId']]) {
+      const certificate = transport[key] ? byId[transport[key]] : null;
+      for (const name of ['fingerprint', 'fingerprintAlgorithm', 'base64Certificate']) {
+        lines.push(side + '.' + name + '=' + field(certificate, name));
+      }
+    }
+    return lines.join('\n');
+  },
+
+  // Every field of the RTP stream and data channel statistics, as key=value lines: in.<ssrc>.<field>,
+  // out.<ssrc>.<field>, remote-in.<ssrc>.<field> and dc.<id>.<field>
+  async counters(pc = this.pc) {
+    const lines = [];
+    const prefixes = {'inbound-rtp': 'in', 'outbound-rtp': 'out', 'remote-inbound-rtp': 'remote-in',
+      'data-channel': 'dc'};
+    for (const s of await this.stats(pc)) {
+      const prefix = prefixes[s.type];
+      if (!prefix) continue;
+      const key = prefix + '.' + (s.type === 'data-channel' ? s.dataChannelIdentifier : s.ssrc);
+      for (const [name, value] of Object.entries(s)) {
+        if (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean') {
+          lines.push(key + '.' + name + '=' + value);
+        }
+      }
+    }
+    return lines.join('\n');
+  },
+
+  // Whether the page's media sources produce anything: the media-source statistics, the encoder's frame count and
+  // the state of the synthetic source's audio contexts, as key=value lines
+  async sourceHealth(pc = this.pc) {
+    const lines = ['synthetic=' + this.synthetic,
+      'audioContexts=' + this.audioContexts.map(audio => audio.state).join(',')];
+    if (!pc) return lines.join('\n');
+    for (const s of await this.stats(pc)) {
+      if (s.type === 'media-source') {
+        lines.push('media-source.' + s.kind + '.frames=' + (s.frames === undefined ? '<absent>' : s.frames));
+        lines.push('media-source.' + s.kind + '.totalSamplesDuration='
+            + (s.totalSamplesDuration === undefined ? '<absent>' : s.totalSamplesDuration));
+      } else if (s.type === 'outbound-rtp') {
+        lines.push('outbound-rtp.' + s.kind + (s.rid ? '.' + s.rid : '') + '.framesEncoded='
+            + (s.framesEncoded === undefined ? '<absent>' : s.framesEncoded)
+            + ' packetsSent=' + (s.packetsSent || 0));
+      }
+    }
+    return lines.join('\n');
+  },
+
+  // A call between two connections of this page, with the page's media, reported once the receiving side decoded
+  // video and played audio or `timeoutMs` passed, as key=value lines
+  async selfCheck(timeoutMs = 15000) {
+    const sender = new RTCPeerConnection();
+    const receiver = new RTCPeerConnection();
+    sender.onicecandidate = event => event.candidate && receiver.addIceCandidate(event.candidate).catch(() => {});
+    receiver.onicecandidate = event => event.candidate && sender.addIceCandidate(event.candidate).catch(() => {});
+    // A browser counts received audio samples only while something plays the track out
+    const players = [];
+    receiver.ontrack = event => {
+      const player = document.createElement(event.track.kind);
+      player.muted = event.track.kind === 'video';
+      player.srcObject = new MediaStream([event.track]);
+      player.play().catch(error => log('self-check play: ' + error));
+      players.push(player);
+    };
+    try {
+      const media = await this.media();
+      for (const track of media.getTracks()) sender.addTrack(track, media);
+      await sender.setLocalDescription(await sender.createOffer());
+      await receiver.setRemoteDescription(sender.localDescription);
+      await receiver.setLocalDescription(await receiver.createAnswer());
+      await sender.setRemoteDescription(receiver.localDescription);
+      const deadline = Date.now() + timeoutMs;
+      let video = {}, audio = {};
+      while (Date.now() < deadline) {
+        const inbound = await this.inbound('video', receiver);
+        video = inbound[0] || {};
+        audio = (await this.inbound('audio', receiver))[0] || {};
+        if ((video.framesDecoded || 0) >= 10 && (audio.totalSamplesReceived || 0) > 0) break;
+        await sleep(100);
+      }
+      return ['connectionState=' + receiver.connectionState, 'video.framesDecoded=' + (video.framesDecoded || 0),
+        'audio.totalSamplesReceived=' + (audio.totalSamplesReceived || 0),
+        await this.sourceHealth(sender)].join('\n');
+    } finally {
+      sender.close();
+      receiver.close();
+      for (const player of players) player.srcObject = null;
+    }
   },
 
   async report(pc = this.pc) {

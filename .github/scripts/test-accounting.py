@@ -338,6 +338,35 @@ def read_approved(path):
     return approved
 
 
+def read_differences(path):
+    """The approved rows of a browser differences file that skip scenarios: (browser, method glob, id, reason)."""
+    rows = []
+    if not path:
+        return rows
+    with open(path, encoding="utf-8") as file:
+        for number, line in enumerate(file, 1):
+            line = line.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            if len(fields) != 5 or fields[3] not in ("yes", "no") or not all(field.strip() for field in fields):
+                sys.exit("%s:%d: a difference row is id, browser, tests, approved (yes or no) and reason: %s"
+                         % (path, number, line))
+            if fields[3] == "yes" and fields[2] != "-":
+                rows.append((fields[1], fields[2], fields[0], fields[4]))
+    return rows
+
+
+def difference_for(differences, cls, name):
+    """The index of the approved difference row that skips the browser scenario cls.name, or None."""
+    simple = cls.rsplit(".", 1)[-1]
+    method = name.split("(", 1)[0]
+    for index, (browser, tests, _, _) in enumerate(differences):
+        if simple == browser[:1].upper() + browser[1:] + "InteropTest" and fnmatch.fnmatchcase(method, tests):
+            return index
+    return None
+
+
 def cover(arguments):
     expected = [job for job in arguments.jobs.split(",") if job]
     seen = collections.defaultdict(dict)
@@ -353,7 +382,9 @@ def cover(arguments):
     for job in sorted(jobs - set(expected)):
         problems.add("outcomes of job %s, which --jobs does not name" % job)
     approved = read_approved(arguments.approved)
+    differences = read_differences(arguments.differences)
     used = set()
+    used_differences = set()
     everywhere = 0
     for (cls, name), by_job in sorted(seen.items()):
         outcomes = [outcome for runs in by_job.values() for outcome, _ in runs]
@@ -368,11 +399,20 @@ def cover(arguments):
             print("approved, skipped in every job (%s): %s.%s: %s" % (", ".join(sorted(by_job)), cls, name,
                                                                         approved[match][2]))
             continue
+        difference = difference_for(differences, cls, name)
+        if difference is not None:
+            used_differences.add(difference)
+            print("approved browser difference %s, skipped in every job (%s): %s.%s: %s"
+                  % (differences[difference][2], ", ".join(sorted(by_job)), cls, name, differences[difference][3]))
+            continue
         problems.add("skipped in every job that planned it (%s): %s.%s: %s"
                      % (", ".join(sorted(by_job)), cls, name, " / ".join(reasons)))
     for index, row in enumerate(approved):
         if index not in used:
             print("approved row matched nothing, remove it: %s" % "\t".join(row))
+    for index, row in enumerate(differences):
+        if index not in used_differences:
+            print("approved browser difference skipped no test: %s (%s)" % (row[2], row[0]))
     print("cover: %d job(s), %d test(s), %d skipped in every job, %d approved" % (len(jobs), len(seen), everywhere,
                                                                                len(used)))
     for problem in problems.items:
@@ -439,6 +479,7 @@ def main():
     covering = commands.add_parser("cover")
     covering.add_argument("--jobs", required=True)
     covering.add_argument("--approved")
+    covering.add_argument("--differences")
     covering.add_argument("outcomes", nargs="+")
     rounding = commands.add_parser("rounds")
     rounding.add_argument("--classes")

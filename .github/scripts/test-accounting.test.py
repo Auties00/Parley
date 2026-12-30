@@ -356,6 +356,37 @@ class CoverTest(unittest.TestCase):
         self.assertEqual(0, code, output)
         self.assertIn("approved, skipped in every job (linux): a.B.t(): no runner has the device", output)
 
+    def differences(self, approved):
+        path = os.path.join(self.directory, "differences.tsv")
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("# id\tbrowser\ttests\tapproved\treason\n"
+                       "codec.audio-red\tfirefox\topusRed\t%s\tno audio/red\n" % approved)
+        return path
+
+    def test_approved_browser_difference_skip_passes(self):
+        cls = "com.github.auties00.parley.it.FirefoxInteropTest"
+        firefox = self.write("firefox.tsv", outcome("firefox", cls, "opusRed(Offerer, TestInfo, TestReporter)[1]",
+                                                    "aborted", "approved browser difference codec.audio-red"))
+        code, output = run("cover", "--jobs", "firefox", "--differences", self.differences("yes"), firefox)
+        self.assertEqual(0, code, output)
+        self.assertIn("approved browser difference codec.audio-red, skipped in every job (firefox)", output)
+
+    def test_unapproved_browser_difference_skip_fails(self):
+        cls = "com.github.auties00.parley.it.FirefoxInteropTest"
+        firefox = self.write("firefox.tsv", outcome("firefox", cls, "opusRed(Offerer, TestInfo, TestReporter)[1]",
+                                                    "aborted", "no audio/red"))
+        code, output = run("cover", "--jobs", "firefox", "--differences", self.differences("no"), firefox)
+        self.assertNotEqual(0, code)
+        self.assertEqual(1, len(errors(output)), output)
+
+    def test_browser_difference_skips_only_its_browser(self):
+        cls = "com.github.auties00.parley.it.ChromeInteropTest"
+        chrome = self.write("chrome.tsv", outcome("chrome", cls, "opusRed(Offerer, TestInfo, TestReporter)[1]",
+                                                  "aborted", "no audio/red"))
+        code, output = run("cover", "--jobs", "chrome", "--differences", self.differences("yes"), chrome)
+        self.assertNotEqual(0, code)
+        self.assertEqual(1, len(errors(output)), output)
+
     def test_approved_row_without_approval_is_refused(self):
         linux = self.write("linux.tsv", outcome("linux", "a.B", "t()", "aborted"))
         approved = os.path.join(self.directory, "approved.tsv")

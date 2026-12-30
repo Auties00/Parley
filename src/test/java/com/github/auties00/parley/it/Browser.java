@@ -55,24 +55,6 @@ sealed interface Browser permits Browser.Chrome, Browser.Firefox, Browser.Safari
         return true;
     }
 
-    /// {@return whether the browser must offer Opus in RED (RFC 2198) for sending and receiving, so a required run
-    /// fails rather than skips when it does not}
-    default boolean hasOpusRed() {
-        return false;
-    }
-
-    /// {@return whether the browser must receive flexfec-03 when launched with the field trials that advertise it, so
-    /// a required run fails rather than skips when it does not}
-    default boolean receivesFlexfec03() {
-        return false;
-    }
-
-    /// {@return whether the browser must offer the video layers allocation header extension once the page turns it
-    /// on, so a required run fails rather than skips when it does not}
-    default boolean offersLayersAllocation() {
-        return false;
-    }
-
     /// Starts the browser on `url`.
     ///
     /// @param executable the executable from [#executable()]
@@ -138,24 +120,6 @@ sealed interface Browser permits Browser.Chrome, Browser.Firefox, Browser.Safari
         @Override
         public String name() {
             return "chrome";
-        }
-
-        /// Chrome offers `audio/red` without a field trial.
-        @Override
-        public boolean hasOpusRed() {
-            return true;
-        }
-
-        /// Chrome receives flexfec-03 under the `WebRTC-FlexFEC-03-Advertised` field trial.
-        @Override
-        public boolean receivesFlexfec03() {
-            return true;
-        }
-
-        /// Chrome offers `video-layers-allocation00` once `setHeaderExtensionsToNegotiate` turns it on.
-        @Override
-        public boolean offersLayersAllocation() {
-            return true;
         }
 
         @Override

@@ -5,7 +5,11 @@ import com.github.auties00.parley.ice.IceProtocol;
 import com.github.auties00.parley.datachannel.DataChannel;
 import com.github.auties00.parley.datachannel.DataChannelInit;
 import com.github.auties00.parley.datachannel.DataChannelMessage;
+import com.github.auties00.parley.dtls.DtlsCertificate;
+import com.github.auties00.parley.dtls.DtlsCipherSuite;
+import com.github.auties00.parley.dtls.DtlsNamedGroup;
 import com.github.auties00.parley.dtls.DtlsVersion;
+import com.github.auties00.parley.dtls.SrtpProfile;
 import com.github.auties00.parley.media.Codec;
 import com.github.auties00.parley.media.MediaKind;
 import com.github.auties00.parley.peer.Configuration;
@@ -156,22 +160,23 @@ abstract class BrowserInterop {
         var version = dtls13 ? DtlsVersion.DTLS_1_3 : DtlsVersion.DTLS_1_2;
         scenario(info, new Browser.LaunchOptions(Optional.of(version), false, false), false,
                 builder -> builder.dtlsVersions(Set.of(version)),
-                (page, parley) -> {
-                    exchangeAudioVideoAndData(page, parley, offerer);
-                    assertEquals(Optional.of(dtls13 ? "FEFC" : "FEFD"), parley.transport().tlsVersion(),
-                            "the negotiated DTLS version");
-                });
+                (page, parley) -> exchangeAudioVideoAndData(page, parley, offerer, new BrowserChecks.Expected(
+                        Optional.of(dtls13 ? "DTLS 1.3" : "DTLS 1.2"), Optional.empty(), Optional.empty(), true)));
     }
 
     @Test
     @DisplayName("receives the page's synthetic canvas and WebAudio media, the source Safari uses")
     void syntheticMedia(TestInfo info) throws Exception {
         scenario(info, Browser.LaunchOptions.DEFAULT, true, UnaryOperator.identity(),
-                (page, parley) -> exchangeAudioVideoAndData(page, parley, Offerer.PARLEY));
+                (page, parley) -> exchangeAudioVideoAndData(page, parley, Offerer.PARLEY,
+                        BrowserChecks.Expected.any(true)));
     }
 
-    /// Runs the call of [#call]: both sides send audio, video and text, and each checks what it received.
-    private void exchangeAudioVideoAndData(BrowserPage page, ParleyPeer parley, Offerer offerer) throws Exception {
+    /// Runs the call of [#call]: both sides send audio, video and text, and each checks what it received; then the
+    /// browser must name what was negotiated, and, once both sides stopped sending, count what the other side
+    /// counted.
+    private void exchangeAudioVideoAndData(BrowserPage page, ParleyPeer parley, Offerer offerer,
+                                           BrowserChecks.Expected expected) throws Exception {
         var audio = LocalTrack.audio("parley-audio");
         var video = LocalTrack.video("parley-video");
         DataChannel channel;
@@ -216,7 +221,272 @@ abstract class BrowserInterop {
             assertEquals("connected", report.get("connectionState"), "report: " + report);
             assertTrue(number(report, "video.keyFramesDecoded") >= 1, "report: " + report);
             assertEquals(320, number(report, "video.frameWidth"), "report: " + report);
+            BrowserChecks.assertNegotiated(browser(), page, parley, expected);
         }
+        var received = BrowserChecks.browserCountersOnceParleyQuiet(page, parley);
+        stopBrowserSenders(page);
+        BrowserChecks.assertQuiescedCounters(browser(), page, parley, received);
+    }
+
+    /// Stops every sender of the browser's connection, so only RTCP is left on the wire.
+    private static void stopBrowserSenders(BrowserPage page) throws InterruptedException {
+        page.run("for (const sender of ctx.pc.getSenders()) await sender.replaceTrack(null);");
+    }
+
+    /// One DTLS configuration of [#negotiation]: what Parley is restricted to and which side offers.
+    ///
+    /// @param name    the case's name, for the test report
+    /// @param version the only DTLS version Parley offers
+    /// @param profile the only SRTP protection profile Parley offers, or empty for its defaults
+    /// @param suite   the only cipher suite Parley offers, or empty for its defaults
+    /// @param group   the only key exchange group Parley offers, or empty for its defaults
+    /// @param rsa     whether Parley presents an RSA certificate instead of its default ECDSA P-256 one
+    /// @param offerer which side offers, so which side is the DTLS server
+    record DtlsCase(String name, DtlsVersion version, Optional<SrtpProfile> profile, Optional<DtlsCipherSuite> suite,
+                    Optional<DtlsNamedGroup> group, boolean rsa, Offerer offerer) {
+        @Override
+        public String toString() {
+            return name;
+        }
+    }
+
+    /// {@return every SRTP protection profile, every cipher suite of both versions (the ECDHE_RSA suites with an RSA
+    /// certificate) and every group, each forced alone, the DTLS server alternating between the two sides}
+    static Stream<DtlsCase> dtlsCases() {
+        var cases = new java.util.ArrayList<DtlsCase>();
+        var offerers = Offerer.values();
+        for (var profile : SrtpProfile.values()) {
+            cases.add(new DtlsCase("profile " + profile, DtlsVersion.DTLS_1_2, Optional.of(profile), Optional.empty(),
+                    Optional.empty(), false, offerers[cases.size() % 2]));
+        }
+        for (var suite : DtlsCipherSuite.values()) {
+            var version = suite.name().startsWith("TLS_ECDHE_") ? DtlsVersion.DTLS_1_2 : DtlsVersion.DTLS_1_3;
+            cases.add(new DtlsCase("suite " + suite, version, Optional.empty(), Optional.of(suite), Optional.empty(),
+                    suite.name().contains("_RSA_"), offerers[cases.size() % 2]));
+        }
+        // In DTLS 1.2 the client's supported groups also name the curves it accepts in the server's ECDSA
+        // certificate (RFC 8422 section 5.1.1), so a Parley client restricted to another group than its peer's
+        // P-256 certificate uses would be refused for a reason unrelated to the key exchange: Parley is the server. In DTLS 1.3 the group
+        // is only the key share, so Parley is the client, whose key_share the browser must accept or retry
+        for (var group : DtlsNamedGroup.values()) {
+            cases.add(new DtlsCase("group " + group + " " + DtlsVersion.DTLS_1_2, DtlsVersion.DTLS_1_2,
+                    Optional.empty(), Optional.empty(), Optional.of(group), false, Offerer.PARLEY));
+            cases.add(new DtlsCase("group " + group + " " + DtlsVersion.DTLS_1_3, DtlsVersion.DTLS_1_3,
+                    Optional.empty(), Optional.empty(), Optional.of(group), false, Offerer.BROWSER));
+        }
+        return cases.stream();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("dtlsCases")
+    @DisplayName("negotiates each SRTP profile, cipher suite and group it is restricted to, as the browser reports")
+    void negotiation(DtlsCase dtls, TestInfo info) throws Exception {
+        var options = browser().forcesDtlsVersion()
+                ? new Browser.LaunchOptions(Optional.of(dtls.version()), false, false) : Browser.LaunchOptions.DEFAULT;
+        scenario(info, options, false, builder -> {
+            builder.dtlsVersions(Set.of(dtls.version()));
+            dtls.profile().ifPresent(profile -> builder.srtpProfiles(List.of(profile)));
+            if (dtls.rsa()) {
+                builder.certificates(List.of(DtlsCertificate.generateRsa()));
+            }
+            if (dtls.suite().isPresent() || dtls.group().isPresent()) {
+                builder.dtlsConfigCustomizer(config -> {
+                    var restricted = config;
+                    if (dtls.suite().isPresent()) {
+                        restricted = restricted.withCipherSuites(List.of(dtls.suite().get()));
+                    }
+                    if (dtls.group().isPresent()) {
+                        restricted = restricted.withNamedGroups(List.of(dtls.group().get()));
+                    }
+                    return restricted;
+                });
+            }
+            return builder;
+        }, (page, parley) -> {
+            var audio = LocalTrack.audio("parley-audio");
+            if (dtls.offerer() == Offerer.PARLEY) {
+                parley.pc.addTransceiver(audio, TransceiverInit.of(TransceiverDirection.SENDRECV));
+                parley.preferCodecs(MediaKind.AUDIO, List.of(ParleyPeer.mime("audio/opus")));
+                parley.accept(page.run("""
+                        ctx.create();
+                        return await ctx.answer(%s, await ctx.media({audio: true}));
+                        """.formatted(js(parley.offer()))));
+            } else {
+                var offer = page.run("""
+                        const pc = ctx.create();
+                        const media = await ctx.media({audio: true});
+                        for (const track of media.getTracks()) pc.addTrack(track, media);
+                        return await ctx.offer();
+                        """);
+                var answer = parley.answer(offer, () -> {
+                    for (var transceiver : parley.pc.getTransceivers()) {
+                        transceiver.sender().replaceTrack(audio);
+                        transceiver.setDirection(TransceiverDirection.SENDRECV);
+                    }
+                    parley.preferCodecs(MediaKind.AUDIO, List.of(ParleyPeer.mime("audio/opus")));
+                });
+                page.run("await ctx.accept(%s);".formatted(js(answer)));
+            }
+            try {
+                parley.awaitConnected();
+            } catch (AssertionError failure) {
+                // A browser that does not implement what Parley was restricted to refuses the handshake; only a row
+                // of the differences list may excuse that
+                var id = "negotiation." + dtls.name().replace(' ', '.');
+                if (BrowserDifferences.row(browser(), id).isPresent()) {
+                    BrowserDifferences.skip(browser(), id, "no connection: " + failure.getMessage());
+                }
+                throw failure;
+            }
+            try (var _ = Fixture.opus().loop(audio)) {
+                assertAudioFrames(parley.awaitTrack(MediaKind.AUDIO), 25);
+                awaitBrowserGrowth(page, "audio", "", "packetsReceived", 25);
+                BrowserChecks.assertNegotiated(browser(), page, parley, new BrowserChecks.Expected(
+                        Optional.of(dtls.version() == DtlsVersion.DTLS_1_3 ? "DTLS 1.3" : "DTLS 1.2"),
+                        dtls.suite(), dtls.profile(), true));
+            }
+        });
+    }
+
+    @Test
+    @DisplayName("delivers every Opus and VP8 frame it is given to the browser's Encoded Transform unchanged, in order")
+    void encodedFramesToBrowser(TestInfo info) throws Exception {
+        scenario(info, Browser.LaunchOptions.DEFAULT, false, UnaryOperator.identity(), (page, parley) -> {
+            requireEncodedTransform(page);
+            var audio = LocalTrack.audio("parley-audio");
+            var video = LocalTrack.video("parley-video");
+            parley.pc.addTransceiver(audio, TransceiverInit.of(TransceiverDirection.SENDONLY));
+            parley.pc.addTransceiver(video, TransceiverInit.of(TransceiverDirection.SENDONLY));
+            preferOpusAndVp8(parley);
+            parley.accept(page.run("""
+                    ctx.recordFrames = true;
+                    ctx.create();
+                    return await ctx.answer(%s);
+                    """.formatted(js(parley.offer()))));
+            parley.awaitConnected();
+            var opus = Fixture.opus();
+            var vp8 = Fixture.video("vp8.bin");
+            try (var _ = opus.loop(audio); var _ = vp8.loop(video)) {
+                awaitBrowserGrowth(page, "video", "", "framesDecoded", 90);
+                awaitBrowserGrowth(page, "audio", "", "packetsReceived", 150);
+            }
+            var counters = countersOnceQuiet(page, parley);
+            var audioLost = number(browserInbound(page, "audio", ""), "packetsLost");
+            var videoLost = number(browserInbound(page, "video", ""), "packetsLost");
+            try {
+                BrowserChecks.assertFixtureFrames(browser(), "Opus to " + browser().name(), opus,
+                        BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('in.audio');")), audioLost, 150);
+                BrowserChecks.assertFixtureFrames(browser(), "VP8 to " + browser().name(), vp8,
+                        BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('in.video');")), videoLost, 90);
+            } catch (AssertionError failure) {
+                counters.ifPresent(failure::addSuppressed);
+                throw failure;
+            }
+            counters.ifPresent(failure -> {
+                throw failure;
+            });
+        });
+    }
+
+    @Test
+    @DisplayName("receives every Opus and VP8 frame the browser's Encoded Transform saw it send, unchanged, in order")
+    void encodedFramesFromBrowser(TestInfo info) throws Exception {
+        scenario(info, Browser.LaunchOptions.DEFAULT, false, UnaryOperator.identity(), (page, parley) -> {
+            requireEncodedTransform(page);
+            parley.pc.addTransceiver(MediaKind.AUDIO, TransceiverInit.of(TransceiverDirection.RECVONLY));
+            parley.pc.addTransceiver(MediaKind.VIDEO, TransceiverInit.of(TransceiverDirection.RECVONLY));
+            preferOpusAndVp8(parley);
+            parley.accept(page.run("""
+                    ctx.recordFrames = true;
+                    const pc = ctx.create();
+                    await pc.setRemoteDescription({type: 'offer', sdp: %s});
+                    const media = await ctx.media();
+                    for (const transceiver of pc.getTransceivers()) {
+                      const kind = transceiver.receiver.track.kind;
+                      ctx.recordSender(transceiver.sender, kind);
+                      await transceiver.sender.replaceTrack(media.getTracks().find(t => t.kind === kind));
+                      transceiver.direction = 'sendonly';
+                    }
+                    await pc.setLocalDescription(await pc.createAnswer());
+                    await ctx.gathered();
+                    return pc.localDescription.sdp;
+                    """.formatted(js(parley.offer()))));
+            parley.awaitConnected();
+            try (var audio = new BrowserChecks.FrameRecorder(parley.awaitTrack(MediaKind.AUDIO));
+                 var video = new BrowserChecks.FrameRecorder(parley.awaitTrack(MediaKind.VIDEO))) {
+                var deadline = System.nanoTime() + TIMEOUT.toNanos();
+                while ((audio.frames().size() < 150 || video.frames().size() < 90) && System.nanoTime() < deadline) {
+                    Thread.sleep(100);
+                }
+                // Every frame the transform recorded went on to the packetizer before it stopped; half a second
+                // later they are on the wire, and the senders lose their tracks so nothing else is sent
+                page.run("ctx.stopRecordedSenders();");
+                Thread.sleep(500);
+                stopBrowserSenders(page);
+                audio.awaitQuiet();
+                video.awaitQuiet();
+                var counters = countersOnceQuiet(page, parley);
+                // Parley's jitter buffer may discard a late audio packet, whose frame its stream then skips
+                var discarded = parley.pc.getStats().all(InboundRtpStreamStats.class).stream()
+                        .filter(stats -> stats.kind() == MediaKind.AUDIO)
+                        .mapToLong(InboundRtpStreamStats::packetsDiscarded).sum();
+                var failures = new java.util.ArrayList<AssertionError>();
+                try {
+                    BrowserChecks.assertSameFrames(browser(), "Opus from " + browser().name(),
+                            BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('out.audio');")),
+                            audio.frames(), 150, discarded);
+                } catch (AssertionError failure) {
+                    failures.add(failure);
+                }
+                try {
+                    BrowserChecks.assertSameFrames(browser(), "VP8 from " + browser().name(),
+                            BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('out.video');")),
+                            video.frames(), 90, 0);
+                } catch (AssertionError failure) {
+                    failures.add(failure);
+                }
+                counters.ifPresent(failures::add);
+                if (!failures.isEmpty()) {
+                    var first = failures.getFirst();
+                    failures.subList(1, failures.size()).forEach(first::addSuppressed);
+                    throw first;
+                }
+            }
+        });
+    }
+
+    /// Runs [BrowserChecks#assertQuiescedCounters] and returns its failure instead of throwing it, so the frame
+    /// checks that follow run as well and a counter mismatch cannot hide a content one; a skip still throws.
+    private Optional<AssertionError> countersOnceQuiet(BrowserPage page, ParleyPeer parley)
+            throws InterruptedException {
+        try {
+            BrowserChecks.assertQuiescedCounters(browser(), page, parley);
+            return Optional.empty();
+        } catch (AssertionError failure) {
+            return Optional.of(failure);
+        }
+    }
+
+    /// Skips the scenario through its difference row when the browser exposes no encoded frames.
+    private void requireEncodedTransform(BrowserPage page) throws InterruptedException {
+        var mode = page.run("return ctx.transformMode();");
+        BrowserDifferences.require(browser(), "transform.encoded", !mode.equals("none"),
+                "neither RTCRtpScriptTransform nor createEncodedStreams");
+        System.out.println("[interop] " + browser().name() + " exposes encoded frames through " + mode);
+    }
+
+    @Test
+    @DisplayName("runs a call between two connections of the page itself, the self-check that tells the source apart")
+    void pageLocalPair(TestInfo info) throws Exception {
+        scenario(info, Browser.LaunchOptions.DEFAULT, !browser().fakeDevices(), UnaryOperator.identity(),
+                (page, parley) -> {
+            var report = BrowserPage.parseReport(page.run("return await ctx.selfCheck();", Duration.ofSeconds(30)));
+            assertEquals("connected", report.get("connectionState"), "the page's own call: " + report);
+            assertTrue(number(report, "video.framesDecoded") >= 10, "the page's own call decoded too little video: "
+                    + report);
+            assertTrue(number(report, "audio.totalSamplesReceived") > 0, "the page's own call played no audio: "
+                    + report);
+        });
     }
 
     @ParameterizedTest
@@ -357,7 +627,7 @@ abstract class BrowserInterop {
                             }
                             return await ctx.offer();
                             """);
-                    InteropRequirement.requireWhere(browser().offersLayersAllocation(),
+                    BrowserDifferences.require(browser(), "header.video-layers-allocation.offer",
                             offer.contains("video-layers-allocation00"),
                             browser().name() + " does not offer the video layers allocation");
                     var answer = parley.answer(offer, () -> parley.preferCodecs(MediaKind.VIDEO,
@@ -1449,7 +1719,7 @@ abstract class BrowserInterop {
                     return RTCRtpReceiver.getCapabilities('video').codecs
                         .some(c => c.mimeType.toLowerCase() === 'video/flexfec-03') ? 'yes' : 'no';
                     """);
-            InteropRequirement.requireWhere(browser().receivesFlexfec03(), support.equals("yes"),
+            BrowserDifferences.require(browser(), "codec.flexfec-03.receive", support.equals("yes"),
                     browser().name() + " does not receive flexfec-03");
             var video = LocalTrack.video("parley-video");
             var transceiver = parley.pc.addTransceiver(video, TransceiverInit.of(TransceiverDirection.SENDONLY));
@@ -1485,8 +1755,7 @@ abstract class BrowserInterop {
         var lossy = new LossyStack(LossyStack.Direction.RECEIVE, 10, 0);
         scenario(info, Browser.LaunchOptions.DEFAULT, false, builder -> builder.networkStack(lossy),
                 (page, parley) -> {
-            // Firefox has no RED for Opus at all, a lasting difference rather than a setup gap
-            InteropRequirement.requireWhere(browser().hasOpusRed(), browserOffers(page, "audio", "audio/red"),
+            BrowserDifferences.require(browser(), "codec.audio-red", browserOffers(page, "audio", "audio/red"),
                     browser().name() + " has no audio/red");
             List<Predicate<Codec>> redFirst = List.of(ParleyPeer.mime("audio/red"), ParleyPeer.mime("audio/opus"));
             if (sender == Offerer.PARLEY) {
@@ -1649,14 +1918,34 @@ abstract class BrowserInterop {
         try (var page = BrowserPage.open(browser(), executable.get(), options, synthetic);
              var parley = ParleyPeer.create(configuration)) {
             try {
-                body.run(page, parley);
+                BrowserDifferences.within(() -> body.run(page, parley));
             } catch (TestAbortedException skipped) {
                 throw skipped;
             } catch (Throwable failure) {
                 failure.addSuppressed(new AssertionError(InteropDiagnostics.dump(
                         browser().name() + "-" + info.getDisplayName(), page, parley)));
+                failure.addSuppressed(new AssertionError(sourceHealth(page)));
                 throw failure;
             }
+        }
+    }
+
+    /// {@return the page's source health with its classification of a failure: "source" when the page's own media
+    /// sources produced nothing, so the failure says nothing about Parley}
+    private static String sourceHealth(BrowserPage page) {
+        try {
+            var report = page.run("return await ctx.sourceHealth();", Duration.ofSeconds(5));
+            var fields = BrowserPage.parseReport(report.replace(' ', '\n'));
+            var silent = fields.entrySet().stream().anyMatch(entry -> (entry.getKey().endsWith(".frames")
+                    || entry.getKey().endsWith(".framesEncoded")) && entry.getValue().equals("0"))
+                    || fields.getOrDefault("audioContexts", "").matches(".*(suspended|closed).*");
+            return "page source health (" + (silent ? "classified: source, the page's own media produced nothing"
+                    : "the page's media flowed") + "): " + report.replace('\n', ';');
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            return "page source health: interrupted";
+        } catch (RuntimeException | AssertionError exception) {
+            return "page source health unavailable: " + exception.getMessage();
         }
     }
 
