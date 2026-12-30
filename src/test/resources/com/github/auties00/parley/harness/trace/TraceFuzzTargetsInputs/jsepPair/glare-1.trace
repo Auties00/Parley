@@ -1,0 +1,13 @@
+trace jsep-pair
+seed 0x00000000000015eb
+delivery SCHEDULED
+forward none
+backward none
+step add-a 5 0
+step add-b 5 0
+step offer-a 0 0
+step offer-b 0 0
+step deliver-a 0 0
+step deliver-b 0 0
+step deliver-a 0 0
+step deliver-b 0 0

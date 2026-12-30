@@ -4,6 +4,7 @@ import com.code_intelligence.jazzer.junit.FuzzTest;
 import com.github.auties00.parley.fuzz.Fuzz;
 import com.github.auties00.parley.fuzz.FuzzSeeds;
 import com.github.auties00.parley.harness.trace.subjects.IcePairSubject;
+import com.github.auties00.parley.peer.JsepSequenceSubject;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -22,6 +23,12 @@ class TraceFuzzTargets {
     @FuzzTest
     void icePair(byte[] data) throws Exception {
         trace(new IcePairSubject(), data, "IcePair");
+    }
+
+    /// Runs a scenario of [JsepSequenceSubject].
+    @FuzzTest
+    void jsepPair(byte[] data) throws Exception {
+        trace(new JsepSequenceSubject(), data, "JsepPair");
     }
 
     /// Runs one input as a trace of a subject and records it in the target's run.
@@ -59,6 +66,40 @@ class TraceFuzzTargets {
         var lossy = new Impairment(100, 20, 100, 40, 20, 10);
         seeds.add("icePair", "lossy.trace", new Scenario(0x1CE9L, Delivery.SCHEDULED, lossy, lossy, steps)
                 .toText(subject).getBytes(StandardCharsets.UTF_8));
+        jsepSeeds(seeds);
         return seeds;
+    }
+
+    /// Adds the seeds of [JsepSequenceSubject]: a first exchange of two video tracks and a data channel, then a
+    /// re-offer, as bytes; glare resolved by each side being polite, a rejected offer and a provisional answer, as trace
+    /// texts. They carry no audio, whose answers reorder RED (NEW-jsep-1 of the known failures), so that a seed
+    /// stays one every build must accept.
+    private static void jsepSeeds(FuzzSeeds seeds) {
+        var subject = new JsepSequenceSubject();
+        var operations = subject.operations();
+        java.util.function.Function<String, Integer> op = operations::indexOf;
+        var basic = List.of(new Scenario.Step(op.apply("add-a"), 5, 0), new Scenario.Step(op.apply("add-a"), 5, 0),
+                new Scenario.Step(op.apply("channel-a"), 0, 0), new Scenario.Step(op.apply("offer-a"), 2, 10),
+                new Scenario.Step(op.apply("deliver-b"), 0, 10), new Scenario.Step(op.apply("deliver-a"), 0, 10),
+                new Scenario.Step(op.apply("direction-b"), 0x20, 0), new Scenario.Step(op.apply("offer-b"), 0, 10),
+                new Scenario.Step(op.apply("deliver-a"), 0, 10), new Scenario.Step(op.apply("deliver-b"), 0, 10));
+        seeds.add("jsepPair", "valid-JsepPair-exchange",
+                new Scenario(0x15E9L, Delivery.SCHEDULED, Impairment.NONE, Impairment.NONE, basic).encode());
+        var glare = List.of(new Scenario.Step(op.apply("add-a"), 5, 0), new Scenario.Step(op.apply("add-b"), 5, 0),
+                new Scenario.Step(op.apply("offer-a"), 0, 0), new Scenario.Step(op.apply("offer-b"), 0, 0),
+                new Scenario.Step(op.apply("deliver-a"), 0, 0), new Scenario.Step(op.apply("deliver-b"), 0, 0),
+                new Scenario.Step(op.apply("deliver-a"), 0, 0), new Scenario.Step(op.apply("deliver-b"), 0, 0));
+        for (var seed = 0; seed < 2; seed++) {
+            seeds.add("jsepPair", "glare-" + seed + ".trace", new Scenario(0x15EAL + seed, Delivery.SCHEDULED,
+                    Impairment.NONE, Impairment.NONE, glare).toText(subject).getBytes(StandardCharsets.UTF_8));
+        }
+        var rejected = List.of(new Scenario.Step(op.apply("add-a"), 1, 0), new Scenario.Step(op.apply("offer-a"), 0, 0),
+                new Scenario.Step(op.apply("deliver-b"), 2, 0), new Scenario.Step(op.apply("rollback-b"), 0, 0),
+                new Scenario.Step(op.apply("deliver-a"), 0, 0), new Scenario.Step(op.apply("offer-a"), 1, 0),
+                new Scenario.Step(op.apply("deliver-b"), 4, 0), new Scenario.Step(op.apply("deliver-a"), 0, 0),
+                new Scenario.Step(op.apply("rollback-a"), 0, 0), new Scenario.Step(op.apply("answer-b"), 0, 0),
+                new Scenario.Step(op.apply("deliver-a"), 0, 0));
+        seeds.add("jsepPair", "rejected-and-provisional.trace", new Scenario(0x15ECL, Delivery.SCHEDULED,
+                Impairment.NONE, Impairment.NONE, rejected).toText(subject).getBytes(StandardCharsets.UTF_8));
     }
 }

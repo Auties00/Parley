@@ -61,6 +61,7 @@ the reason (`-Dparley.fuzz.strict=true` makes them fail), and the fuzzing run of
 | `IceTcpFuzzTargets.tcpFrames` | the reader of an established ICE-TCP connection, the stream read in sizes the input chooses | every complete frame of an independent RFC 4571 section 2 reading reaches the receiver once, whole and in order, a trailing incomplete one never |
 | `IceTcpFuzzTargets.tcpMux` | the first-frame reader of the shared ICE-TCP listening socket | a connection is handed to the agent, every byte readable in order, exactly when an independent reading (RFC 4571, RFC 8489 sections 5 and 14.3, the mux's documented 2048-byte limit) finds a binding request for its fragment; every other connection is closed |
 | `TraceFuzzTargets.icePair` | two ICE agents over the trace harness's network (structured) | the rules of `IcePairSubject`: a clean path connects (RFC 8445 6.1.4), data arrives intact, closed agents send nothing |
+| `TraceFuzzTargets.jsepPair` | two peer connections negotiating through a signaling channel the trace drives (structured): offers, answers, provisional answers, rollbacks, glare, replaced offers, ICE restarts and transceiver changes | the rules of `JsepSequenceSubject` and `JsepRules`, read on an independent SDP reading: RFC 3264 sections 6, 6.1, 8 and 8.3.2, RFC 8285 sections 5 and 6, RFC 9143 sections 7.3, 7.5.3 and 9.1, RFC 9429 sections 4.2, 5.2.2, 5.3.1, 5.3.2, 5.4 to 5.7, the W3C negotiation-needed and signaling-state algorithms |
 | `SFrameFuzzTargets.decrypt`, `header` | `SFrameContext.decrypt`, the RFC 9605 header codec | the RFC 9605 Appendix C.3 ciphertexts decrypt to its plaintext; a frame decrypts once; the header of section 4.3 read independently |
 
 A DTLS handshake message target does not replace the message outright. It runs a whole handshake between a Parley
@@ -112,6 +113,13 @@ mvn test -Dtest=TraceReplayTest -Dparley.trace.replay=target/trace/ice-pair/<che
 
 Copied to `src/test/resources/trace-regressions/<subject>/`, a trace file is replayed by every build (`TraceReplayTest`),
 and the text of a trace file is also an input of the subject's fuzz target.
+
+The JSEP subject (`peer.JsepSequenceSubject`) goes on after a broken rule and reports every check its run broke as one
+failure, named by the checks joined with `+`, so that a known broken rule does not hide a new one: shrinking keeps the
+same set, and a new rule broken beside a known one is a failure of its own. Its build test
+(`JsepSequenceTraceTest`) runs a directed scenario for each situation the rules are about before the 50 random ones,
+and fails when a rule judged nothing or a situation was never reached; the counts are in
+`target/harness/jsep-rules.tsv`.
 
 ## Replays in every build
 
