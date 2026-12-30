@@ -1,0 +1,10 @@
+;@module rfc8830
+;@uses rfc8866
+;@uses rfc5234
+;@source rfc8830.txt sha256 c6772a31f95e83735ed328669cc11cf42608ef83c6475741827379e048e09d96
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 8830 section 2, lines 194-196
+msid-value = msid-id [ SP msid-appdata ]
+msid-id = 1*64token-char ; see RFC 4566
+msid-appdata = 1*64token-char  ; see RFC 4566

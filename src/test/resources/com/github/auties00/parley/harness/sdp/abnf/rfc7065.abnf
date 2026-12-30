@@ -1,0 +1,12 @@
+;@module rfc7065
+;@uses rfc3986
+;@uses rfc5234
+;@source rfc7065.txt sha256 964f112bacbd32c3167a4947f460ef778e1b4761b39f4b0d2852b29c3d6c43ff
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 7065 section 3.1, lines 182-186
+turnURI       = scheme ":" host [ ":" port ]
+                [ "?transport=" transport ]
+scheme        = "turn" / "turns"
+transport     = "udp" / "tcp" / transport-ext
+transport-ext = 1*unreserved

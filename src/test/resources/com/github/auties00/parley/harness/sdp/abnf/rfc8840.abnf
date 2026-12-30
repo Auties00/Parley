@@ -1,0 +1,8 @@
+;@module rfc8840
+;@uses rfc8866
+;@uses rfc5234
+;@source rfc8840.txt sha256 14448e9b3917b0abd0f74d0edbef6285454cb7050e1bea0f3d3be5cc3098cba1
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 8840 section 9, lines 1259-1259
+end-of-candidates            = %s"end-of-candidates"

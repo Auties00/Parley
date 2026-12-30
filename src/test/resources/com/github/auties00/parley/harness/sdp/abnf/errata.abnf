@@ -1,0 +1,27 @@
+;@module errata
+; Verified errata of the RFCs above that change their ABNF, from tools/sdp/abnf-errata.tsv. Each rule
+; replaces the rule of the same name in the module named by its ;@errata line.
+; Written by tools/sdp/extract-abnf.py; do not edit.
+
+;@errata rfc3605 rtcp-attribute 1050 Verified
+rtcp-attribute =  "a=rtcp:" port  [space nettype space addrtype space
+                      connection-address] CRLF
+
+;@errata rfc4585 rtcp-fb-param 2853 Verified
+rtcp-fb-param      = [ SP "app" [SP byte-string]
+                   / SP token [SP byte-string] ]
+
+;@errata rfc4585 rtcp-fb-ack-param 3313 Verified
+rtcp-fb-ack-param  = SP "rpsi"
+                   / SP "app" [SP byte-string]
+                   / SP token [SP byte-string]
+
+;@errata rfc4585 rtcp-fb-nack-param 2853 Verified
+rtcp-fb-nack-param = [ SP "pli"
+                   / SP "sli"
+                   / SP "rpsi"
+                   / SP "app" [SP byte-string]
+                   / SP token [SP byte-string] ]
+
+;@errata rfc8851 rid-id 7132 Verified
+rid-id            = 1*255(alpha-numeric)

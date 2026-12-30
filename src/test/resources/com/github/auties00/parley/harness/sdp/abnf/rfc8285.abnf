@@ -1,0 +1,24 @@
+;@module rfc8285
+;@uses rfc8866
+;@uses rfc3986
+;@uses rfc5234
+;@source rfc8285.txt sha256 e6fc1f0e6638560b6052f08d548b02b0418bb4f7b1f362a5ec340293e673d60a
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 8285 section 8, lines 918-933
+extmap-value = mapentry SP extensionname
+               [SP extensionattributes]
+
+mapentry = "extmap:" 1*5DIGIT ["/" direction]
+
+extensionname = URI
+
+extensionattributes = byte-string
+
+direction = "sendonly" / "recvonly" / "sendrecv" / "inactive"
+
+URI = <Defined in RFC 3986>
+
+byte-string = <Defined in RFC 4566>
+
+SP = <Defined in RFC 5234>

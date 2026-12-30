@@ -1,0 +1,9 @@
+# Verified errata (https://www.rfc-editor.org/errata.json, status Verified, type Technical) that change the ABNF the SDP
+# grammar oracle reads. extract-abnf.py writes them to errata.abnf, checking each status against errata.json.
+#
+# module	errata id	status	rule	corrected text (\n ends a line)
+rfc3605	1050	Verified	rtcp-attribute	rtcp-attribute =  "a=rtcp:" port  [space nettype space addrtype space\n                      connection-address] CRLF
+rfc4585	2853	Verified	rtcp-fb-param	rtcp-fb-param      = [ SP "app" [SP byte-string]\n                   / SP token [SP byte-string] ]
+rfc4585	3313	Verified	rtcp-fb-ack-param	rtcp-fb-ack-param  = SP "rpsi"\n                   / SP "app" [SP byte-string]\n                   / SP token [SP byte-string]
+rfc4585	2853	Verified	rtcp-fb-nack-param	rtcp-fb-nack-param = [ SP "pli"\n                   / SP "sli"\n                   / SP "rpsi"\n                   / SP "app" [SP byte-string]\n                   / SP token [SP byte-string] ]
+rfc8851	7132	Verified	rid-id	rid-id            = 1*255(alpha-numeric)

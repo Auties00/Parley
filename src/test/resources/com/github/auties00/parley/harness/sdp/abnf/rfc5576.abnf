@@ -1,0 +1,25 @@
+;@module rfc5576
+;@uses rfc8866
+;@uses rfc5234
+;@source rfc5576.txt sha256 84b436d9767023b04da5cded62c49f06530254355eddbc34e3b27334b45e596e
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 5576 section 4.1, lines 679-685
+ssrc-attr = "ssrc:" ssrc-id SP attribute
+; The base definition of "attribute" is in RFC 4566.
+; (It is the content of "a=" lines.)
+
+ssrc-id = integer ; 0 .. 2**32 - 1
+
+attribute =/ ssrc-attr
+
+; RFC 5576 section 4.2, lines 690-698
+ssrc-group-attr = "ssrc-group:" semantics *(SP ssrc-id)
+
+semantics       = "FEC" / "FID" / token
+                 ; Matches RFC 3388 definition and
+                 ; IANA registration rules in this doc.
+
+token           = <as defined in RFC 4566>
+
+attribute       =/ ssrc-group-attr

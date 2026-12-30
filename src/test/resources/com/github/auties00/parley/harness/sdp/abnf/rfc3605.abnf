@@ -1,0 +1,10 @@
+;@module rfc3605
+;@uses rfc8866
+;@uses rfc2327
+;@uses rfc5234
+;@source rfc3605.txt sha256 f6ad0ca531004bfb9aa14358c11d5edefcc837725fba2816847c96e41b723134
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 3605 section 2.1, lines 107-108
+rtcp-attribute =  "a=rtcp:" port  [nettype space addrtype space
+                      connection-address] CRLF

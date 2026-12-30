@@ -1,0 +1,15 @@
+;@module rfc5888
+;@uses rfc8866
+;@uses rfc5234
+;@source rfc5888.txt sha256 620670094df4a03edc8e6aa61c733754aea8ff66b83cfbdfbf845144ee6b8857
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 5888 section 4, lines 192-193
+mid-attribute      = "a=mid:" identification-tag
+identification-tag = token
+
+; RFC 5888 section 5, lines 205-208
+group-attribute     = "a=group:" semantics
+                      *(SP identification-tag)
+semantics           = "LS" / "FID" / semantics-extension
+semantics-extension = token

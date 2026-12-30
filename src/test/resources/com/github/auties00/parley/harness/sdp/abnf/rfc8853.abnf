@@ -1,0 +1,15 @@
+;@module rfc8853
+;@uses rfc8851
+;@uses rfc5234
+;@source rfc8853.txt sha256 e4ca28a1496e4590768c3052925b7430f6c07a49e7bda4e3c4c35b4270a8c6f2
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 8853 section 5.1, lines 429-436
+sc-value     = ( sc-send [SP sc-recv] ) / ( sc-recv [SP sc-send] )
+sc-send      = %s"send" SP sc-str-list
+sc-recv      = %s"recv" SP sc-str-list
+sc-str-list  = sc-alt-list *( ";" sc-alt-list )
+sc-alt-list  = sc-id *( "," sc-id )
+sc-id-paused = "~"
+sc-id        = [sc-id-paused] rid-id
+; SP defined in [RFC5234]

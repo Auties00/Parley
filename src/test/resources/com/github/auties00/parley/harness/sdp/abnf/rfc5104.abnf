@@ -1,0 +1,20 @@
+;@module rfc5104
+;@uses rfc4585
+;@uses rfc8866
+;@uses rfc5234
+;@source rfc5104.txt sha256 a41abdb27c1fcd0074f5501227b87f02597b4c7269ee9726989e7a3f7a708448
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 5104 section 7.1, lines 3055-3066
+rtcp-fb-val        =/ "ccm" rtcp-fb-ccm-param
+
+rtcp-fb-ccm-param  = SP "fir"   ; Full Intra Request
+                   / SP "tmmbr" [SP "smaxpr=" MaxPacketRateValue]
+                                ; Temporary max media bit rate
+                   / SP "tstr"  ; Temporal-Spatial Trade-Off
+                   / SP "vbcm" *(SP subMessageType) ; H.271 VBCMs
+                   / SP token [SP byte-string]
+                           ; for future commands/indications
+subMessageType = 1*8DIGIT
+byte-string = <as defined in section 4.2 of [RFC4585] >
+MaxPacketRateValue = 1*15DIGIT

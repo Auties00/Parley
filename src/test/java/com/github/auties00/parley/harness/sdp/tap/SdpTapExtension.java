@@ -1,0 +1,89 @@
+package com.github.auties00.parley.harness.sdp.tap;
+
+import com.github.auties00.parley.harness.CaseLedger;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.extension.AfterAllCallback;
+import org.junit.jupiter.api.extension.BeforeAllCallback;
+import org.junit.jupiter.api.extension.ExtensionContext;
+
+/// The SDP grammar post-check of the whole suite, registered for every test class through the JUnit service file:
+/// it installs [SdpTapAgent] before the first class, and when a top-level class ends it checks every description,
+/// candidate and attribute line Parley wrote while it ran, for the first time in this JVM, against the RFC grammar,
+/// failing the class with the rules they broke.
+///
+/// A rejected line covered by an approved row of `sdp-differences.tsv` (kind `EMITTED`) passes; one covered only by
+/// an unapproved row is named in the account and fails only in CI. The classes of `harness.sdp`, which judge the lines
+/// they write themselves, are not judged twice. Each top-level class is a case of the account
+/// `target/harness/sdp-tap-<pid>.tsv` ([CaseLedger]), so a class that wrote nothing is still on record.
+public final class SdpTapExtension implements BeforeAllCallback, AfterAllCallback {
+    private static final CaseLedger LEDGER = new CaseLedger("sdp-tap-" + ProcessHandle.current().pid());
+
+    /// The classes the tap checked in this JVM.
+    private static final java.util.concurrent.atomic.AtomicInteger RAN = new java.util.concurrent.atomic.AtomicInteger();
+
+    private static boolean topLevel(ExtensionContext context) {
+        var type = context.getRequiredTestClass();
+        return !type.isAnnotationPresent(Nested.class);
+    }
+
+    @Override
+    public void beforeAll(ExtensionContext context) {
+        if (!SdpTap.enabled() || !topLevel(context)) {
+            return;
+        }
+        var problem = SdpTapAgent.install();
+        if (problem != null && System.getenv("CI") != null) {
+            throw new IllegalStateException(problem);
+        }
+        var name = context.getRequiredTestClass().getName();
+        SdpTap.begin(name);
+        if (problem != null) {
+            // locally a tap that cannot be installed is on record, never a pass
+            LEDGER.reject(name, "the SDP tap is not installed: " + problem);
+        } else {
+            LEDGER.plan(name);
+        }
+    }
+
+    @Override
+    public void afterAll(ExtensionContext context) throws Exception {
+        if (!SdpTap.enabled() || !topLevel(context)) {
+            return;
+        }
+        var name = context.getRequiredTestClass().getName();
+        var judge = SdpTap.SELF_JUDGING.stream().noneMatch(name::startsWith);
+        if (SdpTapAgent.install() != null) {
+            return;
+        }
+        RAN.incrementAndGet();
+        try {
+            run(name, () -> {
+                var result = SdpTap.check(judge);
+                if (!result.errors().isEmpty()) {
+                    throw new AssertionError("the SDP tap failed while recording: " + result.errors());
+                }
+                if (!result.rejected().isEmpty()) {
+                    throw new AssertionError("the SDP tap found lines Parley wrote that the RFC grammar rejects, by "
+                            + "rule and writer: " + result.rejected() + "; for example " + result.examples());
+                }
+                if (!result.unapproved().isEmpty() && System.getenv("CI") != null) {
+                    throw new AssertionError("the SDP tap found lines covered only by rows the owner has not "
+                            + "approved: " + result.unapproved());
+                }
+            });
+        } finally {
+            LEDGER.verify();
+        }
+    }
+
+    /// Runs the check of a class through the account, rethrowing what it throws as `afterAll` may.
+    private static void run(String name, org.junit.jupiter.api.function.Executable body) throws Exception {
+        try {
+            LEDGER.run(name, body);
+        } catch (Exception | Error failure) {
+            throw failure;
+        } catch (Throwable other) {
+            throw new AssertionError(other);
+        }
+    }
+}

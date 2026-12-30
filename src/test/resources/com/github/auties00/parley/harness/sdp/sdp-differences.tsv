@@ -1,0 +1,10 @@
+# Differences between Parley and the RFC grammar proposed as legitimate (harness.sdp.SdpDifferences). A row counts only
+# with the owner's written approval; until then the checks it covers are skipped by name locally and fail in CI.
+# Columns, separated by tabs: id, kind (an SdpReadingDifferential outcome, EMITTED or BROWSER), subject (the attribute
+# name or line type), line (a regular expression the whole line matches), approved (yes or no), reason.
+sdp-ssrc-zero	EMITTED	ssrc	^a=ssrc:0( .*)?$	no	RFC 5576 section 4.1 writes ssrc-id as integer, which RFC 4566 defines as POS-DIGIT *DIGIT, so its ABNF excludes 0, while its own comment says "0 .. 2**32 - 1" and RFC 3550 section 8 lets an SSRC take any 32-bit value; Parley writes SSRC 0
+sdp-ssrc-group-zero	EMITTED	ssrc-group	^a=ssrc-group:\S+( \d+)* 0( .*)?$	no	The same ssrc-id rule in RFC 5576 section 4.2: its ABNF excludes 0, the comment and RFC 3550 do not
+uri-port-zero	URI	PARLEY_REJECTS_VALID	^(?i)(stuns?|turns?):.*:0(\?.*)?$	no	RFC 3986 writes port as *DIGIT with no range, but 0 is no port a server can listen on (RFC 768, RFC 9293: port 0 is reserved), so a STUN or TURN server at port 0 cannot be reached; Parley refuses the URI
+uri-port-above-16-bits	URI	PARLEY_REJECTS_VALID	^(?i)(stuns?|turns?):.*:0*(6553[6-9]|655[4-9]\d|65[6-9]\d\d|6[6-9]\d{3}|[7-9]\d{4}|[1-9]\d{5,})(\?.*)?$	no	RFC 3986 writes port as *DIGIT with no range, but UDP and TCP ports are 16-bit (RFC 768, RFC 9293), so a port above 65535 names no server; Parley refuses the URI
+uri-ipvfuture	URI	PARLEY_REJECTS_VALID	^(?i)(stuns?|turns?):\[v[0-9a-f]+\..*$	no	RFC 3986 IP-literal allows IPvFuture ([v1.x]), an address of a version no protocol defines, which no socket can reach; Parley refuses the URI
+uri-numeric-name	URI	PARLEY_REJECTS_VALID	^(?i)(stuns?|turns?):[\d.]*\b(25[6-9]|2[6-9]\d|[3-9]\d\d|\d{4,})\b[\d.]*(:\d+)?(\?.*)?$	no	RFC 3986 reads a dotted number that is not an IPv4address (256.1.1.1) as a reg-name, but a host name whose labels are all numeric is no DNS name (RFC 1123 section 2.1: the highest-level label is alphabetic) and no address; Parley refuses the URI

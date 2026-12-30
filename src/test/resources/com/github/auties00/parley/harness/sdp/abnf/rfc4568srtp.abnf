@@ -1,0 +1,52 @@
+;@module rfc4568srtp
+;@refines rfc4568
+;@uses rfc5234
+;@source rfc4568.txt sha256 ffb3f69032ab10547086430929c6d6ea6ebb660c6bd8e6f6d53d7af6dbc3bddd
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 4568 section 9.2, lines 1784-1849
+crypto-suite        = srtp-crypto-suite
+key-method          = srtp-key-method
+key-info            = srtp-key-info
+session-param       = srtp-session-param
+
+srtp-crypto-suite   = "AES_CM_128_HMAC_SHA1_32" /
+                      "F8_128_HMAC_SHA1_32" /
+                      "AES_CM_128_HMAC_SHA1_80" /
+                      srtp-crypto-suite-ext
+
+srtp-key-method     = "inline"
+srtp-key-info       = key-salt ["|" lifetime] ["|" mki]
+
+key-salt            = 1*(base64)   ; binary key and salt values
+                              ; concatenated together, and then
+                              ; base64 encoded [section 3 of
+                              ; RFC3548
+
+lifetime           = ["2^"] 1*(DIGIT)   ; see section 6.1 for "2^"
+mki                 = mki-value ":" mki-length
+mki-value           = 1*DIGIT
+mki-length          = 1*3DIGIT   ; range 1..128.
+
+srtp-session-param  = kdr /
+                      "UNENCRYPTED_SRTP" /
+                      "UNENCRYPTED_SRTCP" /
+                      "UNAUTHENTICATED_SRTP" /
+                      fec-order /
+                      fec-key /
+                      wsh /
+                      srtp-session-extension
+
+kdr                 = "KDR=" 1*2(DIGIT)  ; range 0..24,
+                                         ; power of two
+
+fec-order           = "FEC_ORDER=" fec-type
+fec-type            = "FEC_SRTP" / "SRTP_FEC"
+fec-key             = "FEC_KEY=" key-params
+
+wsh                 = "WSH=" 2*DIGIT    ; minimum value is 64
+base64              =  ALPHA / DIGIT / "+" / "/" / "="
+
+srtp-crypto-suite-ext  = 1*(ALPHA / DIGIT / "_")
+srtp-session-extension = ["-"] 1*(VCHAR)  ;visible chars [RFC4234]
+                         ; first character must not be dash ("-")

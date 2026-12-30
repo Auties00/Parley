@@ -1646,6 +1646,8 @@ abstract class BrowserInterop {
         InteropRequirement.require(executable.isPresent(), "no " + browser().name() + ": set parley."
                 + browser().name() + " or PARLEY_" + browser().name().toUpperCase(Locale.ROOT));
         var configuration = configure.apply(Configuration.builder().tcpCandidates(false)).build();
+        SdpCaptures.scenario(getClass().getSimpleName() + "." + info.getTestMethod().map(method -> method.getName())
+                .orElse("scenario") + "." + info.getDisplayName());
         try (var page = BrowserPage.open(browser(), executable.get(), options, synthetic);
              var parley = ParleyPeer.create(configuration)) {
             try {
