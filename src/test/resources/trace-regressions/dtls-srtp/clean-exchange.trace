@@ -1,0 +1,14 @@
+# A clean path in each direction: the handshake completes, data and RTP cross both ways, a stream crosses 2^16, both
+# sides close quietly. Kept so that the replay of saved traces runs a trace of this subject in every build.
+trace dtls-srtp
+seed 0x00000000d7150000
+delivery SCHEDULED
+forward none
+backward none
+step data-a 40 50
+step data-b 7 50
+step rtp-a 100 20
+step rtp-b 31 20
+step jump-a 255 20
+step jump-a 255 20
+step rtp-a 0 1000

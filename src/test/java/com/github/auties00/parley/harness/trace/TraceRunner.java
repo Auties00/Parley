@@ -65,7 +65,8 @@ public final class TraceRunner {
             var dump = dump(subject.name());
             var check = deadlocked == null ? "watchdog.hang" : "watchdog.deadlock";
             failure.compareAndSet(null, new TraceFailure(check, "the run did not end within " + budget.toSeconds()
-                    + " s of real time" + (deadlocked == null ? "" : ", " + deadlocked.length + " threads deadlocked")
+                    + " s of real time" + (deadlocked == null ? "" : ", " + deadlocked.length + " threads deadlocked"
+                    + waitSites(deadlocked))
                     + "; thread dump " + dump, null));
             thread.interrupt();
             thread.join(Duration.ofSeconds(2));
@@ -73,7 +74,8 @@ public final class TraceRunner {
             var deadlocked = newlyDeadlocked(before);
             if (deadlocked != null) {
                 failure.set(new TraceFailure("watchdog.deadlock", deadlocked.length
-                        + " threads deadlocked after the run; thread dump " + dump(subject.name()), null));
+                        + " threads deadlocked after the run" + waitSites(deadlocked) + "; thread dump "
+                        + dump(subject.name()), null));
             }
         }
         var ran = context.get();
@@ -131,6 +133,32 @@ public final class TraceRunner {
         } catch (Throwable thrown) {
             failure.compareAndSet(null, TraceFailure.of(thrown));
         }
+    }
+
+    /// {@return where deadlocked threads wait: the first frame of Parley's main code in each one's stack, outside
+    /// the harness, sorted and with a count, such as ` at DtlsConnection.onLowerPacket(DtlsConnection.java:1025) x2`},
+    /// so a known-failure row can name the cycle exactly
+    static String waitSites(long[] ids) {
+        var sites = new java.util.TreeMap<String, Integer>();
+        for (var info : ManagementFactory.getThreadMXBean().getThreadInfo(ids, Integer.MAX_VALUE)) {
+            if (info == null) {
+                continue;
+            }
+            for (var frame : info.getStackTrace()) {
+                var name = frame.getClassName();
+                if (name.startsWith("com.github.auties00.parley.")
+                        && !name.startsWith("com.github.auties00.parley.harness.")) {
+                    var simple = name.substring(name.lastIndexOf('.') + 1);
+                    sites.merge(simple + "." + frame.getMethodName() + "(" + frame.getFileName() + ":"
+                            + frame.getLineNumber() + ")", 1, Integer::sum);
+                    break;
+                }
+            }
+        }
+        var text = new StringBuilder();
+        sites.forEach((site, count) -> text.append(text.isEmpty() ? " at " : ", ").append(site).append(" x")
+                .append(count));
+        return text.toString();
     }
 
     /// {@return the file a dump of every thread was written to}

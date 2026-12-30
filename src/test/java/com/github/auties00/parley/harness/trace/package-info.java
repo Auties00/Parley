@@ -25,5 +25,10 @@
 /// [com.github.auties00.parley.harness.trace.Delivery#INLINE], every settle finished
 /// ([com.github.auties00.parley.harness.trace.TraceResult#replayable()]), and the components put their timers on
 /// the context's runtime. The DTLS handshake also times out on real time, and the SCTP association keeps real-time
-/// timers of its own, so a trace that drives them is exact only as long as real time does not matter.
+/// timers of its own, so a trace that drives them is exact only as long as real time does not matter. A blocking DTLS
+/// handshake handles each datagram on its own thread: `subjects.DtlsSrtpSubject` makes every settle wait for it to
+/// come to rest ([com.github.auties00.parley.harness.trace.TraceContext#quiet(String, java.util.function.BooleanSupplier)]),
+/// so the clock never moves past a flight it has not answered yet. Its certificates are generated once per JVM, so
+/// the handshake's key exchange and signatures, drawn from the trace's seed, still differ between JVMs in their bytes
+/// though not in their sizes.
 package com.github.auties00.parley.harness.trace;

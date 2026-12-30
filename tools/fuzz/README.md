@@ -61,6 +61,7 @@ the reason (`-Dparley.fuzz.strict=true` makes them fail), and the fuzzing run of
 | `IceTcpFuzzTargets.tcpFrames` | the reader of an established ICE-TCP connection, the stream read in sizes the input chooses | every complete frame of an independent RFC 4571 section 2 reading reaches the receiver once, whole and in order, a trailing incomplete one never |
 | `IceTcpFuzzTargets.tcpMux` | the first-frame reader of the shared ICE-TCP listening socket | a connection is handed to the agent, every byte readable in order, exactly when an independent reading (RFC 4571, RFC 8489 sections 5 and 14.3, the mux's documented 2048-byte limit) finds a binding request for its fragment; every other connection is closed |
 | `TraceFuzzTargets.icePair` | two ICE agents over the trace harness's network (structured) | the rules of `IcePairSubject`: a clean path connects (RFC 8445 6.1.4), data arrives intact, closed agents send nothing |
+| `TraceFuzzTargets.dtlsSrtp` | a DTLS association with SRTP over the trace harness's datagram pairs (structured): data, RTP across `2^16`, resends, index reuse, KeyUpdate, rekey, migration, restart, SSRC churn, close | the rules of `DtlsSrtpSubject`: delivered once or lost (RFC 6347 4.1.2.6, RFC 9147 8, RFC 3711 3.3.1 and Appendix A), no replay, both ends agree on keys and indexes, no keystream reuse (RFC 3711 9.1, RFC 7714 8.4), retired keys decrypt nothing, the handshake within twice the RFC 9147 5.8.2 timer bound |
 | `SFrameFuzzTargets.decrypt`, `header` | `SFrameContext.decrypt`, the RFC 9605 header codec | the RFC 9605 Appendix C.3 ciphertexts decrypt to its plaintext; a frame decrypts once; the header of section 4.3 read independently |
 
 A DTLS handshake message target does not replace the message outright. It runs a whole handshake between a Parley
@@ -112,6 +113,14 @@ mvn test -Dtest=TraceReplayTest -Dparley.trace.replay=target/trace/ice-pair/<che
 
 Copied to `src/test/resources/trace-regressions/<subject>/`, a trace file is replayed by every build (`TraceReplayTest`),
 and the text of a trace file is also an input of the subject's fuzz target.
+
+The subjects are `IcePairSubject` (two ICE agents) and `DtlsSrtpSubject` (a DTLS 1.2 or 1.3 association with SRTP
+keyed by it, over datagram pairs a step can migrate between). The DTLS subject reads every datagram either side sends
+and receives with readings of its own (record headers by RFC 6347 4.1 and RFC 9147 4, the RTP header in the clear) and
+judges each arrival as the RFCs require: a record or packet must be delivered when its datagram arrives in time and in
+its window, must never be delivered twice, and keys and indexes must agree on both ends. Its campaign also writes
+`target/harness/trace-dtls-srtp-rules.tsv`, how many times each rule judged something, and fails when a rule judged
+nothing.
 
 ## Replays in every build
 

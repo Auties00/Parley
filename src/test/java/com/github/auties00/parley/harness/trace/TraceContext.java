@@ -11,6 +11,8 @@ import java.time.InstantSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 
 /// What a [TraceSubject] runs on: the trace's scenario, its deterministic clock and the runtime that puts Parley's
@@ -19,7 +21,8 @@ import java.util.function.BooleanSupplier;
 /// Every timer of the layers built on [#runtime()] (ICE agents, DTLS transports, RTP sessions, pacers) is a task of
 /// [#scheduler()], and every delivery of a [#pair()] or of the [#network()] is one too, so [#advance(Duration)] runs
 /// the trace one event at a time in virtual time. Between two events it [settles][#settle()]: it runs what is due
-/// and waits, in real time, for the deliveries other threads carry and for the network's readers.
+/// and waits, in real time, for the deliveries other threads carry, for the network's readers, and for the threads a
+/// subject [watches][#quiet(String, BooleanSupplier)] (a blocking DTLS handshake) to come to rest.
 ///
 /// The runtime's wall clock reads the virtual clock too, from a fixed epoch, so reports and feedback stamped with it
 /// replay. A context belongs to one run of one scenario; the runner closes it.
@@ -42,6 +45,7 @@ public final class TraceContext implements AutoCloseable {
     private final List<TraceLink> links = new ArrayList<>();
     private final List<TraceDatagramPair> pairs = new ArrayList<>();
     private final List<AutoCloseable> resources = new ArrayList<>();
+    private final List<Quiet> quiet = new CopyOnWriteArrayList<>();
     private TraceNetwork network;
     private int unsettled;
 
@@ -170,8 +174,42 @@ public final class TraceContext implements AutoCloseable {
             if (current != null) {
                 awaitNetwork(current.network());
             }
+            awaitQuiet();
             if (ran == 0 && scheduler.runDue() == 0) {
                 return;
+            }
+        }
+    }
+
+    /// Makes every settle wait, in real time, until `atRest` holds: the condition of a thread of the subject's own that
+    /// takes part in the trace outside the scheduler, such as one blocked in a DTLS handshake, which handles each
+    /// datagram on that thread and then waits for the next. A settle waits for it after the deliveries, so the thread
+    /// answers what it got before the clock moves on, and a trace replays. A condition that does not hold within the
+    /// settle's limit counts as an unsettled wait.
+    ///
+    /// @param name   what the condition watches, for the log
+    /// @param atRest whether the watched thread is at rest: ended, or waiting for input it does not have
+    public void quiet(String name, BooleanSupplier atRest) {
+        quiet.add(new Quiet(name, atRest));
+    }
+
+    /// A condition of [#quiet(String, BooleanSupplier)].
+    private record Quiet(String name, BooleanSupplier atRest) {
+    }
+
+    /// Waits until every condition of [#quiet(String, BooleanSupplier)] holds.
+    private void awaitQuiet() throws InterruptedException {
+        for (var condition : quiet) {
+            var deadline = System.nanoTime() + SETTLE_TIMEOUT.toNanos();
+            while (!condition.atRest().getAsBoolean()) {
+                if (System.nanoTime() - deadline > 0) {
+                    unsettled(condition.name() + " not at rest");
+                    break;
+                }
+                LockSupport.parkNanos(50_000);
+                if (Thread.interrupted()) {
+                    throw new InterruptedException();
+                }
             }
         }
     }

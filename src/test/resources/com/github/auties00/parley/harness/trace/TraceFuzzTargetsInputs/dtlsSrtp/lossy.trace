@@ -1,0 +1,16 @@
+trace dtls-srtp
+seed 0x00000000d7150009
+delivery SCHEDULED
+forward loss=100 duplicate=20 reorder=100 hold=40 delay=20 jitter=10
+backward loss=100 duplicate=20 reorder=100 hold=40 delay=20 jitter=10
+step data-a 40 50
+step rtp-b 31 20
+step key-update-a 1 500
+step data-b 9 50
+step rekey 0 100
+step rtp-a 3 20
+step migrate 2 100
+step data-a 1 100
+step retire 0 100
+step restart 0 100
+step rtp-a 5 1000
