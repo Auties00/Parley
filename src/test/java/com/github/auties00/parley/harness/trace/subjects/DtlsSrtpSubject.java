@@ -43,13 +43,17 @@ import java.util.concurrent.CopyOnWriteArrayList;
 /// [switch][SwitchableDatagramTransport] to another pair of the trace, and every datagram either side puts on it, or
 /// receives from it, is read here independently of Parley (records by their RFC headers, RTP by its clear header).
 ///
-/// Operations: `wait`; `data-a`, `data-b` (an application data record of `8 + argument` bytes); `rtp-a`, `rtp-b` (an
-/// SRTP packet of the stream `argument % 3` of the side, the next sequence number); `jump-a`, `jump-b` (the same after
-/// a forward jump of `0x4000 + 64 * argument` sequence numbers, under `2^15`, so streams cross `2^16`); `resend-a`,
+/// Operations: `wait`; `data-a`, `data-b` (a burst of `1 + argument % 8` application data records of
+/// `8 + 16 * (argument / 8)` bytes); `rtp-a`, `rtp-b` (a burst of as many SRTP packets of the stream
+/// `argument / 8 % 3` of the side, at the next sequence numbers); `jump-a`, `jump-b` (one packet of the stream
+/// `argument % 3` after a forward jump of `0x4000 + 64 * argument` sequence numbers, under `2^15`, so streams cross
+/// `2^16`); `replay-a`, `replay-b` (the side gets again one of the last 64 datagrams its peer sent, or with an odd
+/// argument one that has not arrived, as a network that duplicates or holds datagrams does); `resend-a`,
 /// `resend-b` (the stream's last packet again, the same bytes); `reuse-a`, `reuse-b` (other bytes under the stream's
 /// last index); `key-update-a`, `key-update-b` (a DTLS `KeyUpdate`, asking the peer to update as well when `argument`
 /// is odd); `rekey` (new SRTP master keys on both sides, with no grace for the replaced keys when `argument` is even
-/// and 30 s of it when odd); `migrate` (both sides switch to a new pair of the trace, of 1200, 1400 or 600 bytes);
+/// and 30 s of it when odd; the path holds one packet of each side sent just before and delivers it after both
+/// rekeyed); `migrate` (both sides switch to a new pair of the trace, of 1200, 1400 or 600 bytes);
 /// `retire` (both sides close the paths they left); `restart` (both sides start a new association with a new
 /// handshake); `churn-a`, `churn-b` (a stream of the side stops and a new SSRC takes its place); `close-a`, `close-b`;
 /// `clock-jump` (the clock moves `argument` seconds more).
@@ -75,15 +79,17 @@ import java.util.concurrent.CopyOnWriteArrayList;
 ///   4.2.3);
 /// - `dtls.wire-parses`: every datagram classified as DTLS (RFC 7983) is a sequence of whole records;
 /// - `srtp.delivered-once-or-lost`: an SRTP packet that reaches its peer is delivered when the peer is keyed under
-///   its key, the peer's estimate of its index from the highest index it authenticated is the index it was sent under
-///   (RFC 3711 section 3.3.1 and Appendix A), and the index is not 64 or more behind that highest one (the window this
+///   its key, or under a key that replaced it while the grace runs for a stream it received from before
+///   (`SrtpTransport.rekey`), the peer's estimate of its index from the highest index it authenticated is the index
+///   it was sent under (RFC 3711 section 3.3.1 and Appendix A), and the index is not 64 or more behind that highest one (the window this
 ///   subject configures, RFC 3711 section 3.3.2);
 /// - `srtp.replay`, `srtp.data-intact`: no index of a stream is delivered twice, and every delivered packet is one the
 ///   peer sent, byte for byte (RFC 3711 section 3.3.2);
 /// - `srtp.keystream-once`: no two different datagrams are sent under one key, SSRC and index, and other bytes under an
 ///   index already used are refused (RFC 3711 section 9.1, RFC 7714 section 8.4);
-/// - `srtp.retired-key`: a packet under a key the receiver replaced with no grace, under a key it does not hold yet, or
-///   under another association's keys, is never delivered;
+/// - `srtp.retired-key`: a packet under a key the receiver replaced with no grace, or replaced before it received
+///   from the stream (whose packets the grace does not cover, `SrtpTransport.rekey`), under a key it does not hold
+///   yet, or under another association's keys, is never delivered;
 /// - `srtp.indexes-agree`: each side's index of a stream it sends is the index the subject sent last, and of a stream
 ///   it receives the highest index it delivered (RFC 3711 section 3.3.1);
 /// - `dtls.auth-clean`: on a path that impairs nothing, without rekeys or restarts, no record and no packet fails
@@ -96,7 +102,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public final class DtlsSrtpSubject implements TraceSubject {
     private static final List<String> OPERATIONS = List.of("wait", "data-a", "data-b", "rtp-a", "rtp-b", "jump-a",
             "jump-b", "resend-a", "resend-b", "reuse-a", "reuse-b", "key-update-a", "key-update-b", "rekey", "migrate",
-            "retire", "restart", "churn-a", "churn-b", "close-a", "close-b", "clock-jump");
+            "retire", "restart", "churn-a", "churn-b", "close-a", "close-b", "clock-jump",
+            "replay-a", "replay-b");
 
     /// The initial retransmission timer RFC 9147 section 5.8.2 recommends for DTLS-SRTP.
     static final Duration INITIAL_RETRANSMIT = Duration.ofMillis(400);
@@ -220,6 +227,8 @@ public final class DtlsSrtpSubject implements TraceSubject {
         final int gen;
         final List<Record> records;
         long order;
+        byte[] bytes;
+        int arrivals;
         AppSend app;
         RtpSend rtp;
 
@@ -271,8 +280,15 @@ public final class DtlsSrtpSubject implements TraceSubject {
         /// Odd while the side's keys, association or open state change, so an arrival that saw it move is judged
         /// neither way.
         volatile int version;
+        /// Whether the path holds the next RTP datagram the side sends instead of carrying it.
+        volatile boolean holdNext;
+        /// The datagram the path holds, or `null`.
+        volatile byte[] held;
         final List<Duration> graces = new CopyOnWriteArrayList<>(List.of(Duration.ZERO));
         final List<Long> rekeyRealNanos = new CopyOnWriteArrayList<>(List.of(0L));
+        /// The SSRCs the side had received from before each rekey, by the generation the rekey reached: the streams
+        /// whose replaced keys the grace covers (`SrtpTransport.rekey`).
+        final List<Set<Long>> graceStreams = new CopyOnWriteArrayList<>(List.of(Set.of()));
         final Slot[] slots = new Slot[3];
         Thread handshake;
 
@@ -320,6 +336,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
         private final Map<String, byte[]> keystreamWire = new HashMap<>();
         private final Map<String, byte[]> keystreamPlain = new HashMap<>();
         private final Set<Long> ssrcs = new HashSet<>();
+        private final Map<String, List<Wire>> recent = new HashMap<>();
         private int tag;
         private boolean rekeyed;
         private boolean restarted;
@@ -344,6 +361,13 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 var bytes = new byte[datagram.remaining()];
                 datagram.duplicate().get(bytes);
                 sent(end, bytes);
+                var first = bytes.length == 0 ? 0 : bytes[0] & 0xFF;
+                if (end.holdNext && first >= 128 && first <= 191) {
+                    // the path holds the packet, which the subject delivers later, as a network that delays it does
+                    end.holdNext = false;
+                    end.held = bytes;
+                    return;
+                }
                 end.path.send(datagram);
             }
 
@@ -622,10 +646,10 @@ public final class DtlsSrtpSubject implements TraceSubject {
             switch (OPERATIONS.get(operation)) {
                 case "wait" -> {
                 }
-                case "data-a" -> data(a, argument);
-                case "data-b" -> data(b, argument);
-                case "rtp-a" -> rtp(a, argument, 0);
-                case "rtp-b" -> rtp(b, argument, 0);
+                case "data-a" -> burst(a, argument, true);
+                case "data-b" -> burst(b, argument, true);
+                case "rtp-a" -> burst(a, argument, false);
+                case "rtp-b" -> burst(b, argument, false);
                 case "jump-a" -> rtp(a, argument, 0x4000 + 64L * argument);
                 case "jump-b" -> rtp(b, argument, 0x4000 + 64L * argument);
                 case "resend-a" -> resend(a, argument);
@@ -643,6 +667,8 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 case "close-a" -> close(a);
                 case "close-b" -> close(b);
                 case "clock-jump" -> context.advance(Duration.ofSeconds(argument));
+                case "replay-a" -> replay(a, argument);
+                case "replay-b" -> replay(b, argument);
                 default -> throw new IllegalArgumentException("operation " + operation);
             }
             raise();
@@ -659,6 +685,21 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 bytes[i] = (byte) (i < 4 ? value >>> (24 - 8 * i) : value * 31 + i);
             }
             return bytes;
+        }
+
+        /// Sends `1 + argument % 8` records of `8 + 16 * (argument / 8)` bytes, or as many RTP packets of the stream
+        /// `argument / 8 % 3` with payloads of `4 + 8 * (argument / 8)` bytes: bursts, so that the links reorder,
+        /// duplicate and lose records and packets of one epoch and stream among each other.
+        private void burst(End end, int argument, boolean data) {
+            var count = 1 + argument % 8;
+            var shape = argument / 8;
+            for (var i = 0; i < count; i++) {
+                if (data) {
+                    data(end, 16 * shape);
+                } else {
+                    send(end, shape % end.slots.length, 8 * shape, 0);
+                }
+            }
         }
 
         private void data(End end, int argument) {
@@ -707,18 +748,23 @@ public final class DtlsSrtpSubject implements TraceSubject {
         }
 
         private void rtp(End end, int argument, long jump) {
+            send(end, argument % end.slots.length, argument, jump);
+        }
+
+        /// Sends one RTP packet of a stream with a payload of `4 + size` bytes, after a forward jump of its sequence.
+        private void send(End end, int stream, int size, long jump) {
             if (!srtpReady(end)) {
                 context.note("no keyed SRTP for RTP from " + end.name);
                 return;
             }
-            var slot = end.slots[argument % end.slots.length];
+            var slot = end.slots[stream];
             var index = slot.next + jump;
             if (slot.highestSent < 0) {
                 // a stream's first packet carries rollover counter 0 on both sides (RFC 3711 section 3.3.1)
                 index &= 0xFFFF;
             }
             slot.next = index + 1;
-            var plain = rtpPacket(slot, index, tagged(4 + argument));
+            var plain = rtpPacket(slot, index, tagged(4 + size));
             var packet = new RtpSend(end, end.assoc, slot.ssrc, index, plain);
             slot.last = packet;
             slot.highestSent = Math.max(slot.highestSent, index);
@@ -758,9 +804,23 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 context.note("nothing to resend from " + end.name);
                 return;
             }
-            if (!protect(end, slot.last, slot.last.plain.clone())) {
+            var last = slot.last;
+            byte[] used;
+            synchronized (lock) {
+                used = keystreamPlain.get(keystreamKey(end, end.assoc, end.localGen, slot.ssrc, last.index));
+            }
+            var other = used != null && !Arrays.equals(used, last.plain);
+            if (other) {
+                judge("srtp.keystream-once");
+            }
+            var taken = protect(end, last, last.plain.clone());
+            if (!taken && !other) {
                 violate("srtp.keystream-once", end.name + " refused to resend the same bytes under their index "
-                        + slot.last.index + " (RFC 3711 section 9.1 forbids only other bytes)");
+                        + last.index + " (RFC 3711 section 9.1 forbids only other bytes)");
+            } else if (taken && other) {
+                violate("srtp.keystream-once", end.name + " protected other bytes under index " + last.index
+                        + " of SSRC " + slot.ssrc + ", already used under the same key (RFC 3711 section 9.1, RFC 7714"
+                        + " section 8.4)");
             }
         }
 
@@ -830,6 +890,11 @@ public final class DtlsSrtpSubject implements TraceSubject {
             var grace = (argument & 1) == 0 ? Duration.ZERO : LONG_GRACE;
             rekeyed = true;
             for (var end : List.of(a, b)) {
+                end.holdNext = true;
+                send(end, 0, 8, 0);
+                end.holdNext = false;
+            }
+            for (var end : List.of(a, b)) {
                 end.version++;
                 try {
                     end.srtp.rekey(end == a ? SrtpKeying.directional(forA, forB) : SrtpKeying.directional(forB, forA),
@@ -837,6 +902,10 @@ public final class DtlsSrtpSubject implements TraceSubject {
                     end.localGen++;
                     end.remoteGen++;
                     end.graces.add(grace);
+                    synchronized (lock) {
+                        end.graceStreams.add(Set.copyOf(receivedSsrcs.getOrDefault(receiverKey(end, end.assoc),
+                                Set.of())));
+                    }
                     end.rekeyRealNanos.add(System.nanoTime());
                 } catch (IllegalArgumentException | IllegalStateException refused) {
                     violate("srtp.rekey", end.name + " refused a rekey of the same form: " + refused);
@@ -845,6 +914,41 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 }
             }
             context.note("rekeyed with a grace of " + grace.toMillis() + " ms");
+            for (var end : List.of(a, b)) {
+                var held = end.held;
+                end.held = null;
+                if (held != null) {
+                    // a packet under the replaced key that reaches the peer after its rekey: refused without grace,
+                    // delivered within it
+                    deliver(end.peer, held);
+                }
+            }
+        }
+
+        /// Hands a datagram to a side as its path would, on the trace's thread, between deliveries of the links.
+        private void deliver(End to, byte[] bytes) {
+            ((Observed) to.observed).arrive(ByteBuffer.wrap(bytes.clone()), context.scheduler().nanos());
+        }
+
+        /// Delivers again to a side one of the last 64 datagrams its peer sent, as a network that duplicates or holds a
+        /// datagram for long does: with an odd argument, one that has not arrived yet when there is one.
+        private void replay(End to, int argument) {
+            List<Wire> candidates;
+            synchronized (lock) {
+                var sent = recent.getOrDefault(to.peer.name, List.of());
+                candidates = (argument & 1) == 0 ? List.copyOf(sent)
+                        : sent.stream().filter(wire -> wire.arrivals == 0).toList();
+                if (candidates.isEmpty()) {
+                    candidates = List.copyOf(sent);
+                }
+            }
+            if (candidates.isEmpty()) {
+                context.note("nothing to replay to " + to.name);
+                return;
+            }
+            var wire = candidates.get(candidates.size() - 1 - (argument / 2) % candidates.size());
+            context.note("replays to " + to.name + " datagram " + wire.order + " of " + wire.bytes.length + " bytes");
+            deliver(to, wire.bytes);
         }
 
         private byte[] randomBytes(int length) {
@@ -890,6 +994,8 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 end.graces.add(Duration.ZERO);
                 end.rekeyRealNanos.clear();
                 end.rekeyRealNanos.add(0L);
+                end.graceStreams.clear();
+                end.graceStreams.add(Set.of());
                 for (var slot : end.slots) {
                     slot.last = null;
                     slot.highestSent = -1;
@@ -988,7 +1094,13 @@ public final class DtlsSrtpSubject implements TraceSubject {
                         keystreamPlain.putIfAbsent(key, current.rtp.plain);
                     }
                 }
+                wire.bytes = bytes;
                 wires.putIfAbsent(ByteBuffer.wrap(bytes), wire);
+                var mine = recent.computeIfAbsent(from.name, _ -> new ArrayList<>());
+                mine.add(wire);
+                if (mine.size() > 64) {
+                    mine.removeFirst();
+                }
             }
         }
 
@@ -1000,6 +1112,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 if (wire == null || wire.from == to) {
                     return new Snapshot(wire, version, false, false, null, "unknown");
                 }
+                wire.arrivals++;
                 var mustApp = false;
                 var why = "";
                 var arrivals = receiverKey(to, wire.assoc) + "/" + wire.from.name;
@@ -1031,11 +1144,16 @@ public final class DtlsSrtpSubject implements TraceSubject {
                         mustNot = "the packet is under key " + wire.gen + ", the receiver holds " + to.remoteGen;
                     } else if (wire.gen < to.remoteGen && retiredWithoutGrace(to, wire.gen)) {
                         mustNot = "the receiver replaced key " + wire.gen + " with no grace";
+                    } else if (wire.gen == to.remoteGen - 1
+                            && !to.graceStreams.get(to.remoteGen).contains(packet.ssrc)) {
+                        mustNot = "the receiver replaced key " + wire.gen + " before it received from the stream, whose"
+                                + " packets then authenticate under the new key only (SrtpTransport.rekey)";
                     }
                     if (mustNot != null) {
                         judge("srtp.retired-key");
                     }
                     var keyHeld = wire.gen == to.remoteGen || wire.gen == to.remoteGen - 1
+                            && to.graceStreams.get(to.remoteGen).contains(packet.ssrc)
                             && to.graces.get(to.remoteGen).compareTo(GRACE_MARGIN) > 0
                             && System.nanoTime() - to.rekeyRealNanos.get(to.remoteGen)
                             < to.graces.get(to.remoteGen).minus(GRACE_MARGIN).toNanos();
