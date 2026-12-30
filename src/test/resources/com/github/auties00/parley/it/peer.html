@@ -18,8 +18,8 @@
 
   For the checks that judge Parley by the browser's own reading (BrowserChecks): `transportInfo` reports the transport
   and certificate statistics, `counters` every field of the RTP stream and data channel statistics, and, once
-  `recordFrames` is set before `create`, an Encoded Transform (RTCRtpScriptTransform, or Chrome's
-  createEncodedStreams where the browser has no script transform) records every encoded frame the browser receives,
+  `recordFrames` is set before `create`, an Encoded Transform (createEncodedStreams where the browser has it, else
+  RTCRtpScriptTransform) records every encoded frame the browser receives,
   and every frame `recordSender` is asked to watch, as "<first 8 bytes of its SHA-256 in hex> <RTP timestamp> <type>
   <length>" in `frameLog`. `selfCheck` runs a call between two connections of the page itself, and `sourceHealth`
   reports whether the page's own media sources produce anything, so a failure can be told apart from the source.
@@ -278,11 +278,13 @@ const ctx = {
     return {local: byId[pair.localCandidateId], remote: byId[pair.remoteCandidateId], transport};
   },
 
-  // How this browser exposes encoded frames: 'script' (RTCRtpScriptTransform), 'streams' (createEncodedStreams,
-  // which needs encodedInsertableStreams when the connection is created) or 'none'
+  // How this browser exposes encoded frames: 'streams' (createEncodedStreams, which needs encodedInsertableStreams
+  // when the connection is created, and then every sender and receiver's streams piped), 'script'
+  // (RTCRtpScriptTransform) or 'none'. A browser with both uses its streams: Chrome 158 hands a script transform on
+  // a sender no frame
   transformMode() {
-    if (window.RTCRtpScriptTransform) return 'script';
     if (window.RTCRtpSender && RTCRtpSender.prototype.createEncodedStreams) return 'streams';
+    if (window.RTCRtpScriptTransform) return 'script';
     return 'none';
   },
 

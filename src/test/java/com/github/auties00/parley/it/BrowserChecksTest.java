@@ -1,6 +1,8 @@
 package com.github.auties00.parley.it;
 
 import com.github.auties00.parley.media.MediaKind;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -25,6 +27,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /// fingerprint and hash against FIPS 180-2's SHA-256 vector, and the shape of `browser-differences.tsv`.
 class BrowserChecksTest {
     private static final Browser CHROME = new Browser.Chrome();
+
+    @BeforeAll
+    static void offTheLedger() {
+        BrowserChecks.offTheLedger = true;
+    }
+
+    @AfterAll
+    static void backOnTheLedger() {
+        BrowserChecks.offTheLedger = false;
+    }
 
     /// A clip of five frames, the first a key frame, each a distinct byte string.
     private static final Fixture CLIP = new Fixture(MediaKind.VIDEO, List.of(

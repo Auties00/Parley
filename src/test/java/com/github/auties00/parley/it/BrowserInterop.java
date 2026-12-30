@@ -366,9 +366,16 @@ abstract class BrowserInterop {
             parley.awaitConnected();
             var opus = Fixture.opus();
             var vp8 = Fixture.video("vp8.bin");
+            // The browser's own record is what is waited for, not its decoder: a frame it cannot decode must
+            // still reach the content check
             try (var _ = opus.loop(audio); var _ = vp8.loop(video)) {
-                awaitBrowserGrowth(page, "video", "", "framesDecoded", 90);
-                awaitBrowserGrowth(page, "audio", "", "packetsReceived", 150);
+                page.poll("""
+                        return (ctx.frameLog['in.video'] || []).length + ' '
+                            + (ctx.frameLog['in.audio'] || []).length;
+                        """, text -> {
+                            var counts = text.split(" ");
+                            return Integer.parseInt(counts[0]) >= 90 && Integer.parseInt(counts[1]) >= 150;
+                        }, TIMEOUT, "90 video and 150 audio frames in its Encoded Transform's record");
             }
             var counters = countersOnceQuiet(page, parley);
             var audioLost = number(browserInbound(page, "audio", ""), "packetsLost");

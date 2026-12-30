@@ -90,6 +90,10 @@ final class BrowserChecks {
     /// How long both sides get to quiesce.
     static final Duration QUIESCE_TIMEOUT = Duration.ofSeconds(20);
 
+    /// Whether the checks stay off the ledger, as the tests of the checks themselves do; a flag of the JVM, not of a
+    /// thread, since JUnit runs a test body on a thread of its own, and the suite runs its classes one at a time.
+    static volatile boolean offTheLedger;
+
     /// The directory of the ledgers [#judged] writes, one `<browser>.tsv` per browser.
     static final java.nio.file.Path LEDGER = java.nio.file.Path.of("target", "browser-checks");
 
@@ -99,6 +103,9 @@ final class BrowserChecks {
     /// Appends to the browser's ledger that `check` was judged by `judge` with `outcome`, so a run shows which
     /// comparisons really ran in each browser and which a difference row let through.
     static synchronized void judged(Browser browser, String check, String judge, String outcome) {
+        if (offTheLedger) {
+            return;
+        }
         try {
             java.nio.file.Files.createDirectories(LEDGER);
             var file = LEDGER.resolve(browser.name() + ".tsv");
