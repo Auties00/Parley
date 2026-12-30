@@ -269,7 +269,25 @@ class SrtpFfmpegMatrixTest {
             assertFalse(text.contains("HMAC mismatch"), "FFmpeg refused a tag of Parley's\n" + text);
             assertTrue(text.contains("Exiting with exit code 0"), "FFmpeg failed\n" + text);
         }
-        assertArrayEquals(sent.toByteArray(), Files.readAllBytes(output), "the payloads FFmpeg wrote");
+        var written = Files.readAllBytes(output);
+        assertArrayEquals(sent.toByteArray(), written, () -> "the payloads FFmpeg wrote; Parley's packets it did not "
+                + "write, by sequence number: " + unwritten(sent.toByteArray(), written, firstSequence));
+    }
+
+    /// {@return the sequence numbers of the 160-octet payloads of `sent` that `written` lacks, matched in order}
+    private static List<Integer> unwritten(byte[] sent, byte[] written, int firstSequence) {
+        var missing = new ArrayList<Integer>();
+        var at = 0;
+        for (var packet = 0; packet * 160 < sent.length; packet++) {
+            var payload = java.util.Arrays.copyOfRange(sent, packet * 160, packet * 160 + 160);
+            if (at + 160 <= written.length
+                    && java.util.Arrays.equals(payload, java.util.Arrays.copyOfRange(written, at, at + 160))) {
+                at += 160;
+            } else {
+                missing.add((firstSequence + packet) & 0xFFFF);
+            }
+        }
+        return missing;
     }
 
     /// {@return the value of an `a=crypto` attribute of tag 1 (RFC 4568 section 9.1)}
