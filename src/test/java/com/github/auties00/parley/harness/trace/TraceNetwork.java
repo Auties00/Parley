@@ -28,6 +28,7 @@ public final class TraceNetwork {
     private final TraceLink forward;
     private final TraceLink backward;
     private final List<Consumer<MemoryNetworkStack.Sent>> taps = new CopyOnWriteArrayList<>();
+    private final List<Consumer<MemoryNetworkStack.Sent>> deliveries = new CopyOnWriteArrayList<>();
 
     /// Creates the network of a trace.
     ///
@@ -38,7 +39,10 @@ public final class TraceNetwork {
         this.backward = context.link("net.backward", Side.B, this::awaitRead);
         network.transit((sent, route) -> {
             taps.forEach(tap -> tap.accept(sent));
-            link(sent).transmit(sent.bytes(), _ -> route.run());
+            link(sent).transmit(sent.bytes(), _ -> {
+                deliveries.forEach(tap -> tap.accept(sent));
+                route.run();
+            });
         });
     }
 
@@ -77,6 +81,15 @@ public final class TraceNetwork {
     /// @param tap the tap
     public void tap(Consumer<MemoryNetworkStack.Sent> tap) {
         taps.add(tap);
+    }
+
+    /// Hands every copy of a datagram the links deliver from now on to `tap`, when it is routed onward to its
+    /// destination: once for a datagram that arrives, twice for a duplicated one, never for a lost one. A NAT or an
+    /// endpoint may still refuse what is routed.
+    ///
+    /// @param tap the tap, called on the thread that delivers
+    public void onDelivery(Consumer<MemoryNetworkStack.Sent> tap) {
+        deliveries.add(tap);
     }
 
     /// {@return the link that carries datagrams from a side}

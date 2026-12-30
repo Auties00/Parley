@@ -1,6 +1,7 @@
 package com.github.auties00.parley.harness.trace;
 
 import com.github.auties00.parley.harness.trace.subjects.IcePairSubject;
+import com.github.auties00.parley.harness.trace.subjects.IceSequenceSubject;
 
 import java.util.List;
 import java.util.Optional;
@@ -9,7 +10,8 @@ import java.util.Optional;
 /// is where that name is looked up. A new subject is added here.
 public final class TraceSubjects {
     /// The subjects.
-    public static final List<TraceSubject> ALL = List.of(new IcePairSubject());
+    public static final List<TraceSubject> ALL = List.of(new IcePairSubject(), IceSequenceSubject.sequence(),
+            IceSequenceSubject.turnLong());
 
     private TraceSubjects() {
         throw new AssertionError("TraceSubjects cannot be instantiated");

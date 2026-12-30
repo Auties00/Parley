@@ -4,6 +4,7 @@ import com.code_intelligence.jazzer.junit.FuzzTest;
 import com.github.auties00.parley.fuzz.Fuzz;
 import com.github.auties00.parley.fuzz.FuzzSeeds;
 import com.github.auties00.parley.harness.trace.subjects.IcePairSubject;
+import com.github.auties00.parley.harness.trace.subjects.IceSequenceSubject;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -22,6 +23,13 @@ class TraceFuzzTargets {
     @FuzzTest
     void icePair(byte[] data) throws Exception {
         trace(new IcePairSubject(), data, "IcePair");
+    }
+
+    /// Runs a scenario of [IceSequenceSubject#sequence()]: two ICE agents behind NATs, with or without a TURN server,
+    /// through a sequence of network and API events, judged on the wire and by the API's liveness rules.
+    @FuzzTest
+    void iceSequence(byte[] data) throws Exception {
+        trace(IceSequenceSubject.sequence(), data, "IceSequence");
     }
 
     /// Runs one input as a trace of a subject and records it in the target's run.
@@ -59,6 +67,20 @@ class TraceFuzzTargets {
         var lossy = new Impairment(100, 20, 100, 40, 20, 10);
         seeds.add("icePair", "lossy.trace", new Scenario(0x1CE9L, Delivery.SCHEDULED, lossy, lossy, steps)
                 .toText(subject).getBytes(StandardCharsets.UTF_8));
+        var sequence = IceSequenceSubject.sequence();
+        var clean = List.of(new Scenario.Step(1, 99, 2_000), new Scenario.Step(2, 40, 5_000),
+                new Scenario.Step(0, 0, 10_000));
+        for (var delivery : Delivery.values()) {
+            seeds.add("iceSequence", "valid-IceSequence-clean-" + delivery.name().toLowerCase(java.util.Locale.ROOT),
+                    new Scenario(0x1CE50L + delivery.ordinal(), delivery, Impairment.NONE, Impairment.NONE, clean)
+                            .encode());
+        }
+        // a restart, a handover and a role change on a delayed, duplicating path
+        var eventful = List.of(new Scenario.Step(5, 0, 5_000), new Scenario.Step(9, 0, 5_000),
+                new Scenario.Step(11, 0, 5_000), new Scenario.Step(1, 30, 10_000));
+        var delayed = new Impairment(0, 40, 40, 200, 30, 20);
+        seeds.add("iceSequence", "eventful.trace", new Scenario(0x1CE5EL, Delivery.SCHEDULED, delayed, delayed,
+                eventful).toText(sequence).getBytes(StandardCharsets.UTF_8));
         return seeds;
     }
 }

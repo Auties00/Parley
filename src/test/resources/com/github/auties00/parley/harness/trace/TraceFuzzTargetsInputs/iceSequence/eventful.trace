@@ -1,0 +1,9 @@
+trace ice-sequence
+seed 0x000000000001ce5e
+delivery SCHEDULED
+forward duplicate=40 reorder=40 hold=200 delay=30 jitter=20
+backward duplicate=40 reorder=40 hold=200 delay=30 jitter=20
+step restart-a 0 5000
+step handover-a 0 5000
+step role-a 0 5000
+step send-a 30 10000
