@@ -284,7 +284,8 @@ class PionSctpInteropTest {
         }
         association.driver().awaitAny("closed", PeerStackInterop.labelled(label), PeerStackInterop.CLOSE_BOUND);
         assertTrue(channel.awaitClosed(PeerStackInterop.CLOSE_BOUND), "Parley's channel did not close");
-        assertEquals(Optional.of("closed"), reader.ending(), "Parley's reading ended otherwise than by the close");
+        assertEquals(Optional.of("closed"), reader.awaitEnding(StackDriver.TIMEOUT),
+                "Parley's reading ended otherwise than by the close");
         comparisons.compared(id, "close." + (parleyCloses ? "parley" : "pion") + "-closes",
                 "pion/sctp: its receive and stream reset");
     }

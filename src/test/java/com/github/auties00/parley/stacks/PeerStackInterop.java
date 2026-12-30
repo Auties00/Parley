@@ -7,6 +7,7 @@ import com.github.auties00.parley.dtls.DtlsState;
 import com.github.auties00.parley.dtls.DtlsVersion;
 import com.github.auties00.parley.harness.CaseLedger;
 import com.github.auties00.parley.ice.IceRole;
+import com.github.auties00.parley.ice.IceTcpType;
 import com.github.auties00.parley.peer.Configuration;
 import com.github.auties00.parley.peer.PeerConnectionEvent;
 import com.github.auties00.parley.peer.PeerConnectionState;
@@ -79,6 +80,11 @@ abstract class PeerStackInterop {
 
     /// {@return whether the driver reports its selected candidate pair in `stats`}
     abstract boolean reportsSelectedPair();
+
+    /// {@return the stack's name in the comparison table and messages}
+    String label() {
+        return stack().name().toLowerCase(Locale.ROOT);
+    }
 
     /// Adds the cases only this stack runs.
     ///
@@ -349,12 +355,12 @@ abstract class PeerStackInterop {
         ParleyEnd.send(channel, toStack);
         var reported = session.driver().awaitCount("message", labelled("setup"), 1, StackDriver.TIMEOUT).getFirst();
         assertTrue(toStack.matches(reported), "the stack received " + reported.fields() + ", Parley sent " + toStack);
-        compared(session.id(), "message.setup-channel", stack() + ": its receive");
+        compared(session.id(), "message.setup-channel", label() + ": its receive");
         var toParley = Payload.generated(false, 32, 2);
         session.driver().call("sent", "send", concat(new String[]{"label", StackDriver.text("setup")},
                 toParley.fields()));
         assertEquals(List.of(toParley), session.parley().awaitMessages("setup", 1, ParleyEnd.TIMEOUT));
-        compared(session.id(), "message.setup-channel", stack() + ": what it was asked to send");
+        compared(session.id(), "message.setup-channel", label() + ": what it was asked to send");
     }
 
     /// Checks Parley's DTLS role against the answer's `a=setup` and its ICE role against `expectedIce`, and the
@@ -366,13 +372,13 @@ abstract class PeerStackInterop {
         assertEquals(Optional.of(expected), transport.dtlsRole(), "Parley's DTLS role, from the answer's a=setup "
                 + Sdp.attribute(session.answer(), "setup").orElse("?"));
         compared(session.id(), "dtls.role", "RFC 5763 5: the answer's a=setup");
-        assertEquals(expectedIce, transport.iceRole(), "Parley's ICE role (" + iceJudge + ")");
+        assertEquals(expectedIce.name(), transport.iceRole().name(), "Parley's ICE role (" + iceJudge + ")");
         compared(session.id(), "ice.role", iceJudge);
         if (reportsIceRole()) {
             var stackRole = session.driver().call("stats", "stats").get("iceRole");
             var counterpart = expectedIce == IceRole.CONTROLLING ? "controlled" : "controlling";
             assertEquals(counterpart, stackRole.toLowerCase(Locale.ROOT), "the stack's own ICE role");
-            compared(session.id(), "ice.role", stack() + ": its own role");
+            compared(session.id(), "ice.role", label() + ": its own role");
         }
     }
 
@@ -387,11 +393,19 @@ abstract class PeerStackInterop {
         var stackRemote = Candidate.parse(stats.text("remote"));
         var parleyPair = session.parley().selectedCandidates()
                 .orElseThrow(() -> new AssertionError("Parley has no selected pair"));
-        assertEquals(stackRemote.endpoint(), Candidate.endpoint(parleyPair.get(0)),
-                "Parley's local candidate is the stack's remote one");
+        if (parleyPair.get(0).tcpType().filter(type -> type == IceTcpType.ACTIVE).isPresent()) {
+            // RFC 6544 4.5: an active candidate is signalled, and reported, with port 9, while the stack sees the
+            // port the connection left from; the address and protocol still match
+            assertEquals(stackRemote.endpointWithoutPort(), Candidate.endpointWithoutPort(parleyPair.get(0)),
+                    "Parley's local candidate is the stack's remote one");
+            assertEquals(9, parleyPair.get(0).port(), "the port of an active TCP candidate (RFC 6544 4.5)");
+        } else {
+            assertEquals(stackRemote.endpoint(), Candidate.endpoint(parleyPair.get(0)),
+                    "Parley's local candidate is the stack's remote one");
+        }
         assertEquals(stackLocal.endpoint(), Candidate.endpoint(parleyPair.get(1)),
                 "Parley's remote candidate is the stack's local one");
-        compared(session.id(), "ice.selected-pair", stack() + ": its selected pair");
+        compared(session.id(), "ice.selected-pair", label() + ": its selected pair");
     }
 
     /// Parley creates a channel of `kind` after the connection: the stack must decode Parley's `DATA_CHANNEL_OPEN` as
@@ -434,7 +448,7 @@ abstract class PeerStackInterop {
                         "maxPacketLifeTime");
                 assertEquals(kind.protocol(), channel.protocol(), "protocol");
                 assertFalse(channel.negotiated(), "an announced channel is not negotiated");
-                compared(id, "dcep.decode." + kind.name(), stack() + ": what it was asked to announce");
+                compared(id, "dcep.decode." + kind.name(), label() + ": what it was asked to announce");
                 var sid = channel.id().orElseThrow(() -> new AssertionError("Parley reports no stream id"));
                 var stackRole = session.parleyRole() == DtlsRole.CLIENT ? DtlsRole.SERVER : DtlsRole.CLIENT;
                 checkParity(id, sid, stackRole, "the stack's channel, as Parley reports it");
@@ -454,7 +468,7 @@ abstract class PeerStackInterop {
                 + "stack decoded it");
         assertEquals(kind.protocol(), announced.text("protocol"), "protocol, as the stack decoded it");
         assertFalse(announced.flag("negotiated"), "an announced channel is not negotiated");
-        compared(id, "dcep.encode." + kind.name(), stack() + ": its DCEP decode");
+        compared(id, "dcep.encode." + kind.name(), label() + ": its DCEP decode");
     }
 
     /// Checks that an in-band stream id has the parity RFC 8832 section 6 gives the role of the side that opened it:
@@ -497,7 +511,7 @@ abstract class PeerStackInterop {
             stackGot.add(identify(event, toStack));
         }
         judgeDelivery(toStack, stackGot, kind, "the stack received");
-        compared(session.id(), "delivery." + kind.name() + ".parley-to-stack", stack() + ": its receive");
+        compared(session.id(), "delivery." + kind.name() + ".parley-to-stack", label() + ": its receive");
         var toParley = sequence(200);
         for (var payload : toParley) {
             session.driver().call("sent", "send", concat(new String[]{"label", StackDriver.text(label)},
@@ -511,7 +525,7 @@ abstract class PeerStackInterop {
             parleyGot = session.parley().messages(label);
         }
         judgeDelivery(toParley, parleyGot, kind, "Parley received");
-        compared(session.id(), "delivery." + kind.name() + ".stack-to-parley", stack() + ": what it was asked to "
+        compared(session.id(), "delivery." + kind.name() + ".stack-to-parley", label() + ": what it was asked to "
                 + "send");
     }
 
@@ -588,7 +602,7 @@ abstract class PeerStackInterop {
                 session.driver().awaitAny("closed", labelled(label), CLOSE_BOUND);
             }
             assertTrue(channel.awaitClosed(CLOSE_BOUND), "Parley's channel did not close within " + CLOSE_BOUND);
-            compared(id, "close." + closer + "-closes", stack() + ": its closed event and receive");
+            compared(id, "close." + closer + "-closes", label() + ": its closed event and receive");
         }
     }
 
@@ -641,7 +655,7 @@ abstract class PeerStackInterop {
             assertEquals(fresh.size(), session.driver().lines("message", labelled("gen-2")).size(),
                     "the stack received more on the reused stream than was sent on it");
             assertEquals(fresh, session.parley().messages("gen-2"), "Parley received more on the reused stream");
-            compared(id, "reopen." + closer + "-closes", stack() + ": its receive on the reused stream");
+            compared(id, "reopen." + closer + "-closes", label() + ": its receive on the reused stream");
         }
     }
 
@@ -691,7 +705,7 @@ abstract class PeerStackInterop {
                         label + " delivered another channel's message: " + reported.getFirst().fields());
             }
             compared(id, "many-channels." + (parleyCreates ? "parley" : "stack") + "-creates",
-                    stack() + ": its channels and receive");
+                    label() + ": its channels and receive");
         }
     }
 
@@ -709,7 +723,7 @@ abstract class PeerStackInterop {
             var reported = session.driver().awaitCount("message", labelled("large"), 1, StackDriver.TIMEOUT);
             assertTrue(largest.matches(reported.getFirst()), "the stack received " + reported.getFirst().fields()
                     + ", Parley sent " + largest);
-            compared(id, "max-message-size.at-limit", stack() + ": its receive of its own a=max-message-size");
+            compared(id, "max-message-size.at-limit", label() + ": its receive of its own a=max-message-size");
             if (limit.isPresent() && limit.getAsInt() <= LARGEST_SENT) {
                 var tooLarge = Payload.generated(false, limit.getAsInt() + 1, 701);
                 assertThrows(IllegalArgumentException.class, () -> ParleyEnd.send(channel, tooLarge),
@@ -766,7 +780,7 @@ abstract class PeerStackInterop {
                     event -> event.state() == PeerConnectionState.CONNECTED),
                     "Parley connected to a peer whose certificate does not match its a=fingerprint");
             if (setup != null) {
-                assertFalse(setup.awaitOpen(Duration.ofSeconds(1)), "Parley's setup channel opened");
+                assertFalse(openedWithin(setup, Duration.ofSeconds(1)), "Parley's setup channel opened");
             }
             assertFalse(parley.raised(PeerConnectionEvent.RemoteDataChannel.class, event -> true),
                     "Parley saw the stack's channel");
@@ -784,6 +798,17 @@ abstract class PeerStackInterop {
                     .orElseThrow(() -> new AssertionError("Parley reports no tlsVersion"));
             assertEquals("FEFD", version.toUpperCase(Locale.ROOT), "tlsVersion (RFC 6347 4.1: DTLS 1.2 is 0xFEFD)");
             compared(id, "dtls.version", "RFC 6347 4.1, the only version offered");
+        }
+    }
+
+    /// {@return whether `channel` opened within `timeout`; a channel that closed without opening did not}
+    static boolean openedWithin(DataChannel channel, Duration timeout) throws InterruptedException {
+        try {
+            return channel.awaitOpen(timeout);
+        } catch (java.nio.channels.ClosedChannelException closed) {
+            return false;
+        } catch (java.io.IOException failure) {
+            return false;
         }
     }
 
@@ -825,6 +850,17 @@ abstract class PeerStackInterop {
         /// {@return the address, port and protocol}
         String endpoint() {
             return normalise(address) + ":" + port + "/" + protocol;
+        }
+
+        /// {@return the address and protocol}
+        String endpointWithoutPort() {
+            return normalise(address) + "/" + protocol;
+        }
+
+        /// {@return the address and protocol of one of Parley's candidates}
+        static String endpointWithoutPort(IceCandidateStats candidate) {
+            return normalise(candidate.address().orElse("?")) + "/"
+                    + candidate.protocol().name().toLowerCase(Locale.ROOT);
         }
 
         /// {@return the address, port and protocol of one of Parley's candidates}

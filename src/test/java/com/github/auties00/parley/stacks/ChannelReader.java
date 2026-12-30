@@ -80,6 +80,21 @@ final class ChannelReader {
         return List.copyOf(messages);
     }
 
+    /// {@return how the reading ended, waiting up to `timeout` for it to end; empty if it still reads}
+    Optional<String> awaitEnding(Duration timeout) throws InterruptedException {
+        var deadline = System.nanoTime() + timeout.toNanos();
+        synchronized (monitor) {
+            while (ending == null) {
+                var left = deadline - System.nanoTime();
+                if (left <= 0) {
+                    break;
+                }
+                monitor.wait(Math.max(1, left / 1_000_000));
+            }
+        }
+        return Optional.ofNullable(ending);
+    }
+
     /// {@return how the reading ended, or empty while it reads}
     Optional<String> ending() {
         return Optional.ofNullable(ending);
