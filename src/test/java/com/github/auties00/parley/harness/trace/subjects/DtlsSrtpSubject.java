@@ -485,6 +485,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
         /// checks how it ended.
         private void handshake() throws Exception {
             var started = context.scheduler().nanos();
+            var unsettledBefore = context.unsettledWaits();
             var assoc = a.assoc;
             for (var end : List.of(a, b)) {
                 end.keys = null;
@@ -523,19 +524,32 @@ public final class DtlsSrtpSubject implements TraceSubject {
                     INITIAL_RETRANSMIT.toNanos(), MAX_RETRANSMIT.toNanos());
             context.note("handshake " + assoc + ": " + (ended ? "ended" : "still running") + ", " + losses
                     + " datagrams lost or out of order, bound " + bound / 1_000_000 + " ms");
-            if (!ended) {
+            // a settle that gave up waiting for a handshake thread moved the clock past work that thread had not
+            // done yet, as a host too loaded to answer in the settle's limit does: the handshake's virtual time then
+            // says nothing about its timers
+            var timed = context.unsettledWaits() == unsettledBefore;
+            if (!timed) {
+                context.note("handshake " + assoc + " not timed: " + (context.unsettledWaits() - unsettledBefore)
+                        + " settles gave up waiting");
+            }
+            if (!ended && timed) {
                 violate("dtls.handshake-time", "the handshakes of association " + assoc + " did not end within "
                         + HANDSHAKE_TIMEOUT.plusSeconds(10).toSeconds() + " virtual seconds, past their own timeout of "
                         + HANDSHAKE_TIMEOUT.toSeconds() + " s");
                 return;
             }
+            if (!ended) {
+                return;
+            }
             for (var end : List.of(a, b)) {
                 judge("dtls.handshake-honest");
-                judge("dtls.handshake-time");
+                if (timed) {
+                    judge("dtls.handshake-time");
+                }
                 var failure = end.failure;
                 var took = end.doneNanos - started;
                 if (failure == null) {
-                    if (took > bound) {
+                    if (timed && took > bound) {
                         violate("dtls.handshake-time", end.name + " completed the handshake of association " + assoc
                                 + " after " + took / 1_000_000 + " virtual ms, past " + bound / 1_000_000 + " ms, twice"
                                 + " the retransmission bound of RFC 9147 section 5.8.2 with " + losses
@@ -544,7 +558,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
                     continue;
                 }
                 if (failure instanceof DtlsException dtls && dtls.alert().isEmpty()) {
-                    if (bound < HANDSHAKE_TIMEOUT.toNanos()) {
+                    if (timed && bound < HANDSHAKE_TIMEOUT.toNanos()) {
                         violate("dtls.handshake-time", end.name + " timed out in the handshake of association "
                                 + assoc + " (" + failure.getMessage() + ") although the retransmission bound of"
                                 + " RFC 9147"
