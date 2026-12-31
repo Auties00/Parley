@@ -99,11 +99,18 @@ class WorkflowConfigTest {
         assertTrue(tests.find());
         var listed = new TreeSet<>(List.of(tests.group(1).split(",")));
         for (var name : listed) {
+            // -Dtest selects every class of a simple name, and two packages may hold one (bytes and kernel each have
+            // a ByteKernelsTest): the name draws when one of its classes does, whatever order the walk visits them in
+            List<Path> classes;
             try (var sources = Files.walk(Path.of("src", "test", "java"))) {
-                var source = sources.filter(path -> path.getFileName().toString().equals(name + ".java")).findFirst()
-                        .orElseThrow(() -> new AssertionError("no test class " + name));
-                assertTrue(FUZZ_CALL.matcher(Files.readString(source)).find(), name + " draws from FuzzInputs");
+                classes = sources.filter(path -> path.getFileName().toString().equals(name + ".java")).sorted().toList();
             }
+            assertTrue(!classes.isEmpty(), "no test class " + name);
+            var draws = false;
+            for (var source : classes) {
+                draws |= FUZZ_CALL.matcher(Files.readString(source)).find();
+            }
+            assertTrue(draws, name + " draws from FuzzInputs");
         }
         var unlisted = new TreeSet<>(fuzzTests());
         unlisted.removeAll(listed);
