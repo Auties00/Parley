@@ -309,6 +309,65 @@ class TraceHarnessTest {
         }
 
         @Test
+        @DisplayName("keeps every rule the failure broke: a known rule that fires early does not decide what is kept")
+        void keepsEveryRule() throws Exception {
+            // toy.first breaks on any send, toy.late only from the third: a shrink that matched the first rule alone
+            // would end at one send, hiding toy.late
+            var layered = new TraceSubject() {
+                @Override
+                public String name() {
+                    return "layered";
+                }
+
+                @Override
+                public List<String> operations() {
+                    return List.of("send", "wait");
+                }
+
+                @Override
+                public Run start(TraceContext context) {
+                    return new Run() {
+                        private int sends;
+
+                        @Override
+                        public void apply(int operation, int argument) {
+                            if (operation == 0) {
+                                sends++;
+                            }
+                        }
+
+                        @Override
+                        public void check() {
+                            if (sends == 0) {
+                                return;
+                            }
+                            var broken = sends >= 3 ? java.util.Set.of("toy.first", "toy.late")
+                                    : java.util.Set.of("toy.first");
+                            throw new TraceViolation("toy.first", sends + " sends", broken);
+                        }
+
+                        @Override
+                        public void close() {
+                        }
+                    };
+                }
+            };
+            var steps = new ArrayList<Scenario.Step>();
+            for (var i = 0; i < 8; i++) {
+                steps.add(new Scenario.Step(i % 4 == 3 ? 1 : 0, i * 5, 10 + i));
+            }
+            var scenario = new Scenario(4, Delivery.SCHEDULED, Impairment.NONE, Impairment.NONE, steps);
+            var failure = TraceRunner.run(layered, scenario).failure().orElseThrow();
+            assertEquals(java.util.Set.of("toy.first", "toy.late"), failure.broken());
+            var shrunk = TraceShrinker.shrink(layered, scenario, failure, Duration.ofMinutes(2),
+                    Duration.ofSeconds(30));
+            assertTrue(shrunk.complete() && shrunk.reproduced(), () -> String.valueOf(shrunk));
+            assertEquals(java.util.Set.of("toy.first", "toy.late"), shrunk.failure().broken());
+            assertEquals(List.of(new Scenario.Step(0, 0, 0), new Scenario.Step(0, 0, 0), new Scenario.Step(0, 0, 0)),
+                    shrunk.scenario().steps(), shrunk.scenario().toText(layered));
+        }
+
+        @Test
         @DisplayName("a written trace file reads back as its scenario and fails again in the same way")
         void writesAndReplays() throws Exception {
             var toy = new Toy();

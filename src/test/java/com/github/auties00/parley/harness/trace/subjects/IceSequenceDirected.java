@@ -97,7 +97,21 @@ final class IceSequenceDirected {
                 new Directed("fetch-bad-ports-4", IceSequenceDirected::lone, badPorts(63, 83)),
                 new Directed("restart-under-trickle", config -> plain(config) && config.trickleMillis() == 300
                         && config.natA() == null && config.natB() == null,
-                        List.of(step("wait", 0, 3_000), step("restart-a", 0, 2_000), step("restart-b", 0, 2_000))));
+                        List.of(step("wait", 0, 3_000), step("restart-a", 0, 2_000), step("restart-b", 0, 2_000))),
+                // an attacker answers the checks to a remote candidate with successes under the wrong key: from the
+                // start, while the pairs are checked, on a relay-only side, and once the call runs
+                new Directed("forged-response", config -> plain(config) && !config.servers() && config.natA() == null
+                        && config.natB() == null && config.badPorts().isEmpty(),
+                        List.of(step("forge", 2, 5_000), step("wait", 0, 5_000))),
+                new Directed("forged-response-relayed", config -> plain(config) && config.servers()
+                        && config.goodPassword() && config.policyA() == IceTransportPolicy.RELAY
+                        && config.natA() == null && config.natB() == null,
+                        List.of(step("forge", 2, 5_000), step("wait", 0, 5_000))),
+                new Directed("forged-response-mid-call", config -> plain(config) && config.natA() == null
+                        && config.natB() == MemoryNetworkStack.NatType.PORT_RESTRICTED_CONE && config.servers()
+                        && config.goodPassword() && config.policyA() == IceTransportPolicy.ALL
+                        && config.policyB() == IceTransportPolicy.ALL,
+                        List.of(step("wait", 0, 3_000), step("forge", 2, 5_000), step("wait", 0, 5_000))));
     }
 
     /// {@return the directed scenarios of a subject as tests, and a last one that holds their account}

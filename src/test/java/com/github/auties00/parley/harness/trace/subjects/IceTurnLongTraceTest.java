@@ -25,7 +25,9 @@ import java.util.stream.Stream;
 /// The relayed calls of eleven minutes on the production TURN timers ([IceSequenceSubject#turnLong()]). The TURN
 /// refresher waits on real time, so each call is paced by real time and takes eleven real minutes: the campaign runs
 /// only with `-Dparley.trace.realtime=true`, `-Dparley.trace.budgetSeconds=900` (each call's real-time budget) and
-/// `-Djunit.jupiter.execution.timeout.testable.method.default=20m` (each case's), and skips visibly otherwise.
+/// `-Djunit.jupiter.execution.timeout.testable.method.default=20m` (each case's), and otherwise reports one skipped
+/// test in the place of the first call. The `turn-long` job of `ci.yml` runs the calls on every change, and the
+/// `skips` job, which fails a test that every job skipped, fails the build when it did not.
 /// `parley.trace.realtimeCalls` sets how many calls, 2 by default. Each call is a clean one, whose configuration (NATs,
 /// side B's policy, nomination, trickle) comes from a seed mixed with `parley.fuzz.seed`, and is counted by a ledger;
 /// a failing call is written as a trace file unshrunk, since every candidate of a shrink would take eleven more real
@@ -39,9 +41,13 @@ class IceTurnLongTraceTest {
     @Timeout(value = 4, unit = TimeUnit.HOURS)
     @DisplayName("keeps the TURN refresh and expiry rules over eleven minutes of relayed calls")
     Stream<DynamicNode> calls() {
-        Assumptions.assumeTrue(Boolean.getBoolean("parley.trace.realtime"), "the long relayed calls take eleven real "
-                + "minutes each; run with -Dparley.trace.realtime=true -Dparley.trace.budgetSeconds=900 "
-                + "-Djunit.jupiter.execution.timeout.testable.method.default=20m");
+        if (!Boolean.getBoolean("parley.trace.realtime")) {
+            // a skipped test of its own, named as the first call is where the calls run, so the skips job of ci.yml
+            // sees the skip and fails it in every build whose turn-long job did not run the calls
+            return Stream.of(DynamicTest.dynamicTest("the long relayed calls", () -> Assumptions.abort("the long "
+                    + "relayed calls take eleven real minutes each; run with -Dparley.trace.realtime=true "
+                    + "-Dparley.trace.budgetSeconds=900 -Djunit.jupiter.execution.timeout.testable.method.default=20m")));
+        }
         var tally = new RuleTally("trace-ice-turn-long-rules");
         var subject = IceSequenceSubject.turnLong(tally);
         var ledger = new CaseLedger("trace-" + subject.name());
@@ -69,9 +75,10 @@ class IceTurnLongTraceTest {
         tests.add(DynamicTest.dynamicTest("every call ran to a verdict", ledger::verify));
         // a clean relayed call cannot build these situations: the right password is forced (no 401 to an
         // authenticated request), nothing is lost (no retransmission, no lost consent, no failure before the PAC
-        // timer), the roles never conflict, and a relay-only side has a single candidate to compare
+        // timer), the roles never conflict, a relay-only side has a single candidate to compare, and no attacker
+        // answers a check (IceSequenceTraceTest's forged-response scenarios judge that)
         var exempt = Set.of("turn.401-unchanged", "ice.retransmission", "consent.lost-credentials", "ice.pac",
-                "ice.role-switch", "ice.candidates");
+                "ice.role-switch", "ice.candidates", "ice.forged-response");
         tests.add(DynamicTest.dynamicTest("every rule judged something", () -> tally.verify(exempt)));
         return tests.stream();
     }

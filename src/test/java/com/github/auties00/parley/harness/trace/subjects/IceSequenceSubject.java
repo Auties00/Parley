@@ -7,10 +7,12 @@ import com.github.auties00.parley.harness.trace.TraceSubject;
 import com.github.auties00.parley.harness.trace.TraceViolation;
 import com.github.auties00.parley.harness.trace.ice.IceWireMonitor;
 import com.github.auties00.parley.harness.trace.ice.RuleTally;
+import com.github.auties00.parley.harness.trace.ice.TraceForger;
 import com.github.auties00.parley.harness.trace.ice.TraceTurnServer;
 import com.github.auties00.parley.ice.IceAgent;
 import com.github.auties00.parley.ice.IceCandidate;
 import com.github.auties00.parley.ice.IceCandidatePair;
+import com.github.auties00.parley.ice.IceCandidatePairState;
 import com.github.auties00.parley.ice.IceCandidateType;
 import com.github.auties00.parley.ice.IceEvent;
 import com.github.auties00.parley.ice.IceGatheringState;
@@ -26,6 +28,7 @@ import com.github.auties00.parley.net.NetworkInterfaceAddress;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.time.Duration;
@@ -60,7 +63,9 @@ import java.util.function.BooleanSupplier;
 /// nonce goes stale); `turn-restart` (the server loses every allocation, when `argument < 64`); `close-a`, `close-b`
 /// (the side's agent closes, when `argument < 24`); `bad-port` (each agent gets a bogus remote candidate on port
 /// `argument` of the Fetch bad port list, in ascending order, modulo its length);
-/// `end-of-candidates` (signals the end of candidates when the configuration defers it).
+/// `end-of-candidates` (signals the end of candidates when the configuration defers it); `forge` (an attacker,
+/// [TraceForger], takes an address no host has, and side A, side B or both, as `argument` modulo 3 is 0, 1 or 2, get
+/// it as a remote candidate of the highest priority: it answers every check with a success under the wrong key).
 ///
 /// Rules: every rule of [IceWireMonitor], and
 ///
@@ -71,6 +76,15 @@ import java.util.function.BooleanSupplier;
 /// - `ice.candidates`: the local candidates of a generation have distinct priorities, and two of them share a
 ///   foundation exactly when they share type, base address and protocol (RFC 8445 sections 5.1.2 and 5.1.1.3);
 /// - `ice.data-intact`: every datagram an agent's receiver gets is one the peer sent, byte for byte;
+/// - `ice.data-once`: an agent's receiver gets a datagram at most as many times as the network delivered a copy of it
+///   toward the agent;
+/// - `ice.data-delivered`: in a run with no loss and no disturbance, every copy of an application datagram the network
+///   delivered toward an agent from a second after the last change of either agent's state or selected pair until the
+///   closes reaches the agent's receiver (`IceAgent`: anything that is not STUN from a known remote address goes to
+///   the receiver);
+/// - `ice.forged-response`: a success the attacker forged makes no pair valid, nominated or selected, gives no agent a
+///   peer-reflexive candidate at the address it names, and draws no data to the attacker (RFC 8489 section 9.1.3: a
+///   response whose MESSAGE-INTEGRITY does not verify is processed as if it was never received);
 /// - `ice.receiver-after-close`: no receiver call after `close()` returned (`IceAgent.close` waits for the calls in
 ///   progress);
 /// - `ice.close-returns`: `close()` returns (`IceAgent.close` waits at most a second for its threads and its TURN
@@ -79,7 +93,8 @@ import java.util.function.BooleanSupplier;
 ///   at the end, no agent was closed and the NAT model of RFC 4787 says a path exists, both agents are `connected` or
 ///   `completed` on mirrored selected pairs, with opposite roles, at most 2 x 30 s of consent expiry plus 39.5 s of
 ///   PAC after the last disturbance (RFC 7675 section 5.1, RFC 8863; `IceAgent`: a handover recovers without an ICE
-///   restart, a NAT rebinding resumes within seconds).
+///   restart, a NAT rebinding resumes within seconds); a run that outlasts the relay's permissions on virtual time
+///   is judged only when a direct path survives on its own.
 ///
 /// The `ice-turn-long` subject ([#turnLong()]) forces a server, a right password and side A's relay-only policy, and
 /// runs a call of eleven more minutes before the checks, so the production refresh timers of permissions (300 s),
@@ -91,19 +106,26 @@ import java.util.function.BooleanSupplier;
 public final class IceSequenceSubject implements TraceSubject {
     private static final List<String> OPERATIONS = List.of("wait", "send-a", "send-b", "outage-a", "outage-b",
             "restart-a", "restart-b", "rebind-a", "rebind-b", "handover-a", "handover-b", "role-a", "role-b",
-            "turn-stale", "turn-restart", "close-a", "close-b", "bad-port", "end-of-candidates");
+            "turn-stale", "turn-restart", "close-a", "close-b", "bad-port", "end-of-candidates", "forge");
 
     /// The rules this subject judges through the API, with their sources.
-    static final Map<String, String> API_RULES = Map.of(
-            "ice.pac", "RFC 8863 3; W3C RTCIceTransportState failed",
-            "ice.w3c-states", "W3C webrtc-pc RTCIceTransportState (closed, failed, completed)",
-            "ice.candidates", "RFC 8445 5.1.2 (unique priorities), 5.1.1.3 (foundations)",
-            "ice.data-intact", "DatagramTransport (a datagram arrives whole or not at all)",
-            "ice.receiver-after-close", "IceAgent.close (waits for the receivers' calls in progress)",
-            "ice.close-returns", "IceAgent.close (waits at most a second for its threads)",
-            "ice.reconnects", "RFC 7675 5.1, RFC 8863; IceAgent (handover and rebinding recover without restart)",
-            "ice.mirrored", "RFC 8445 8.1.1 (both agents select the same pair)",
-            "ice.roles-resolve", "RFC 8445 7.3.1.1 (a role conflict ends with one agent of each role)");
+    static final Map<String, String> API_RULES = Map.ofEntries(
+            Map.entry("ice.pac", "RFC 8863 3; W3C RTCIceTransportState failed"),
+            Map.entry("ice.w3c-states", "W3C webrtc-pc RTCIceTransportState (closed, failed, completed)"),
+            Map.entry("ice.candidates", "RFC 8445 5.1.2 (unique priorities), 5.1.1.3 (foundations)"),
+            Map.entry("ice.data-intact", "DatagramTransport (a datagram arrives whole or not at all)"),
+            Map.entry("ice.data-once", "DatagramTransport (a datagram arrives whole or not at all: no copy the network "
+                    + "did not deliver)"),
+            Map.entry("ice.data-delivered", "IceAgent (anything that is not STUN from a known remote address goes to the "
+                    + "receiver)"),
+            Map.entry("ice.forged-response", "RFC 8489 9.1.3 (a response whose MESSAGE-INTEGRITY does not verify is "
+                    + "processed as if never received); RFC 8445 7.2.5.3.1, 8.1.1"),
+            Map.entry("ice.receiver-after-close", "IceAgent.close (waits for the receivers' calls in progress)"),
+            Map.entry("ice.close-returns", "IceAgent.close (waits at most a second for its threads)"),
+            Map.entry("ice.reconnects", "RFC 7675 5.1, RFC 8863; IceAgent (handover and rebinding recover without "
+                    + "restart)"),
+            Map.entry("ice.mirrored", "RFC 8445 8.1.1 (both agents select the same pair)"),
+            Map.entry("ice.roles-resolve", "RFC 8445 7.3.1.1 (a role conflict ends with one agent of each role)"));
 
     /// The PAC timer, RFC 8863 section 3 (the 39.5 s transaction timeout of RFC 8445 section 14.3).
     static final Duration PAC = Duration.ofMillis(39_500);
@@ -117,6 +139,17 @@ public final class IceSequenceSubject implements TraceSubject {
     static final Duration LONG_CALL = Duration.ofMinutes(11);
 
     private static final InetAddress SERVER = InetAddress.ofLiteral("203.0.113.1");
+
+    /// The address the attackers of `forge` listen on, which no host of the trace has.
+    private static final InetAddress ATTACKER = InetAddress.ofLiteral("203.0.113.66");
+
+    /// The address the attackers' forged successes name as XOR-MAPPED-ADDRESS.
+    private static final InetSocketAddress FORGED_MAPPED = new InetSocketAddress(InetAddress.ofLiteral("203.0.113.67"),
+            31_337);
+
+    /// How long after the last change of an agent's state or selected pair the datagrams in flight on the pair before
+    /// it have arrived, so `ice.data-delivered` counts only what travels on the settled pairs.
+    static final Duration DATA_SETTLE = Duration.ofSeconds(1);
 
     /// The virtual time a trace starts at.
     private static final long START_NANOS = 1_000_000_000L;
@@ -272,6 +305,12 @@ public final class IceSequenceSubject implements TraceSubject {
         private final List<Long> localRestarts = new ArrayList<>(List.of(0L));
         private final List<Received> received = new ArrayList<>();
         private final List<byte[]> sent = new ArrayList<>();
+        /// The times of the agent's state and selected pair changes.
+        private final List<Long> changesAt = new ArrayList<>();
+        /// The selected pairs the agent reported whose remote candidate is an attacker's.
+        private final List<IceCandidatePair> forgedSelections = new ArrayList<>();
+        /// The attackers whose address the agent got as a remote candidate.
+        private final List<TraceForger> forgers = new ArrayList<>();
         private boolean endSent;
         private boolean outage;
         private long outageSince;
@@ -303,6 +342,13 @@ public final class IceSequenceSubject implements TraceSubject {
     private record Change(Side side, boolean handover, boolean trickleOpen) {
     }
 
+    /// The paths the model says survive.
+    ///
+    /// @param direct whether a path without the relay survives
+    /// @param relay  whether a path through the relay survives
+    private record Paths(boolean direct, boolean relay) {
+    }
+
     /// The longest outage after which the path model still expects recovery: far enough below the 30 s consent
     /// expiry of RFC 7675 section 5.1 that consent survives on both sides.
     static final Duration SHORT_OUTAGE = Duration.ofSeconds(20);
@@ -323,6 +369,8 @@ public final class IceSequenceSubject implements TraceSubject {
         private boolean longOutage;
         private final List<Change> changes = new ArrayList<>();
         private int counter;
+        private MemoryNetworkStack attackerStack;
+        private int forgeries;
 
         SequenceRun(TraceContext context, Config config) throws Exception {
             this.context = context;
@@ -438,7 +486,20 @@ public final class IceSequenceSubject implements TraceSubject {
                     synchronized (party.states) {
                         party.states.add(new StateAt(at, state));
                     }
+                    synchronized (party.changesAt) {
+                        party.changesAt.add(at);
+                    }
                     context.note(party.side + " " + state);
+                }
+                case IceEvent.SelectedPairChanged(var pair) -> {
+                    synchronized (party.changesAt) {
+                        party.changesAt.add(at);
+                    }
+                    if (pair != null && forgedAddress(pair.remote())) {
+                        synchronized (party.forgedSelections) {
+                            party.forgedSelections.add(pair);
+                        }
+                    }
                 }
                 case IceEvent.GatheringStateChanged(var state) -> {
                     synchronized (party.gathering) {
@@ -587,6 +648,7 @@ public final class IceSequenceSubject implements TraceSubject {
         @Override
         public void apply(int operation, int argument) throws Exception {
             startMedia();
+            judgeForged();
             var name = OPERATIONS.get(operation);
             var side = name.endsWith("-a") ? Side.A : Side.B;
             var party = parties.get(side);
@@ -651,6 +713,14 @@ public final class IceSequenceSubject implements TraceSubject {
                         }
                     }
                 }
+                case "forge" -> {
+                    var which = argument % 3;
+                    for (var each : parties.values()) {
+                        if (each.closedAt == null && (which == 2 || (which == 0) == (each.side == Side.A))) {
+                            forge(each);
+                        }
+                    }
+                }
                 case "end-of-candidates" -> {
                     if (config.deferEnd()) {
                         for (var each : parties.values()) {
@@ -661,6 +731,61 @@ public final class IceSequenceSubject implements TraceSubject {
                     }
                 }
                 default -> throw new IllegalArgumentException("operation " + operation);
+            }
+        }
+
+        /// Starts an attacker on a new port of [#ATTACKER] and gives `party` its address as a remote candidate of the
+        /// highest priority, so the agent checks it first and would nominate it once it took the pair for valid.
+        private void forge(Party party) throws IOException {
+            if (attackerStack == null) {
+                attackerStack = new MemoryNetworkStack(network.network(), List.of(address(ATTACKER, 0)));
+            }
+            var forger = context.closeLater(new TraceForger(attackerStack, new InetSocketAddress(ATTACKER,
+                    20_000 + forgeries++), FORGED_MAPPED));
+            synchronized (party.forgers) {
+                party.forgers.add(forger);
+            }
+            var candidate = new IceCandidate("7" + forger.address().getPort(), 1, IceProtocol.UDP,
+                    IceCandidate.computePriority(126, 65_535, 1), ATTACKER.getHostAddress(), forger.address().getPort(),
+                    IceCandidateType.HOST, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+            try {
+                party.agent.addRemoteCandidate(candidate);
+                context.note(party.side + " got the attacker's candidate " + forger.address());
+            } catch (IllegalArgumentException | IllegalStateException refused) {
+                context.note(party.side + " refused the attacker's candidate: " + refused.getMessage());
+            }
+        }
+
+        /// {@return whether a candidate is at the address of an attacker or the address its successes name}
+        private boolean forgedAddress(IceCandidate candidate) {
+            return candidate.address().equals(ATTACKER.getHostAddress())
+                    || candidate.address().equals(FORGED_MAPPED.getAddress().getHostAddress());
+        }
+
+        /// Judges `ice.forged-response` on each open agent an attacker already answered: no pair to an attacker is
+        /// valid, nominated or selected, and no local candidate is at the forged mapped address.
+        private void judgeForged() {
+            for (var party : parties.values()) {
+                if (party.closedAt != null || forged(party) == 0) {
+                    continue;
+                }
+                var statistics = party.agent.statistics();
+                var accepted = statistics.pairs().stream().filter(pair -> forgedAddress(pair.pair().remote())
+                        && (pair.state() == IceCandidatePairState.SUCCEEDED || pair.nominated() || pair.selected()))
+                        .toList();
+                var learned = statistics.localCandidates().stream().filter(this::forgedAddress).toList();
+                api("ice.forged-response", accepted.isEmpty() && learned.isEmpty(), () -> party.side + " took "
+                        + forged(party) + " forged successes for real: " + (accepted.isEmpty() ? "" : "pairs "
+                        + accepted.stream().map(pair -> pair.pair() + " " + pair.state().value()
+                        + (pair.nominated() ? " nominated" : "") + (pair.selected() ? " selected" : "")).toList())
+                        + (learned.isEmpty() ? "" : " local candidates " + learned));
+            }
+        }
+
+        /// {@return how many forged successes the attackers of a side sent}
+        private long forged(Party party) {
+            synchronized (party.forgers) {
+                return party.forgers.stream().mapToLong(TraceForger::forged).sum();
             }
         }
 
@@ -760,12 +885,14 @@ public final class IceSequenceSubject implements TraceSubject {
                 context.note("the call runs " + LONG_CALL.toMinutes() + " minutes, the clock paced by real time");
                 paceByRealTime(LONG_CALL);
             }
-            var pathExists = pathExists();
+            var paths = paths();
+            var pathExists = paths.direct() || paths.relay();
             var lossless = context.scenario().forward().lossPermille() == 0
                     && context.scenario().backward().lossPermille() == 0;
             // under virtual time the TURN refresher, which waits on real time, refreshes nothing, so a relayed path
-            // lives only until the server lets the first permission lapse
-            var relayHorizon = !longCall && config.servers() && config.goodPassword()
+            // lives only until the server lets the first permission lapse; a direct path that survives on its own
+            // does not need it
+            var relayHorizon = !longCall && paths.relay() && !paths.direct()
                     && now() + RECOVERY.toNanos() > START_NANOS + RELAY_HORIZON.toNanos();
             if (relayHorizon) {
                 context.note("liveness not judged: the run outlasts the " + RELAY_HORIZON.toSeconds() + " s a relay "
@@ -788,6 +915,9 @@ public final class IceSequenceSubject implements TraceSubject {
                     checkCandidates(party);
                 }
             }
+            context.settle();
+            judgeForged();
+            var window = quietWindow(lossless);
             for (var party : List.of(a, b)) {
                 if (party.closedAt == null) {
                     close(party);
@@ -796,7 +926,8 @@ public final class IceSequenceSubject implements TraceSubject {
             context.advance(Duration.ofSeconds(60));
             for (var party : List.of(a, b)) {
                 checkStates(party);
-                checkReceived(party);
+                checkReceived(party, window);
+                checkAttackers(party);
             }
             monitor.finish(now());
             if (tally != null) {
@@ -827,13 +958,13 @@ public final class IceSequenceSubject implements TraceSubject {
                 });
                 var first = violations.getFirst();
                 throw new TraceViolation(first.check(), first.getMessage().substring(first.check().length() + 2)
-                        + " [broken: " + broken + "]");
+                        + " [broken: " + broken + "]", broken.keySet());
             }
         }
 
-        /// {@return whether the agents can reach each other again without an ICE restart, by the NAT model of RFC 4787
-        /// and what signaling may still carry: the configuration's path, less what the changes since the last restart
-        /// took away}
+        /// {@return the paths on which the agents can reach each other again without an ICE restart, by the NAT model of
+        /// RFC 4787 and what signaling may still carry: the configuration's paths, less what the changes since the last
+        /// restart took away}
         ///
         /// A side that moved after its end of candidates, or whose NAT rebound, can be reached at its new address only
         /// through a peer that accepts packets from an address it never contacted: a public peer or one behind an
@@ -841,9 +972,9 @@ public final class IceSequenceSubject implements TraceSubject {
         /// public IP stayed the same, behind its NAT. A rebinding also invalidates the side's allocation, which the
         /// server keys by the old 5-tuple. A moved lite peer, which sends no checks, is reachable only through trickle.
         /// An outage of 20 s or more may outlast consent (RFC 7675 5.1), after which only a restart recovers.
-        private boolean pathExists() {
+        private Paths paths() {
             if (longOutage) {
-                return false;
+                return new Paths(false, false);
             }
             var direct = config.directPath();
             var relay = config.servers() && config.goodPassword() && !relayLost;
@@ -854,7 +985,7 @@ public final class IceSequenceSubject implements TraceSubject {
                     continue;
                 }
                 if (config.liteB() && change.side() == Side.B) {
-                    return false;
+                    return new Paths(false, false);
                 }
                 var peerNat = peer.side == Side.A ? config.natA() : config.natB();
                 var accepts = peerNat == null || peerNat == MemoryNetworkStack.NatType.FULL_CONE
@@ -864,7 +995,7 @@ public final class IceSequenceSubject implements TraceSubject {
                     relay = false;
                 }
             }
-            return direct || relay;
+            return new Paths(direct, relay);
         }
 
         /// Moves the clock with real time, in steps of 50 ms, so the threads that wait on real time (the TURN
@@ -1031,7 +1162,34 @@ public final class IceSequenceSubject implements TraceSubject {
             return last == Long.MIN_VALUE ? 0 : last;
         }
 
-        private void checkReceived(Party party) {
+        /// {@return the virtual time from which to the closes `ice.data-delivered` counts the copies delivered, or
+        /// `null` when the run does not judge it: something was lost or disturbed, an agent closed early, or the two
+        /// agents are not both connected now}
+        private long[] quietWindow(boolean lossless) {
+            var a = parties.get(Side.A);
+            var b = parties.get(Side.B);
+            if (!lossless || lastDisturbance != 0 || closedAny || !connected(a) || !connected(b)) {
+                context.note("ice.data-delivered not judged: lossless=" + lossless + " disturbed="
+                        + (lastDisturbance != 0) + " closed=" + closedAny + " connected=" + (connected(a)
+                        && connected(b)));
+                return null;
+            }
+            var settled = 0L;
+            for (var party : List.of(a, b)) {
+                synchronized (party.changesAt) {
+                    for (var at : party.changesAt) {
+                        settled = Math.max(settled, at);
+                    }
+                }
+            }
+            // a copy routed in the last instant before the closes may still wait in a socket when the close stops the
+            // deliveries
+            var from = settled + DATA_SETTLE.toNanos();
+            var to = now() - 50_000_000L;
+            return from < to ? new long[]{from, to} : null;
+        }
+
+        private void checkReceived(Party party, long[] window) {
             var peer = other(party);
             var sent = new HashSet<String>();
             synchronized (peer.sent) {
@@ -1043,6 +1201,7 @@ public final class IceSequenceSubject implements TraceSubject {
             synchronized (party.received) {
                 received = List.copyOf(party.received);
             }
+            var receivedCounts = new HashMap<ByteBuffer, Integer>();
             for (var datagram : received) {
                 api("ice.data-intact", sent.contains(Arrays.toString(datagram.bytes())), () -> party.side
                         + " received a datagram of " + datagram.bytes().length + " bytes that the peer never sent");
@@ -1051,6 +1210,52 @@ public final class IceSequenceSubject implements TraceSubject {
                             + "'s receiver got a datagram " + (datagram.nanos() - party.closedAt) / 1_000_000
                             + " ms after close returned");
                 }
+                receivedCounts.merge(ByteBuffer.wrap(datagram.bytes()), 1, Integer::sum);
+            }
+            var delivered = monitor.dataDelivered(party.side);
+            receivedCounts.forEach((content, count) -> {
+                var copies = delivered.getOrDefault(content, List.of()).size();
+                api("ice.data-once", count <= copies, () -> party.side + "'s receiver got a datagram of "
+                        + content.remaining() + " bytes " + count + " times, though the network delivered " + copies
+                        + " copies of it toward the agent");
+            });
+            if (window == null) {
+                return;
+            }
+            delivered.forEach((content, times) -> {
+                var inWindow = times.stream().filter(time -> time >= window[0] && time <= window[1]).count();
+                if (inWindow == 0) {
+                    return;
+                }
+                var count = receivedCounts.getOrDefault(content, 0);
+                api("ice.data-delivered", count >= inWindow, () -> party.side + "'s receiver got a datagram of "
+                        + content.remaining() + " bytes " + count + " times, though the network delivered " + inWindow
+                        + " copies of it toward the agent from " + window[0] / 1_000_000 + " to " + window[1] / 1_000_000
+                        + " ms, on settled pairs with nothing lost or disturbed");
+            });
+        }
+
+        /// Judges what the attackers of a side saw: no data, and no selected pair of theirs.
+        private void checkAttackers(Party party) {
+            List<TraceForger> forgers;
+            synchronized (party.forgers) {
+                forgers = List.copyOf(party.forgers);
+            }
+            for (var forger : forgers) {
+                if (forger.forged() == 0) {
+                    continue;
+                }
+                api("ice.forged-response", forger.data() == 0, () -> party.side + " sent " + forger.data()
+                        + " datagrams of data to the attacker at " + forger.address() + ", which answered its checks "
+                        + "with " + forger.forged() + " forged successes");
+            }
+            List<IceCandidatePair> selections;
+            synchronized (party.forgedSelections) {
+                selections = List.copyOf(party.forgedSelections);
+            }
+            if (!forgers.isEmpty()) {
+                api("ice.forged-response", selections.isEmpty(), () -> party.side + " selected " + selections
+                        + ", a pair to an attacker whose successes were forged");
             }
         }
 

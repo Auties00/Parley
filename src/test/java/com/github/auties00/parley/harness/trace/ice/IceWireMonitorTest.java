@@ -3,6 +3,7 @@ package com.github.auties00.parley.harness.trace.ice;
 import com.github.auties00.parley.harness.trace.Side;
 import com.github.auties00.parley.harness.trace.TraceViolation;
 import com.github.auties00.parley.net.MemoryNetworkStack;
+import com.github.auties00.parley.net.NetworkInterfaceAddress;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -10,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -362,6 +364,57 @@ class IceWireMonitorTest {
         }
 
         @Test
+        @DisplayName("consent.randomized: ten consent checks 4.25 s apart, a timer fixed inside the 4 to 6 s range")
+        void fixedOffCentre() {
+            var harness = new Harness();
+            connect(harness);
+            var time = 3_000L;
+            for (var i = 0; i < 10; i++) {
+                time += 4_250;
+                harness.at(time);
+                harness.both(A, B, check(Side.A, 100 + i));
+                harness.both(B, A, success(Side.A, 100 + i, A));
+                harness.both(A, B, media());
+            }
+            harness.expect(IceWireMonitor.Rule.CONSENT_RANDOMIZED);
+            assertEquals(0, harness.monitor.counts().get(IceWireMonitor.Rule.CONSENT_INTERVAL)[1]);
+        }
+
+        @Test
+        @DisplayName("consent.randomized holds for 200 runs of eight intervals drawn uniformly from 4 to 6 s")
+        void uniformDraws() {
+            var random = new java.util.SplittableRandom(0x5EED);
+            for (var run = 0; run < 200; run++) {
+                var harness = new Harness();
+                connect(harness);
+                var time = 3_000L;
+                for (var i = 0; i < 9; i++) {
+                    time += 4_000 + random.nextInt(2_001);
+                    harness.at(time);
+                    harness.both(A, B, check(Side.A, 100 + i));
+                    harness.both(B, A, success(Side.A, 100 + i, A));
+                    harness.both(A, B, media());
+                }
+                harness.clean();
+            }
+        }
+
+        @Test
+        @DisplayName("counts each copy of a datagram the network delivered toward a side, and nothing it only sent")
+        void dataCopies() {
+            var harness = new Harness();
+            connect(harness);
+            var datagram = new byte[]{(byte) 0x80, 0x60, 9, 9, 9};
+            harness.both(B, A, datagram);
+            harness.monitor.delivered(new MemoryNetworkStack.Sent(B, A, datagram));
+            harness.sentOnly(B, A, new byte[]{(byte) 0x80, 0x60, 8, 8, 8});
+            var delivered = harness.monitor.dataDelivered(Side.A);
+            assertEquals(1, delivered.size(), String.valueOf(delivered));
+            assertEquals(2, delivered.get(java.nio.ByteBuffer.wrap(datagram)).size());
+            assertEquals(1, harness.monitor.dataDelivered(Side.B).size());
+        }
+
+        @Test
         @DisplayName("consent.interval is not judged on a lossy path or next to a disturbance")
         void unjudged() {
             var lossy = new Harness(false);
@@ -476,6 +529,49 @@ class IceWireMonitorTest {
     }
 
     @Nested
+    @DisplayName("the attacker")
+    class Attacker {
+        @Test
+        @DisplayName("answers a check with a success of its transaction, from the checked address, signed under no "
+                + "agent's password and naming its own address; counts data")
+        void forges() throws Exception {
+            var network = new MemoryNetworkStack.Network();
+            var attackerAddress = new InetSocketAddress(InetAddress.ofLiteral("203.0.113.66"), 20_000);
+            var mapped = new InetSocketAddress(InetAddress.ofLiteral("203.0.113.67"), 31_337);
+            var stack = new MemoryNetworkStack(network, List.of(new NetworkInterfaceAddress("eth0",
+                    attackerAddress.getAddress(), 24, false, false, false)));
+            var client = new MemoryNetworkStack(network, List.of(new NetworkInterfaceAddress("eth0", A.getAddress(),
+                    24, false, false, false))).bindUdp(A);
+            try (var forger = new TraceForger(stack, attackerAddress, mapped)) {
+                client.send(java.nio.ByteBuffer.wrap(check(Side.A, 1)), attackerAddress);
+                var buffer = java.nio.ByteBuffer.allocate(2048);
+                var from = client.receive(buffer);
+                buffer.flip();
+                var bytes = new byte[buffer.remaining()];
+                buffer.get(bytes);
+                assertEquals(attackerAddress, from);
+                var answer = StunWire.decode(bytes);
+                assertEquals(StunWire.SUCCESS, answer.messageClass());
+                assertEquals(StunWire.decode(check(Side.A, 1)).transaction(), answer.transaction());
+                assertEquals(java.util.Optional.of(mapped), answer.xorAddress(StunWire.XOR_MAPPED_ADDRESS));
+                assertEquals(java.util.Optional.of(false), StunWire.integrityValid(answer,
+                        StunWire.shortTermKey(PASSWORD_B)));
+                assertEquals(java.util.Optional.of(true), StunWire.integrityValid(answer,
+                        StunWire.shortTermKey(TraceForger.WRONG_PASSWORD)));
+                assertEquals(java.util.Optional.of(true), StunWire.fingerprintValid(answer));
+                client.send(java.nio.ByteBuffer.wrap(media()), attackerAddress);
+                for (var wait = 0; wait < 200 && forger.data() == 0; wait++) {
+                    Thread.sleep(5);
+                }
+                assertEquals(1, forger.forged());
+                assertEquals(1, forger.data());
+            } finally {
+                client.close();
+            }
+        }
+    }
+
+    @Nested
     @DisplayName("TURN rules")
     class Turn {
         private static final InetSocketAddress RELAYED = new InetSocketAddress(SERVER, 40_001);
@@ -545,6 +641,21 @@ class IceWireMonitorTest {
             assertTrue(harness.monitor.counts().get(IceWireMonitor.Rule.TURN_PERMISSION)[0] > 0);
             assertTrue(harness.monitor.counts().get(IceWireMonitor.Rule.TURN_AUTH)[0] > 0);
             assertEquals(1, harness.monitor.counts().get(IceWireMonitor.Rule.TURN_DEALLOCATE)[0]);
+        }
+
+        @Test
+        @DisplayName("counts the datagram a Data indication and a ChannelData relay toward a side as what they carry")
+        void relayedDataCopies() {
+            var harness = allocated();
+            var first = new byte[]{(byte) 0x80, 0x60, 1, 1};
+            var second = new byte[]{(byte) 0x80, 0x60, 2, 2};
+            harness.both(TURN, A, new StunWire.Writer(StunWire.INDICATION, StunWire.DATA, tx(78))
+                    .xor(StunWire.XOR_PEER_ADDRESS, B).add(StunWire.DATA_ATTRIBUTE, first).encode(null, false));
+            harness.both(TURN, A, StunWire.channelData(0x4001, second));
+            var delivered = harness.monitor.dataDelivered(Side.A);
+            assertEquals(1, delivered.get(java.nio.ByteBuffer.wrap(first)).size(), String.valueOf(delivered));
+            assertEquals(1, delivered.get(java.nio.ByteBuffer.wrap(second)).size(), String.valueOf(delivered));
+            assertEquals(2, delivered.size());
         }
 
         @Test

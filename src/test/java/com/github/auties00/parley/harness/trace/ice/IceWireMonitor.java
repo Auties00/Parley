@@ -6,6 +6,7 @@ import com.github.auties00.parley.net.MemoryNetworkStack;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
@@ -51,7 +52,7 @@ public final class IceWireMonitor {
         CONSENT_INTERVAL("consent.interval", "RFC 7675 5.1 (4 to 6 s, never less than 4 s); IceAgent: a consent check "
                 + "every four to six seconds"),
         CONSENT_RANDOMIZED("consent.randomized", "RFC 7675 5.1 (each interval MUST be randomized from 0.8 to 1.2 times "
-                + "the 5 s period)"),
+                + "the 5 s period: not all within 2 % of their median)"),
         CONSENT_DATA("consent.data", "RFC 7675 5.1 (no data before consent; cease 30 s after the last response)"),
         CONSENT_LOST("consent.lost-credentials", "RFC 7675 5.1 (after consent is lost the same credentials are never "
                 + "used on the 5-tuple again)"),
@@ -136,9 +137,15 @@ public final class IceWireMonitor {
     /// How long after the first data on a pair its consent intervals start counting, past the nomination check.
     static final long SETTLE_AFTER_DATA_NANOS = 2_000_000_000L;
 
-    /// The fewest judged consent intervals of a run that must not all be 5 s within 2 %, by [Rule#CONSENT_RANDOMIZED]:
-    /// with intervals uniform over 4 to 6 s, eight of them all within 4.9 to 5.1 s have a probability of `0.05^8`.
+    /// The fewest judged consent intervals of a run that must not all lie within [#FIXED_SPREAD] of their median, by
+    /// [Rule#CONSENT_RANDOMIZED]: a timer fixed at any value in 4 to 6 s breaks it, while eight intervals uniform over
+    /// 4 to 6 s all fall within 2 % (at most 0.24 s) of their median with a probability below `8 * 0.12^7`, about
+    /// `3e-6`.
     static final int RANDOMIZED_SAMPLE = 8;
+
+    /// The relative distance from their median within which a run's consent intervals all lying means the timer is not
+    /// randomized: 2 %, room for the rounding of a timer that fires on a coarse clock.
+    static final double FIXED_SPREAD = 0.02;
 
     private final LongSupplier clock;
     private final Function<InetSocketAddress, Side> sides;
@@ -190,6 +197,9 @@ public final class IceWireMonitor {
     private final Map<Side, Long> lastPaced = new EnumMap<>(Side.class);
     private final Map<Side, RoleModel> roles = new EnumMap<>(Side.class);
     private final List<Long> consentIntervals = new ArrayList<>();
+    /// The copies of application datagrams the network delivered toward each side, unwrapped from the TURN server's
+    /// Data indications and ChannelData, by content, with the time of each copy.
+    private final Map<Side, Map<ByteBuffer, List<Long>>> dataDelivered = new EnumMap<>(Side.class);
 
     /// The TURN requests by transaction id.
     private final Map<String, TurnRequest> turnRequests = new HashMap<>();
@@ -232,6 +242,7 @@ public final class IceWireMonitor {
         for (var side : Side.values()) {
             roles.put(side, new RoleModel());
             epochs.put(side, 0);
+            dataDelivered.put(side, new HashMap<>());
         }
     }
 
@@ -370,6 +381,11 @@ public final class IceWireMonitor {
             }
         }
         if (!StunWire.isStunRange(inner)) {
+            var side = sides.apply(delivered.to());
+            if (side != null && inner.length > 0 && !StunWire.isChannelRange(inner)) {
+                dataDelivered.get(side).computeIfAbsent(ByteBuffer.wrap(inner.clone()), _ -> new ArrayList<>())
+                        .add(now);
+            }
             return;
         }
         StunWire.Message message;
@@ -962,9 +978,11 @@ public final class IceWireMonitor {
         }
         consentIntervals.addAll(judged);
         if (judged.size() >= RANDOMIZED_SAMPLE) {
-            var fixed = judged.stream().allMatch(gap -> gap >= 4_900_000_000L && gap <= 5_100_000_000L);
+            var median = median(judged);
+            var fixed = judged.stream().allMatch(gap -> Math.abs(gap - median) <= FIXED_SPREAD * median);
             judge(Rule.CONSENT_RANDOMIZED, !fixed, () -> "all " + judged.size() + " consent intervals judged lie "
-                    + "within 5 s +- 2 %: " + judged.stream().map(IceWireMonitor::millis).toList());
+                    + "within 2 % of their median of " + millis((long) median) + " ms: "
+                    + judged.stream().map(IceWireMonitor::millis).toList());
         }
     }
 
@@ -1013,6 +1031,13 @@ public final class IceWireMonitor {
                 break;
             }
         }
+    }
+
+    /// {@return the median of a non-empty list of durations}
+    private static double median(List<Long> values) {
+        var sorted = values.stream().sorted().toList();
+        var middle = sorted.size() / 2;
+        return sorted.size() % 2 == 1 ? sorted.get(middle) : (sorted.get(middle - 1) + sorted.get(middle)) / 2.0;
     }
 
     private boolean disturbedNear(long start, long end) {
@@ -1072,6 +1097,19 @@ public final class IceWireMonitor {
     /// {@return the consent intervals judged, in nanoseconds}
     public synchronized List<Long> consentIntervals() {
         return List.copyOf(consentIntervals);
+    }
+
+    /// {@return the copies of application datagrams the network delivered toward a side, by content, with the virtual
+    /// time of each copy: what the side's agent may hand its receiver, once per copy at most}
+    ///
+    /// A copy counts when the trace's links route it to an address of the side, before a NAT or a closed socket may
+    /// refuse it; one relayed by the TURN server counts as the datagram its Data indication or ChannelData carries.
+    ///
+    /// @param side the receiving side
+    public synchronized Map<ByteBuffer, List<Long>> dataDelivered(Side side) {
+        var copy = new HashMap<ByteBuffer, List<Long>>();
+        dataDelivered.get(side).forEach((content, times) -> copy.put(content, List.copyOf(times)));
+        return copy;
     }
 
     /// {@return the datagrams from addresses on no side and not the server's}
