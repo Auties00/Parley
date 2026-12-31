@@ -9,7 +9,9 @@
 # on the Linux runners only, whose allocation depends on the OS (class B, gate linux-amd64, compared only on Linux
 # x64). The rows that changed between runs (class C) stay proposed until the workloads draw fixed random values and
 # they are measured again on two Ubuntu runs. The jdk-bulk counter has no baseline yet.
-# The rows of red-after-dropout are proposed again since its sizes moved (HARNESS-1, owner decision of 2026-12-30).
+# On 2026-12-31 the owner approved the six rows of red-after-dropout at its new sizes (HARNESS-1) and re-approved
+# the class B rows at the figures of CI run 52862710499 (HARNESS-3), measured once the measuring JVM drew fixed random
+# values; Windows and macOS read other class B figures (CI run 52892516281), so their gate stays linux-amd64.
 # case	step	counter	size	figure	units	status	gate	source
 queued-events-within	publish	work	1024	6144	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 queued-events-within	publish	allocated	1024	53728	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
@@ -53,12 +55,12 @@ red-distance	ordinary	jdk-work	8000	0	1169	approved	all	CI run 52373794297, job 
 red-distance	receive	work	8000	2397	1169	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 red-distance	receive	allocated	8000	17200	1169	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 red-distance	receive	jdk-work	8000	0	1169	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-red-after-dropout	ordinary	work	48000	108	1169	proposed	all	HARNESS-1: sizes moved on 2026-12-30 to 3000, 12000 and 48000, all past MAX_DROPOUT; figure measured locally on Windows x64 at size 48000, equal to the approved Ubuntu figure at 8000 of CI run 52373794297; not approved: to be measured on the Ubuntu x64 runner and proposed to the owner again
-red-after-dropout	ordinary	allocated	48000	368	1169	proposed	all	HARNESS-1: sizes moved on 2026-12-30 to 3000, 12000 and 48000, all past MAX_DROPOUT; figure measured locally on Windows x64 at size 48000, equal to the approved Ubuntu figure at 8000 of CI run 52373794297; not approved: to be measured on the Ubuntu x64 runner and proposed to the owner again
-red-after-dropout	ordinary	jdk-work	48000	0	1169	proposed	all	HARNESS-1: sizes moved on 2026-12-30 to 3000, 12000 and 48000, all past MAX_DROPOUT; figure measured locally on Windows x64 at size 48000, equal to the approved Ubuntu figure at 8000 of CI run 52373794297; not approved: to be measured on the Ubuntu x64 runner and proposed to the owner again
-red-after-dropout	receive	work	48000	2427	1169	proposed	all	HARNESS-1: sizes moved on 2026-12-30 to 3000, 12000 and 48000, all past MAX_DROPOUT; figure measured locally on Windows x64 at size 48000, equal to the approved Ubuntu figure at 8000 of CI run 52373794297; not approved: to be measured on the Ubuntu x64 runner and proposed to the owner again
-red-after-dropout	receive	allocated	48000	17248	1169	proposed	all	HARNESS-1: sizes moved on 2026-12-30 to 3000, 12000 and 48000, all past MAX_DROPOUT; figure measured locally on Windows x64 at size 48000, equal to the approved Ubuntu figure at 8000 of CI run 52373794297; not approved: to be measured on the Ubuntu x64 runner and proposed to the owner again
-red-after-dropout	receive	jdk-work	48000	0	1169	proposed	all	HARNESS-1: sizes moved on 2026-12-30 to 3000, 12000 and 48000, all past MAX_DROPOUT; figure measured locally on Windows x64 at size 48000, equal to the approved Ubuntu figure at 8000 of CI run 52373794297; not approved: to be measured on the Ubuntu x64 runner and proposed to the owner again
+red-after-dropout	ordinary	work	48000	108	1169	approved	all	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same on every runner of CI run 52892516281; class A; approved 2026-12-31 (HARNESS-1)
+red-after-dropout	ordinary	allocated	48000	368	1169	approved	all	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same on every runner of CI run 52892516281; class A; approved 2026-12-31 (HARNESS-1)
+red-after-dropout	ordinary	jdk-work	48000	0	1169	approved	all	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same on every runner of CI run 52892516281; class A; approved 2026-12-31 (HARNESS-1)
+red-after-dropout	receive	work	48000	2427	1169	approved	all	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same on every runner of CI run 52892516281; class A; approved 2026-12-31 (HARNESS-1)
+red-after-dropout	receive	allocated	48000	17248	1169	approved	all	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same on every runner of CI run 52892516281; class A; approved 2026-12-31 (HARNESS-1)
+red-after-dropout	receive	jdk-work	48000	0	1169	approved	all	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same on every runner of CI run 52892516281; class A; approved 2026-12-31 (HARNESS-1)
 sdp-sections	parse	work	1024	142373	20484	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 sdp-sections	parse	allocated	1024	5162696	20484	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 sdp-sections	parse	jdk-work	1024	944526	20484	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
@@ -87,52 +89,52 @@ sdp-session-attributes	typedAttributes	work	4096	45728	4120	approved	all	CI run 
 sdp-session-attributes	typedAttributes	allocated	4096	190592	4120	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 sdp-session-attributes	typedAttributes	jdk-work	4096	241094	4120	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 bundled-sections	setRemoteDescription	work	1024	3993834	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-bundled-sections	setRemoteDescription	allocated	1024	22162032	1024	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+bundled-sections	setRemoteDescription	allocated	1024	21973328	1024	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 bundled-sections	setRemoteDescription	jdk-work	1024	4007512	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 bundled-sections	createAnswer	work	1024	3122424	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-bundled-sections	createAnswer	allocated	1024	27112328	1024	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+bundled-sections	createAnswer	allocated	1024	26062496	1024	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 bundled-sections	createAnswer	jdk-work	1024	1447146	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 bundled-sections	setLocalDescription	work	1024	30472027	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-bundled-sections	setLocalDescription	allocated	1024	173206600	1024	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+bundled-sections	setLocalDescription	allocated	1024	173205488	1024	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 bundled-sections	setLocalDescription	jdk-work	1024	10282454	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 tagged-sections	setRemoteDescription	work	1024	2904759	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-tagged-sections	setRemoteDescription	allocated	1024	17658584	1024	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+tagged-sections	setRemoteDescription	allocated	1024	17469880	1024	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 tagged-sections	setRemoteDescription	jdk-work	1024	1013956	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 tagged-sections	createAnswer	work	1024	2854594	1024	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 tagged-sections	createAnswer	allocated	1024	27005816	1024	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 tagged-sections	createAnswer	jdk-work	1024	1435034	1024	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 tagged-sections	setLocalDescription	work	1024	22355545	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-tagged-sections	setLocalDescription	allocated	1024	173255704	1024	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+tagged-sections	setLocalDescription	allocated	1024	173254592	1024	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 tagged-sections	setLocalDescription	jdk-work	1024	10293705	1024	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 session-level-lines	setRemoteDescription	work	1024	5833328	47113	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-session-level-lines	setRemoteDescription	allocated	1024	29819448	47113	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+session-level-lines	setRemoteDescription	allocated	1024	29630776	47113	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 session-level-lines	setRemoteDescription	jdk-work	1024	7488702	47113	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 session-level-lines	createAnswer	work	1024	3631580	47113	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 session-level-lines	createAnswer	allocated	1024	26317736	47113	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 session-level-lines	createAnswer	jdk-work	1024	1324438	47113	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 session-level-lines	setLocalDescription	work	1024	20624909	47113	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-session-level-lines	setLocalDescription	allocated	1024	173204944	47113	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+session-level-lines	setLocalDescription	allocated	1024	173203960	47113	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 session-level-lines	setLocalDescription	jdk-work	1024	10282074	47113	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 section-level-lines	setRemoteDescription	work	1024	5956208	47113	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-section-level-lines	setRemoteDescription	allocated	1024	26829112	47113	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+section-level-lines	setRemoteDescription	allocated	1024	26640440	47113	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 section-level-lines	setRemoteDescription	jdk-work	1024	6445962	47113	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 section-level-lines	createAnswer	work	1024	6130140	47113	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 section-level-lines	createAnswer	allocated	1024	26317736	47113	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 section-level-lines	createAnswer	jdk-work	1024	1324438	47113	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 section-level-lines	setLocalDescription	work	1024	21691709	47113	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-section-level-lines	setLocalDescription	allocated	1024	173204944	47113	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+section-level-lines	setLocalDescription	allocated	1024	173203960	47113	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 section-level-lines	setLocalDescription	jdk-work	1024	10282074	47113	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 codecs	setRemoteDescription	work	32	676861	512	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-codecs	setRemoteDescription	allocated	32	5605456	512	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+codecs	setRemoteDescription	allocated	32	5602464	512	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 codecs	setRemoteDescription	jdk-work	32	426496	512	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 codecs	createAnswer	work	32	988466	512	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 codecs	createAnswer	allocated	32	9497032	512	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 codecs	createAnswer	jdk-work	32	532838	512	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 codecs	setLocalDescription	work	32	2229308	512	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-codecs	setLocalDescription	allocated	32	13612824	512	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+codecs	setLocalDescription	allocated	32	13611752	512	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 codecs	setLocalDescription	jdk-work	32	792824	512	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 ssrcs	setRemoteDescription	work	256	468805	5120	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-ssrcs	setRemoteDescription	allocated	256	5446136	5120	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+ssrcs	setRemoteDescription	allocated	256	5443144	5120	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 ssrcs	setRemoteDescription	jdk-work	256	707248	5120	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 ssrcs	createAnswer	work	256	326750	5120	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 ssrcs	createAnswer	allocated	256	558376	5120	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
@@ -141,16 +143,16 @@ ssrcs	setLocalDescription	work	256	284971	5120	approved	all	CI run 52373794297, 
 ssrcs	setLocalDescription	allocated	256	1501224	5120	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 ssrcs	setLocalDescription	jdk-work	256	79918	5120	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 candidates	setRemoteDescription	work	1024	113800	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-candidates	setRemoteDescription	allocated	1024	504904	1024	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+candidates	setRemoteDescription	allocated	1024	504688	1024	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 candidates	setRemoteDescription	jdk-work	1024	231146	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 candidates	createAnswer	work	1024	69728	1024	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 candidates	createAnswer	allocated	1024	39664	1024	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 candidates	createAnswer	jdk-work	1024	1617	1024	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 candidates	setLocalDescription	work	1024	84127	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-candidates	setLocalDescription	allocated	1024	246872	1024	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+candidates	setLocalDescription	allocated	1024	245800	1024	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 candidates	setLocalDescription	jdk-work	1024	59811	1024	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 local-offer	addTransceivers	work	1024	316423	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-local-offer	addTransceivers	allocated	1024	6888720	1024	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+local-offer	addTransceivers	allocated	1024	6699792	1024	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 local-offer	addTransceivers	jdk-work	1024	305152	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 local-offer	createOffer	work	1024	3858384	1024	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 local-offer	createOffer	allocated	1024	68451304	1024	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
@@ -183,31 +185,31 @@ data-channels	createOffer	work	256	1232	256	proposed	all	CI run 52373794297, job
 data-channels	createOffer	allocated	256	24672	256	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 data-channels	createOffer	jdk-work	256	1025	256	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 extmaps	setRemoteDescription	work	64	9144	64	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-extmaps	setRemoteDescription	allocated	64	214288	64	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+extmaps	setRemoteDescription	allocated	64	214072	64	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 extmaps	setRemoteDescription	jdk-work	64	25232	64	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 extmaps	createAnswer	work	64	11347	64	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 extmaps	createAnswer	allocated	64	153472	64	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 extmaps	createAnswer	jdk-work	64	12228	64	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 extmaps	setLocalDescription	work	64	12521	64	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-extmaps	setLocalDescription	allocated	64	106448	64	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+extmaps	setLocalDescription	allocated	64	105376	64	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 extmaps	setLocalDescription	jdk-work	64	11603	64	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 session-extmaps	setRemoteDescription	work	64	75319	64	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-session-extmaps	setRemoteDescription	allocated	64	816664	64	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+session-extmaps	setRemoteDescription	allocated	64	810728	64	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 session-extmaps	setRemoteDescription	jdk-work	64	56166	64	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 session-extmaps	createAnswer	work	64	164373	64	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 session-extmaps	createAnswer	allocated	64	1011760	64	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 session-extmaps	createAnswer	jdk-work	64	40622	64	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 session-extmaps	setLocalDescription	work	64	241668	64	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-session-extmaps	setLocalDescription	allocated	64	988832	64	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+session-extmaps	setLocalDescription	allocated	64	987760	64	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 session-extmaps	setLocalDescription	jdk-work	64	176139	64	proposed	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class C; not approved: changed between runs, to be measured again
 rids	setRemoteDescription	work	32	5509	32	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-rids	setRemoteDescription	allocated	32	87176	32	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+rids	setRemoteDescription	allocated	32	86992	32	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 rids	setRemoteDescription	jdk-work	32	7188	32	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 rids	createAnswer	work	32	5715	32	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-rids	createAnswer	allocated	32	77872	32	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+rids	createAnswer	allocated	32	75576	32	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 rids	createAnswer	jdk-work	32	3175	32	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 rids	setLocalDescription	work	32	7015	32	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
-rids	setLocalDescription	allocated	32	46432	32	approved	linux-amd64	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class B; approved 2026-12-29
+rids	setLocalDescription	allocated	32	45424	32	approved	linux-amd64	CI run 52862710499, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64), the same in CI run 52892516281; class B; re-approved 2026-12-31 (HARNESS-3)
 rids	setLocalDescription	jdk-work	32	2573	32	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 stats-sources	getStats	work	256	6544	256	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
 stats-sources	getStats	allocated	256	97392	256	approved	all	CI run 52373794297, job test on ubuntu-latest (Temurin 26.0.2+101, Ubuntu x64); class A; approved 2026-12-29
