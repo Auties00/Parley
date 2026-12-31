@@ -133,6 +133,15 @@ class ReportsTest(unittest.TestCase):
         self.assertEqual(found['01']['budget'], (2, 1))
         self.assertEqual([row['target'] for row in found['01']['rows']], ['A.a'])
 
+    def test_a_budget_reports_into_a_directory_not_made_yet(self):
+        import tempfile
+        from pathlib import Path
+        import fuzz
+        with tempfile.TemporaryDirectory() as directory:
+            report_file = Path(directory) / 'target' / 'fuzz' / 'smoke-report.tsv'
+            fuzz.write_report([], report_file, 3)
+            self.assertEqual(report_file.read_text(encoding='utf-8').splitlines()[-1], '# planned 3, run 0')
+
 
 class TrialTest(unittest.TestCase):
     """A trial (workflow_dispatch) names its machines and targets itself; a push reads only the repository variable."""

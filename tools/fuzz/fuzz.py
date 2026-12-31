@@ -439,6 +439,8 @@ def write_report(results, file, planned):
         values = [f'{result[name]:.1f}' if isinstance(result[name], float) else str(result[name]) for name in MEASURES]
         lines.append('\t'.join([result['target'].name, str(result['target'].max_len), status(result) or 'ok'] + values))
     lines.append(f'# planned {planned}, run {len(results)}')
+    # the budget writes its first report before any target ran, so before anything else made its directory
+    Path(file).parent.mkdir(parents=True, exist_ok=True)
     Path(file).write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
