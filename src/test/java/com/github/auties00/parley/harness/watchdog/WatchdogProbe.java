@@ -383,13 +383,21 @@ public final class WatchdogProbe {
         private void awaitSignalled(boolean underMonitor) throws InterruptedException {
             var condition = lockA.newCondition();
             var signalled = new boolean[1];
+            // the signaller waits for the waiter to park on the condition: signalled before that, the waiter would
+            // never wait, and the scenario would count nothing
             var signaller = Thread.ofPlatform().start(() -> {
-                lockA.lock();
-                try {
-                    signalled[0] = true;
-                    condition.signalAll();
-                } finally {
-                    lockA.unlock();
+                while (true) {
+                    lockA.lock();
+                    try {
+                        if (lockA.hasWaiters(condition)) {
+                            signalled[0] = true;
+                            condition.signalAll();
+                            return;
+                        }
+                    } finally {
+                        lockA.unlock();
+                    }
+                    java.util.concurrent.locks.LockSupport.parkNanos(1_000_000);
                 }
             });
             if (underMonitor) {
