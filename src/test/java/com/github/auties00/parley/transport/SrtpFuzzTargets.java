@@ -22,10 +22,12 @@ import java.util.List;
 ///
 /// A sender transport protects packets the input describes and a receiver transport keyed for it unprotects what the
 /// input makes of them. The judge is RFC 3711: a packet protected once unprotects once, to the bytes that were
-/// protected (section 3.3); a packet with any byte changed never unprotects, since the tag covers the header and the
-/// encrypted payload (section 3.4); a packet received again is dropped as a replay (section 3.3.2); and bytes the
-/// sender never protected never unprotect. The keys are fixed: the master key and salt of RFC 3711 appendix B.3 for
-/// the counter-mode suite and those of RFC 7714 section 16.1 for AES-GCM, so an input reproduces.
+/// protected (section 3.3), which under cryptex a packet with CSRCs and no header extension receives with the
+/// zero-length extension block RFC 9335 sections 5.1 and 5.2 let it keep; a packet with any byte changed never
+/// unprotects, since the tag covers the header and the encrypted payload (section 3.4); a packet received again is
+/// dropped as a replay (section 3.3.2); and bytes the sender never protected never unprotect. The keys are fixed: the
+/// master key and salt of RFC 3711 appendix B.3 for the counter-mode suite and those of RFC 7714 section 16.1 for
+/// AES-GCM, so an input reproduces.
 class SrtpFuzzTargets {
     /// The suites the target runs, as signalling names them (RFC 4568, RFC 7714).
     private static final List<SrtpCryptoSuite> SUITES = List.of(SrtpCryptoSuite.AES_CM_128_HMAC_SHA1_80,
@@ -123,8 +125,8 @@ class SrtpFuzzTargets {
                             receiverBelow.receiver.receive(ByteBuffer.wrap(wire.clone()), 0);
                             run.require(rtp.size() == 1 && rtcp.isEmpty(), () -> "a protected RTP packet unprotected "
                                     + rtp.size() + " times (RFC 3711 section 3.3)");
-                            run.require(Arrays.equals(rtp.getFirst(), plain), () -> "a protected RTP packet unprotected"
-                                    + " to other bytes than were protected (RFC 3711 section 3.3)");
+                            run.require(unprotectedAs(rtp.getFirst(), plain, cryptex), () -> "a protected RTP packet "
+                                    + "unprotected to other bytes than were protected (RFC 3711 section 3.3)");
                             lastProtected = wire;
                             run.output("Unprotected");
                         } else {
@@ -194,6 +196,25 @@ class SrtpFuzzTargets {
         var count = below.sent.size() - before;
         run.require(count == 1, () -> "one send put " + count + " datagrams on the wire");
         return below.sent.getLast();
+    }
+
+    /// {@return whether `received` is what RFC 3711 section 3.3 lets the receiver deliver for the protected packet
+    /// `plain`: `plain` itself, or, under cryptex, for a packet with CSRCs and no header extension, `plain` with the
+    /// zero-length extension block RFC 9335 section 5.1 makes the sender add, which section 5.2 lets the receiver leave
+    /// in, under its `0xC0DE` profile or the `0xBEDE` one section 6.3 lets decryption restore}
+    private static boolean unprotectedAs(byte[] received, byte[] plain, boolean cryptex) {
+        if (Arrays.equals(received, plain)) {
+            return true;
+        }
+        var csrcs = plain[0] & 0x0F;
+        if (!cryptex || csrcs == 0 || (plain[0] & 0x10) != 0 || received.length != plain.length + 4) {
+            return false;
+        }
+        var end = 12 + 4 * csrcs;
+        var profile = (received[end] & 0xFF) << 8 | received[end + 1] & 0xFF;
+        return received[0] == (byte) (plain[0] | 0x10) && Arrays.equals(received, 1, end, plain, 1, end)
+                && (profile == 0xC0DE || profile == 0xBEDE) && received[end + 2] == 0 && received[end + 3] == 0
+                && Arrays.equals(received, end + 4, received.length, plain, end, plain.length);
     }
 
     /// {@return `wire` with one byte changed: the fields after the stream give its index and a nonzero mask}
