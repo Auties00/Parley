@@ -16,7 +16,9 @@ while IFS=$'\t' read -r name url sha256; do
     failures=$((failures + 1))
     continue
   fi
-  actual="$( (sha256sum "$DIRECTORY/$name" 2>/dev/null || shasum -a 256 "$DIRECTORY/$name") | cut -d' ' -f1)"
+  # read from standard input: sha256sum escapes a name holding a backslash (a Windows runner's RUNNER_TEMP) by
+  # putting a backslash before the digest
+  actual="$( (sha256sum < "$DIRECTORY/$name" 2>/dev/null || shasum -a 256 < "$DIRECTORY/$name") | cut -d' ' -f1)"
   if [ "$actual" != "$sha256" ]; then
     echo "::error title=Literal sources::$name from $url has SHA-256 $actual, the table names $sha256"
     failures=$((failures + 1))
