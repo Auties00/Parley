@@ -8,3 +8,4 @@ com.github.auties00.parley.it.ReadmeSamplesTest
 com.github.auties00.parley.peer.AudioPlayoutsTest
 com.github.auties00.parley.peer.SetParametersEncodingEventRaceTest
 com.github.auties00.parley.transport.PathMigrationTest
+com.github.auties00.parley.ice.NatTraversalTest

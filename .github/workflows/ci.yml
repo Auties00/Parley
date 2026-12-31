@@ -785,11 +785,12 @@ jobs:
   # The JMH benchmarks of the packet paths (jmh/) with short iterations, so a benchmark that breaks fails the change
   # and the allocation per operation, which does not depend on the runner's speed, is checked against the recorded
   # baseline (a benchmark without one fails); the times are in the uploaded report, too noisy on shared runners to
-  # gate on
+  # gate on. The allocation run of every benchmark takes about 33 minutes on ubuntu-latest and the thread-park run
+  # about 7 more (CI run 52892516281), so the job is given 60
   benchmarks:
     name: JMH smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
