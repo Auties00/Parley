@@ -5,11 +5,15 @@ import com.github.auties00.parley.jitter.AudioPlayoutBuffer;
 import com.github.auties00.parley.jitter.AudioPlayoutConfig;
 import com.github.auties00.parley.jitter.AudioPlayoutStatistics;
 import com.github.auties00.parley.media.Codec;
+import com.github.auties00.parley.media.MediaKind;
 import com.github.auties00.parley.payload.PayloadFormat;
 import com.github.auties00.parley.rtp.RtpPacket;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.lang.invoke.LambdaMetafactory;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.List;
@@ -18,6 +22,7 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -37,16 +42,47 @@ class AudioPlayoutsTest {
         return RtpPacket.parse(buffer.position(12 + size).flip());
     }
 
-    /// The stream under test, with counters of what it created.
+    /// {@return `track::deliverTone` as the peer connection hands it to the playouts it creates: a method reference
+    /// whose class belongs to Parley's main code, like the one the connection writes}
+    ///
+    /// A method reference written here would be a class of the tests, which the lock-order checker rightly takes for
+    /// an application listener. This one is defined through a lookup on `RemoteTrack`, so its class has that class's
+    /// code source; like the connection's, it only publishes to the track's event source, whose listeners run on
+    /// threads of their own.
+    @SuppressWarnings("unchecked")
+    private static Consumer<RemoteTrackEvent.ToneReceived> toneSink(RemoteTrack track) {
+        try {
+            var lookup = MethodHandles.privateLookupIn(RemoteTrack.class, MethodHandles.lookup());
+            var tone = MethodType.methodType(void.class, RemoteTrackEvent.ToneReceived.class);
+            var site = LambdaMetafactory.metafactory(lookup, "accept",
+                    MethodType.methodType(Consumer.class, RemoteTrack.class),
+                    MethodType.methodType(void.class, Object.class),
+                    lookup.findVirtual(RemoteTrack.class, "deliverTone", tone), tone);
+            return (Consumer<RemoteTrackEvent.ToneReceived>) site.getTarget().invoke(track);
+        } catch (Throwable failure) {
+            throw new AssertionError("cannot create the tone sink of a remote track", failure);
+        }
+    }
+
+    /// The stream under test, with counters of what it created; its tones go to a remote track, as a peer
+    /// connection's do, and are read from the track's events.
     private static final class Stream implements AutoCloseable {
         final AtomicInteger buffers = new AtomicInteger();
         final AtomicInteger threads = new AtomicInteger();
         final List<AudioPlayout> played = new CopyOnWriteArrayList<>();
         final List<RemoteTrackEvent.ToneReceived> tones = new CopyOnWriteArrayList<>();
         final AtomicBoolean running = new AtomicBoolean(true);
+        final RemoteTrack track = new RemoteTrack("tones", MediaKind.AUDIO, RemoteTrackMode.JITTER_BUFFERED,
+                Thread.ofVirtual().factory(), () -> {
+        });
         final AudioPlayouts playouts;
 
         Stream(Optional<Duration> target) {
+            track.addListener(event -> {
+                if (event instanceof RemoteTrackEvent.ToneReceived tone) {
+                    tones.add(tone);
+                }
+            });
             var config = AudioPlayoutConfig.defaults().withDelayRange(Duration.ofMillis(40), Duration.ofSeconds(1));
             playouts = new AudioPlayouts(Map.of(0, Codec.pcmu(), 13, CN), 0, target, codec -> {
                 buffers.incrementAndGet();
@@ -55,13 +91,14 @@ class AudioPlayoutsTest {
                 threads.incrementAndGet();
                 Thread.ofVirtual().start(loop);
             }, buffer -> {
-            }, played::add, running::get, Map.of(101, 8000), tones::add);
+            }, played::add, running::get, Map.of(101, 8000), toneSink(track));
         }
 
         @Override
         public void close() {
             running.set(false);
             playouts.close();
+            track.end();
         }
     }
 
