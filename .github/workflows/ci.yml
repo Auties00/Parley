@@ -809,6 +809,7 @@ jobs:
       # Maven Central answers bursts of requests with 429 Too Many Requests: the resolver retries those, more often and
       # later than by default
       - name: Build the library and the benchmarks
+        id: build
         run: |
           retry='-Daether.connector.http.retryHandler.count=8 -Daether.connector.http.retryHandler.interval=15000'
           mvn -B -ntp $retry -DskipTests install
@@ -821,10 +822,14 @@ jobs:
           python3 jmh/check_allocation_test.py jmh-list.txt
           python3 jmh/check_parks_test.py
 
+      # The benchmarks run, and their checks report, even when a benchmark has no baseline yet: the figure that
+      # baseline needs is measured here, and the job still fails on the step above
       - name: Run the benchmarks
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: java -jar jmh/target/benchmarks.jar -f 1 -wi 2 -w 1s -i 2 -r 1s -prof gc -foe true -rf json -rff jmh-smoke.json
 
       - name: Check the allocation per operation against the baseline
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 jmh/check-allocation.py jmh-smoke.json jmh/allocation-baseline.json
 
       # The thread parks of idle pacers and feedback generators, near zero while they wait without a deadline, of
@@ -841,6 +846,7 @@ jobs:
       # nothing to another thread; they count the hand-offs between threads and,
       # like the allocation, depend on how the threads interleave rather than on the runner's speed
       - name: Check the thread parks per data channel message against the baseline
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           java -jar jmh/target/benchmarks.jar 'datachannel\.(DataChannel(Dtls|DtlsLatency|Datagram|DatagramSignal)?|RelayPath)Benchmark\.|cc\.(IdleWakeUp|Pacer|PacerOnScheduler)Benchmark\.|net\.SwitchablePathBenchmark\.|rtp\.(ExtensionLayout|extension\.HeaderExtensionCodec|rtcp\.RtcpCustom|session\.(ExtensionPoints|FrameTransform|LossRecovery|RtcpCustomFeedback|RtcpCustomReport|CustomCongestionController|RembSendTime))Benchmark\.|payload\.CustomPayloadBenchmark\.|jitter\.(CustomFormatPlayout|PlayoutPolicy)Benchmark\.|sframe\.SFrame(Custom)?Benchmark\.|ice\.PairSelectionBenchmark\.|transport\.CustomIceTransportBenchmark\.' -f 1 -wi 2 -w 1s -i 2 -r 1s -prof com.github.auties00.parley.jmh.ThreadParkProfiler -foe true -rf json -rff jmh-parks.json
           python3 jmh/check-parks.py jmh-parks.json jmh/park-baseline.json
