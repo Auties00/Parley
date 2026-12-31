@@ -22,17 +22,23 @@ import com.github.auties00.parley.transport.SrtpOptions;
 import com.github.auties00.parley.transport.SrtpTransport;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.LongAdder;
 
 /// A DTLS association between a client on side A and a server on side B over a trace's datagram pair, with SRTP keyed
 /// by it on both sides, driven through adversarial paths: the sequence fuzzer of DTLS and SRTP.
@@ -58,47 +64,74 @@ import java.util.concurrent.CopyOnWriteArrayList;
 /// handshake); `churn-a`, `churn-b` (a stream of the side stops and a new SSRC takes its place); `close-a`, `close-b`;
 /// `clock-jump` (the clock moves `argument` seconds more).
 ///
-/// Rules, each from outside Parley:
+/// Rules, each with the definition of right it takes ([#RULES] lists them with it): an RFC, an invariant, or, marked
+/// as such, a contract Parley documents, which no RFC defines:
 ///
 /// - `dtls.handshake-honest`: two honest endpoints over a path that never changes a byte send no alert, so a
 ///   handshake either completes or times out without one (RFC 6347 section 4.1.2.7, RFC 9147 section 4.5.2);
 /// - `dtls.handshake-time`: it completes within twice the bound of the retransmission rule (RFC 9147 section 5.8.2:
 ///   a 400 ms initial timer for DTLS-SRTP, doubling, capped at 60 s) given the datagrams the links lost
-///   ([DtlsSrtpOracles#handshakeBound]), and times out only when that bound passes the timeout;
+///   ([DtlsSrtpOracles#handshakeBound]), and times out only when that bound passes the timeout; a handshake during
+///   which a settle gave up waiting is not timed, and counts as a skipped verdict of this rule and of the next one;
+/// - `dtls.retransmit-backoff`: a handshake message sent again on the timer, with no datagram from the peer since
+///   its last transmission, waits at least the timer, which starts at 400 ms and doubles at each such expiry in a
+///   row up to 60 s (RFC 6347 section 4.2.4.1, RFC 9147 section 5.8.2); the plaintext handshake messages of epoch 0
+///   are read on the wire by their `message_seq`;
 /// - `dtls.keys-agree`: both ends agree on the version, the SRTP profile, each direction's master key and salt (RFC
-///   5764 section 4.2) and the material of an exporter label (RFC 5705 section 4, RFC 8446 section 7.5);
+///   5764 section 4.2), the secrets they keep and the material of an exporter label (RFC 5705 section 4, RFC 8446
+///   section 7.5);
+/// - `dtls.keys-derived`: the SRTP keys and the exporter output are what the RFCs derive, recomputed here with the
+///   JDK's HMAC from the randoms and the cipher suite of the hellos on the wire and the secrets the transport keeps,
+///   read as a key log would hand them out: the DTLS 1.2 exporter is the PRF over the master secret (RFC 5246
+///   section 5, RFC 5705 section 4), the DTLS 1.3 one `HKDF-Expand-Label` over each label's derived secret (RFC
+///   8446 section 7.5, RFC 9147 section 5.9: DTLS 1.3 keeps no exporter master secret after the handshake, so the
+///   derivation of the label secrets is not checked), and the client's write key and salt come first (RFC 5764
+///   section 4.2);
 /// - `dtls.delivered-once-or-lost`: an application data record whose datagram reaches its peer while both ends are
 ///   connected in its association is delivered, unless its sequence number is 32 or more behind the highest the peer
 ///   can have seen in its epoch (the minimum window, RFC 6347 section 4.1.2.6) or a record of a newer epoch reached
 ///   the peer first (RFC 9147 section 8: the pre-update keys are kept until a record under the new ones arrives);
 /// - `dtls.data-once`, `dtls.data-intact`: no record is delivered twice (RFC 6347 section 4.1.2.6, RFC 9147 section
 ///   4.5.1) and every delivered record is one the peer sent in that association, byte for byte;
-/// - `dtls.record-number-once`: no DTLS 1.2 sender puts two records of one epoch, past epoch 0, under one sequence
-///   number (RFC 6347 section 4.1: "any given sequence/epoch pair is unique"); epoch 0 is left out, since a
-///   HelloVerifyRequest repeats the ClientHello's (section 4.2.1), and DTLS 1.3 encrypts the number (RFC 9147 section
-///   4.2.3);
+/// - `dtls.record-number-once`: no sender puts two records of one epoch, past epoch 0, under one record number (RFC
+///   6347 section 4.1: "any given sequence/epoch pair is unique"; RFC 9147 section 4 and RFC 8446 section 5.3, whose
+///   per-record nonce it is); epoch 0 is left out, since a HelloVerifyRequest repeats the ClientHello's (section
+///   4.2.1), and so is the DTLS 1.3 handshake epoch 2, whose secrets the transport forgets; DTLS 1.3 encrypts the
+///   number, which is read back with the record number key of each epoch (RFC 9147 section 4.2.3), derived from the
+///   application traffic secrets the handshake ends with and, for each `KeyUpdate`, the next ones (RFC 8446 section
+///   7.2);
 /// - `dtls.wire-parses`: every datagram classified as DTLS (RFC 7983) is a sequence of whole records;
+/// - `dtls.send`: a side connected in its association takes the application data it is given (the `DtlsTransport`
+///   contract); `srtp.send`: a keyed side takes a packet under a fresh index (RFC 3711 section 3.3.1); `srtp.rekey`: a
+///   keyed side takes new master keys of its suite (the `SrtpTransport.rekey` contract);
 /// - `srtp.delivered-once-or-lost`: an SRTP packet that reaches its peer is delivered when the peer is keyed under
-///   its key, or under a key that replaced it while the grace runs for a stream it received from before
-///   (`SrtpTransport.rekey`), the peer's estimate of its index from the highest index it authenticated is the index
-///   it was sent under (RFC 3711 section 3.3.1 and Appendix A), and the index is not 64 or more behind that highest one (the window this
+///   its key, the peer's estimate of its index from the highest index it authenticated is the index it was sent under
+///   (RFC 3711 section 3.3.1 and Appendix A), and the index is not 64 or more behind that highest one (the window this
 ///   subject configures, RFC 3711 section 3.3.2);
+/// - `srtp.grace`, Parley's contract (`SrtpTransport.rekey`), not an RFC's, since RFC 3711 defines no grace: a packet
+///   under the key a rekey replaced is delivered as the previous rule says while the grace runs, for a stream the
+///   receiver received from before the rekey, and never when the rekey gave no grace or the stream had sent nothing
+///   before it;
 /// - `srtp.replay`, `srtp.data-intact`: no index of a stream is delivered twice, and every delivered packet is one the
 ///   peer sent, byte for byte (RFC 3711 section 3.3.2);
 /// - `srtp.keystream-once`: no two different datagrams are sent under one key, SSRC and index, and other bytes under an
 ///   index already used are refused (RFC 3711 section 9.1, RFC 7714 section 8.4);
-/// - `srtp.retired-key`: a packet under a key the receiver replaced with no grace, or replaced before it received
-///   from the stream (whose packets the grace does not cover, `SrtpTransport.rekey`), under a key it does not hold
-///   yet, or under another association's keys, is never delivered;
+/// - `srtp.retired-key`: a packet under a key the receiver does not hold yet, or under another association's keys,
+///   is never delivered;
 /// - `srtp.indexes-agree`: each side's index of a stream it sends is the index the subject sent last, and of a stream
 ///   it receives the highest index it delivered (RFC 3711 section 3.3.1);
-/// - `dtls.auth-clean`: on a path that impairs nothing, without rekeys or restarts, no record and no packet fails
+/// - `dtls.auth-clean`: on a path that impairs nothing, until the first rekey or restart, no record and no packet fails
 ///   authentication;
 /// - `dtls.close-quiet`: a closed side delivers nothing, and once both sides are closed nothing is sent for 60 virtual
-///   seconds (`DtlsTransport.close` stops the timer and detaches);
+///   seconds (the `DtlsTransport.close` contract: it stops the timer and detaches);
 /// - `dtls.close-answered`: on a path that impairs nothing, a peer still connected answers a `close_notify` and closes
-///   (RFC 5246 section 7.2.1 for DTLS 1.2, the `DtlsTransport` contract for 1.3);
-/// - `dtls.key-update-12`: a DTLS 1.2 association, which has no `KeyUpdate`, refuses one and sends nothing.
+///   (RFC 5246 section 7.2.1 for DTLS 1.2, the `DtlsTransport` contract for 1.3); a scenario that ends with both
+///   sides connected closes one of them first, so every clean scenario judges it;
+/// - `dtls.key-update-12`: a DTLS 1.2 association, which has no `KeyUpdate`, refuses one and sends nothing; every
+///   DTLS 1.2 association is asked for one when its handshake completes.
+///
+/// Each subject counts what its rules judged and skipped ([#judged()], [#skipped()]) over the first run of each
+/// scenario, so the runs a shrink or another test makes of a scenario do not add to them.
 public final class DtlsSrtpSubject implements TraceSubject {
     private static final List<String> OPERATIONS = List.of("wait", "data-a", "data-b", "rtp-a", "rtp-b", "jump-a",
             "jump-b", "resend-a", "resend-b", "reuse-a", "reuse-b", "key-update-a", "key-update-b", "rekey", "migrate",
@@ -132,32 +165,175 @@ public final class DtlsSrtpSubject implements TraceSubject {
     /// The exporter label both ends export (RFC 5705 section 4 reserves `EXPERIMENTAL`).
     static final String EXPORTER_LABEL = "EXPERIMENTAL-parley-trace";
 
+    /// The exporter label of DTLS-SRTP (RFC 5764 section 4.2), configured as well, so that a DTLS 1.3 association keeps
+    /// its derived secret, from which the subject recomputes the SRTP keys.
+    static final String SRTP_EXPORTER_LABEL = "EXTRACTOR-dtls_srtp";
+
+    /// The real-time slack of the timer rule: a timer fires on the virtual clock at its deadline, never earlier.
+    static final long TIMER_SLACK_NANOS = 1_000_000;
+
     /// The sizes the pairs of `migrate` report.
     private static final int[] MTUS = {1200, 1400, 600};
 
-    /// The rules, each counted when it judges something ([#judged()]).
-    static final List<String> RULES = List.of("dtls.handshake-honest", "dtls.handshake-time", "dtls.keys-agree",
-            "dtls.delivered-once-or-lost", "dtls.data-once", "dtls.data-intact", "dtls.record-number-once",
-            "dtls.wire-parses", "srtp.delivered-once-or-lost", "srtp.replay", "srtp.data-intact",
-            "srtp.keystream-once", "srtp.retired-key", "srtp.indexes-agree", "dtls.auth-clean", "dtls.close-quiet",
-            "dtls.close-answered", "dtls.key-update-12");
+    /// The rules, each counted when it judges something ([#judged()]) or skips a verdict ([#skipped()]), with the
+    /// definition of right it takes: an RFC, an invariant, or `Parley contract:` a behaviour Parley documents, which
+    /// no RFC defines and the owner reviews as such.
+    static final Map<String, String> RULES = rules(
+            "dtls.handshake-honest", "RFC 6347 4.1.2.7, RFC 9147 4.5.2",
+            "dtls.handshake-time", "RFC 9147 5.8.2",
+            "dtls.retransmit-backoff", "RFC 6347 4.2.4.1, RFC 9147 5.8.2",
+            "dtls.keys-agree", "invariant: both ends of one association (RFC 5764 4.2, RFC 5705 4, RFC 8446 7.5)",
+            "dtls.keys-derived", "RFC 5246 5, RFC 5705 4, RFC 5764 4.2, RFC 8446 7.5, RFC 9147 5.9",
+            "dtls.delivered-once-or-lost", "RFC 6347 4.1.2.6, RFC 9147 8",
+            "dtls.data-once", "RFC 6347 4.1.2.6, RFC 9147 4.5.1",
+            "dtls.data-intact", "invariant: the peer's bytes",
+            "dtls.record-number-once", "RFC 6347 4.1, RFC 9147 4 and 4.2.3, RFC 8446 5.3",
+            "dtls.wire-parses", "RFC 6347 4.1, RFC 9147 4, RFC 7983",
+            "dtls.send", "Parley contract: DtlsTransport.applicationData sends while connected",
+            "srtp.send", "RFC 3711 3.3.1",
+            "srtp.rekey", "Parley contract: SrtpTransport.rekey",
+            "srtp.delivered-once-or-lost", "RFC 3711 3.3.1, 3.3.2 and Appendix A",
+            "srtp.grace", "Parley contract: SrtpTransport.rekey (RFC 3711 defines no grace)",
+            "srtp.replay", "RFC 3711 3.3.2",
+            "srtp.data-intact", "invariant: the peer's bytes",
+            "srtp.keystream-once", "RFC 3711 9.1, RFC 7714 8.4",
+            "srtp.retired-key", "invariant: a packet authenticates only under the keys it was protected with",
+            "srtp.indexes-agree", "RFC 3711 3.3.1",
+            "dtls.auth-clean", "invariant: honest ends over a path that changes no byte",
+            "dtls.close-quiet", "Parley contract: DtlsTransport.close stops the timer and detaches",
+            "dtls.close-answered", "RFC 5246 7.2.1; Parley contract: DtlsTransport for DTLS 1.3",
+            "dtls.key-update-12", "RFC 6347: DTLS 1.2 has no KeyUpdate");
 
-    /// How many times each rule judged something in this JVM, every run of the subject counted.
-    private static final Map<String, java.util.concurrent.atomic.LongAdder> JUDGED =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private static Map<String, String> rules(String... pairs) {
+        var rules = new LinkedHashMap<String, String>();
+        for (var i = 0; i < pairs.length; i += 2) {
+            rules.put(pairs[i], pairs[i + 1]);
+        }
+        return java.util.Collections.unmodifiableMap(rules);
+    }
 
-    /// {@return how many times each rule of [#RULES] judged something in this JVM}: a rule at zero checked nothing
-    static Map<String, Long> judged() {
-        var counts = new java.util.LinkedHashMap<String, Long>();
-        for (var rule : RULES) {
-            var adder = JUDGED.get(rule);
+    /// How many times each rule judged something, over the first run of each scenario of this subject.
+    private final Map<String, LongAdder> judged = new ConcurrentHashMap<>();
+
+    /// How many verdicts each rule skipped, over the first run of each scenario of this subject.
+    private final Map<String, LongAdder> skipped = new ConcurrentHashMap<>();
+
+    /// The seeds of the scenarios whose first run was counted.
+    private final Set<Long> counted = ConcurrentHashMap.newKeySet();
+
+    /// {@return how many times each rule of [#RULES] judged something in the first run of each scenario of this
+    /// subject}: a rule at zero checked nothing
+    public Map<String, Long> judged() {
+        return totals(judged);
+    }
+
+    /// {@return how many verdicts each rule of [#RULES] skipped in the first run of each scenario of this subject}
+    public Map<String, Long> skipped() {
+        return totals(skipped);
+    }
+
+    /// {@return the definition of right of each rule, in the order of [#judged()]}
+    public static Map<String, String> sources() {
+        return RULES;
+    }
+
+    private static Map<String, Long> totals(Map<String, LongAdder> adders) {
+        var counts = new LinkedHashMap<String, Long>();
+        for (var rule : RULES.keySet()) {
+            var adder = adders.get(rule);
             counts.put(rule, adder == null ? 0 : adder.sum());
         }
         return counts;
     }
 
-    private static void judge(String rule) {
-        JUDGED.computeIfAbsent(rule, _ -> new java.util.concurrent.atomic.LongAdder()).increment();
+    /// Adds a run's counts to the subject's, unless a run of the same scenario was counted already.
+    private void count(long seed, Map<String, LongAdder> runJudged, Map<String, LongAdder> runSkipped) {
+        if (!counted.add(seed)) {
+            return;
+        }
+        runJudged.forEach((rule, adder) -> judged.computeIfAbsent(rule, _ -> new LongAdder()).add(adder.sum()));
+        runSkipped.forEach((rule, adder) -> skipped.computeIfAbsent(rule, _ -> new LongAdder()).add(adder.sum()));
+    }
+
+    /// The fields of Parley's DTLS transport the subject reads through reflection: the queue a handshake thread waits
+    /// on, and the secrets an association keeps after its handshake, which the subject reads as a key log would hand
+    /// them out (Parley logs no keys) and derives from outside Parley. A field that is not there fails the first run
+    /// that needs it, as does a field it cannot read.
+    private static final class Internals {
+        static final Field INBOUND = field("com.github.auties00.parley.dtls.DtlsConnection", "inbound");
+        static final Field EXPORTER = field("com.github.auties00.parley.dtls.DtlsConnection", "exporter");
+        static final Field HANDSHAKE = field("com.github.auties00.parley.dtls.DtlsConnection", "handshake");
+        static final Field MASTER_SECRET = field("com.github.auties00.parley.dtls.KeyingMaterialExporter",
+                "masterSecret");
+        static final Field LABEL_SECRETS = field("com.github.auties00.parley.dtls.KeyingMaterialExporter",
+                "labelSecrets");
+        static final Field CLIENT_TRAFFIC = field("com.github.auties00.parley.dtls.Handshake",
+                "clientApplicationSecret");
+        static final Field SERVER_TRAFFIC = field("com.github.auties00.parley.dtls.Handshake",
+                "serverApplicationSecret");
+
+        private Internals() {
+            throw new AssertionError("Internals cannot be instantiated");
+        }
+
+        private static Field field(String type, String name) {
+            try {
+                var field = Class.forName(type).getDeclaredField(name);
+                field.setAccessible(true);
+                return field;
+            } catch (ReflectiveOperationException | RuntimeException exception) {
+                throw new AssertionError("the subject cannot reach " + type + "." + name, exception);
+            }
+        }
+
+        /// {@return the value of a field, failing the run when it cannot be read}
+        static Object read(Field field, Object owner) {
+            try {
+                return field.get(owner);
+            } catch (IllegalAccessException | IllegalArgumentException exception) {
+                throw new AssertionError("the subject cannot read " + field + " of " + owner, exception);
+            }
+        }
+
+        /// {@return a copy of a byte array a field holds, or `null` when it holds none}
+        static byte[] bytes(Field field, Object owner) {
+            var value = (byte[]) read(field, owner);
+            return value == null ? null : value.clone();
+        }
+
+        /// {@return the DTLS 1.2 master secret an association's exporter keeps, or `null` when it keeps none}
+        static byte[] masterSecret(DtlsTransport transport) {
+            var exporter = read(EXPORTER, transport);
+            return exporter == null ? null : bytes(MASTER_SECRET, exporter);
+        }
+
+        /// {@return the DTLS 1.3 derived secret of a configured label an association's exporter keeps, or `null`}
+        static byte[] labelSecret(DtlsTransport transport, String label) {
+            var exporter = read(EXPORTER, transport);
+            if (exporter == null) {
+                return null;
+            }
+            var secrets = (Map<?, ?>) read(LABEL_SECRETS, exporter);
+            var secret = secrets == null ? null : (byte[]) secrets.get(label);
+            return secret == null ? null : secret.clone();
+        }
+
+        /// {@return the current DTLS 1.3 application traffic secrets of an association, client's then server's, or
+        /// `null` when it holds none}
+        static byte[][] trafficSecrets(DtlsTransport transport) {
+            var handshake = read(HANDSHAKE, transport);
+            if (handshake == null) {
+                return null;
+            }
+            var client = bytes(CLIENT_TRAFFIC, handshake);
+            var server = bytes(SERVER_TRAFFIC, handshake);
+            return client == null || server == null ? null : new byte[][]{client, server};
+        }
+
+        /// {@return whether no datagram waits in the queue of a handshake thread}
+        static boolean inboundEmpty(DtlsTransport transport) {
+            return ((Collection<?>) read(INBOUND, transport)).isEmpty();
+        }
     }
 
     @Override
@@ -307,8 +483,24 @@ public final class DtlsSrtpSubject implements TraceSubject {
     /// handed a datagram over belongs to it.
     private static final ThreadLocal<ArrayDeque<List<Object>>> FRAMES = ThreadLocal.withInitial(ArrayDeque::new);
 
-    /// What one arrival saw before it was handed over.
-    private record Snapshot(Wire wire, int version, boolean mustApp, boolean mustRtp, String mustNotRtp, String why) {
+    /// What one arrival saw before it was handed over: whether it must deliver its record or its packet, by which
+    /// rule, or which rule forbids delivering the packet and why.
+    private record Snapshot(Wire wire, int version, boolean mustApp, String mustRtpRule, String mustNotRule,
+                            String mustNotRtp, String why) {
+    }
+
+    /// A handshake message a side sent during a handshake, by its `message_seq`: the chain of its transmissions.
+    private record Chain(End from, int sequence) {
+    }
+
+    /// A unified header record a side sent, as the wire carries it: its epoch (from the header's low bits), the bytes
+    /// and masked value of its record number, and the ciphertext sample its mask is computed from.
+    private record Unified(End from, int assoc, long epoch, int bits, int masked, byte[] sample) {
+    }
+
+    /// The DTLS 1.3 secrets of one association, from which the subject derives each epoch's record number key: its
+    /// cipher suite, read from the `ServerHello`, and the application traffic secrets of epoch 3.
+    private record Traffic13(int suite, byte[] client, byte[] server) {
     }
 
     /// One run.
@@ -327,7 +519,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
         private final Map<ByteBuffer, RtpSend> rtps = new HashMap<>();
         private final Map<String, Long> epochs13 = new HashMap<>();
         private final Map<String, Long> recordNumbers13 = new HashMap<>();
-        private final Set<String> recordNumbers12 = new HashSet<>();
+        private final Set<String> recordNumbers = new HashSet<>();
         private final Map<String, Long> arrivedMax = new HashMap<>();
         private final Map<String, Long> arrivedEpoch = new HashMap<>();
         private final Map<String, Integer> rtpDeliveries = new HashMap<>();
@@ -344,6 +536,27 @@ public final class DtlsSrtpSubject implements TraceSubject {
         private final Map<String, Long> sentOrder = new HashMap<>();
         private final Map<String, Long> arrivedOrder = new HashMap<>();
         private long disorder;
+        /// What this run's rules judged and skipped, added to the subject's when the run closes.
+        private final Map<String, LongAdder> runJudged = new ConcurrentHashMap<>();
+        private final Map<String, LongAdder> runSkipped = new ConcurrentHashMap<>();
+        /// Whether a handshake is under way: the timer rule reads the transmissions and arrivals of that time.
+        private boolean handshaking;
+        /// The instants, on the virtual clock, of each transmission of a handshake message of the current handshake.
+        private final Map<Chain, List<Long>> transmissions = new LinkedHashMap<>();
+        /// The instants, on the virtual clock, of the arrivals at each side during the current handshake.
+        private final Map<End, TreeSet<Long>> arrivals = new HashMap<>();
+        /// The client and server randoms and the cipher suite of each association, as its hellos carried them.
+        private final Map<Integer, byte[]> clientRandoms = new HashMap<>();
+        private final Map<Integer, byte[]> serverRandoms = new HashMap<>();
+        private final Map<Integer, Integer> suites = new HashMap<>();
+        /// The DTLS 1.3 secrets of each association once its handshake ended.
+        private final Map<Integer, Traffic13> traffic13 = new HashMap<>();
+        /// The record number keys of each sender, association and epoch.
+        private final Map<String, byte[]> snKeys = new HashMap<>();
+        /// The highest record number read back for each sender, association and epoch.
+        private final Map<String, Long> lastNumbers = new HashMap<>();
+        /// The unified header records sent before their association's secrets were known, in the order sent.
+        private final List<Unified> pending13 = new ArrayList<>();
 
         /// The path a side's DTLS transport runs on: it reads every datagram the side sends and receives, and hands
         /// them on.
@@ -437,7 +650,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
                     .withSrtpProfiles(List.of(profile))
                     .withCookieExchange(cookies)
                     .withInitialRetransmit(INITIAL_RETRANSMIT)
-                    .withExporterLabels(Set.of(EXPORTER_LABEL))
+                    .withExporterLabels(Set.of(EXPORTER_LABEL, SRTP_EXPORTER_LABEL))
                     .withRuntime(context.runtime());
         }
 
@@ -466,6 +679,14 @@ public final class DtlsSrtpSubject implements TraceSubject {
             return bytes;
         }
 
+        private void judge(String rule) {
+            runJudged.computeIfAbsent(rule, _ -> new LongAdder()).increment();
+        }
+
+        private void skip(String rule) {
+            runSkipped.computeIfAbsent(rule, _ -> new LongAdder()).increment();
+        }
+
         private void violate(String check, String message) {
             synchronized (lock) {
                 violations.add(new TraceViolation(check, message));
@@ -487,6 +708,11 @@ public final class DtlsSrtpSubject implements TraceSubject {
             var started = context.scheduler().nanos();
             var unsettledBefore = context.unsettledWaits();
             var assoc = a.assoc;
+            synchronized (lock) {
+                handshaking = true;
+                transmissions.clear();
+                arrivals.clear();
+            }
             for (var end : List.of(a, b)) {
                 end.keys = null;
                 end.failure = null;
@@ -511,6 +737,9 @@ public final class DtlsSrtpSubject implements TraceSubject {
             }
             var ended = context.await(() -> a.doneNanos >= 0 && b.doneNanos >= 0,
                     HANDSHAKE_TIMEOUT.plusSeconds(10));
+            synchronized (lock) {
+                handshaking = false;
+            }
             long losses = 0;
             for (var link : context.links()) {
                 losses += link.lost();
@@ -532,19 +761,24 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 context.note("handshake " + assoc + " not timed: " + (context.unsettledWaits() - unsettledBefore)
                         + " settles gave up waiting");
             }
-            if (!ended && timed) {
-                violate("dtls.handshake-time", "the handshakes of association " + assoc + " did not end within "
-                        + HANDSHAKE_TIMEOUT.plusSeconds(10).toSeconds() + " virtual seconds, past their own timeout of "
-                        + HANDSHAKE_TIMEOUT.toSeconds() + " s");
-                return;
-            }
+            checkBackoff(assoc, timed);
             if (!ended) {
+                if (timed) {
+                    judge("dtls.handshake-time");
+                    violate("dtls.handshake-time", "the handshakes of association " + assoc + " did not end within "
+                            + HANDSHAKE_TIMEOUT.plusSeconds(10).toSeconds() + " virtual seconds, past their own timeout"
+                            + " of " + HANDSHAKE_TIMEOUT.toSeconds() + " s");
+                } else {
+                    skip("dtls.handshake-time");
+                }
                 return;
             }
             for (var end : List.of(a, b)) {
                 judge("dtls.handshake-honest");
                 if (timed) {
                     judge("dtls.handshake-time");
+                } else {
+                    skip("dtls.handshake-time");
                 }
                 var failure = end.failure;
                 var took = end.doneNanos - started;
@@ -573,6 +807,57 @@ public final class DtlsSrtpSubject implements TraceSubject {
             }
             if (a.keys != null && b.keys != null) {
                 checkAgreement();
+                checkDerivation(assoc);
+                captureTraffic(assoc);
+                if (a.dtls.negotiatedVersion().orElse(null) == DtlsVersion.DTLS_1_2 && bothReady(a)) {
+                    keyUpdate((assoc & 1) == 0 ? a : b, 1);
+                }
+            }
+        }
+
+        /// Judges the retransmission timer of the handshake that just ended: each transmission of a plaintext
+        /// handshake message after the previous one with no datagram arriving at its sender in between is an expiry of
+        /// the timer, which waits at least 400 ms and twice as long at each expiry in a row, up to 60 s (RFC 6347 section
+        /// 4.2.4.1, RFC 9147 section 5.8.2). An arrival may make a sender repeat its flight at once or reset its timer
+        /// (RFC 6347 section 4.2.4), so it restarts the count; a handshake during which a settle gave up waiting moved
+        /// the clock past work not done yet, so its gaps are skipped verdicts.
+        private void checkBackoff(int assoc, boolean timed) {
+            var found = new ArrayList<String>();
+            synchronized (lock) {
+                for (var entry : transmissions.entrySet()) {
+                    var chain = entry.getKey();
+                    var times = entry.getValue();
+                    var heard = arrivals.getOrDefault(chain.from(), new TreeSet<>());
+                    var expiries = 0;
+                    for (var k = 1; k < times.size(); k++) {
+                        var previous = times.get(k - 1);
+                        var current = times.get(k);
+                        var arrived = heard.ceiling(previous);
+                        if (arrived != null && arrived <= current) {
+                            expiries = 0;
+                            continue;
+                        }
+                        expiries++;
+                        if (!timed) {
+                            skip("dtls.retransmit-backoff");
+                            continue;
+                        }
+                        judge("dtls.retransmit-backoff");
+                        var floor = DtlsSrtpOracles.retransmitFloor(expiries, INITIAL_RETRANSMIT.toNanos(),
+                                MAX_RETRANSMIT.toNanos());
+                        var gap = current - previous;
+                        if (gap + TIMER_SLACK_NANOS < floor) {
+                            found.add(chain.from().name + " sent handshake message " + chain.sequence()
+                                    + " of association " + assoc + " again " + gap / 1_000_000 + " virtual ms after its"
+                                    + " previous transmission with no datagram arriving in between, expiry " + expiries
+                                    + " in a row of a timer that waits at least " + floor / 1_000_000 + " ms (400 ms,"
+                                    + " doubling at each expiry up to 60 s: RFC 6347 4.2.4.1, RFC 9147 5.8.2)");
+                        }
+                    }
+                }
+            }
+            for (var message : found) {
+                violate("dtls.retransmit-backoff", message);
             }
         }
 
@@ -596,17 +881,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
                     break;
                 }
             }
-            return polling && inboundEmpty(transport) && thread.getState() == state;
-        }
-
-        private boolean inboundEmpty(DtlsTransport transport) {
-            try {
-                var field = transport.getClass().getDeclaredField("inbound");
-                field.setAccessible(true);
-                return ((java.util.Collection<?>) field.get(transport)).isEmpty();
-            } catch (ReflectiveOperationException | RuntimeException exception) {
-                return true;
-            }
+            return polling && Internals.inboundEmpty(transport) && thread.getState() == state;
         }
 
         private long maxOneWayNanos() {
@@ -654,6 +929,180 @@ public final class DtlsSrtpSubject implements TraceSubject {
             }
         }
 
+        /// Recomputes, outside Parley, the SRTP keys and an export of the association that just completed its
+        /// handshake, from the randoms and the suite its hellos carried on the wire and the secrets its transports keep,
+        /// and compares them with what each end reports.
+        private void checkDerivation(int assoc) {
+            byte[] clientRandom;
+            byte[] serverRandom;
+            int suite;
+            synchronized (lock) {
+                clientRandom = clientRandoms.get(assoc);
+                serverRandom = serverRandoms.get(assoc);
+                suite = suites.getOrDefault(assoc, -1);
+            }
+            var mac = DtlsSrtpOracles.suiteMac(suite);
+            var lengths = DtlsSrtpOracles.srtpMasterLengths("SRTP_" + profile.name());
+            var version = a.dtls.negotiatedVersion().orElse(null);
+            if (clientRandom == null || serverRandom == null || mac == null || lengths == null || version == null) {
+                skip("dtls.keys-derived");
+                context.note("keys of association " + assoc + " not derived: client random "
+                        + (clientRandom != null) + ", server random " + (serverRandom != null) + ", suite "
+                        + Integer.toHexString(suite) + ", profile " + profile + ", version " + version);
+                return;
+            }
+            var materialLength = 2 * (lengths[0] + lengths[1]);
+            byte[] material;
+            byte[] exported;
+            if (version == DtlsVersion.DTLS_1_2) {
+                var master = Internals.masterSecret(a.dtls);
+                var peerMaster = Internals.masterSecret(b.dtls);
+                if (master == null || peerMaster == null) {
+                    skip("dtls.keys-derived");
+                    context.note("keys of association " + assoc + " not derived: an exporter was wiped");
+                    return;
+                }
+                judge("dtls.keys-agree");
+                if (!Arrays.equals(master, peerMaster)) {
+                    violate("dtls.keys-agree", "the ends of association " + assoc + " hold different DTLS 1.2 master"
+                            + " secrets (RFC 5246 section 8.1)");
+                    return;
+                }
+                material = DtlsSrtpOracles.export12(mac, master, clientRandom, serverRandom, SRTP_EXPORTER_LABEL,
+                        materialLength);
+                exported = DtlsSrtpOracles.export12(mac, master, clientRandom, serverRandom, EXPORTER_LABEL, 32);
+            } else {
+                var srtpSecret = Internals.labelSecret(a.dtls, SRTP_EXPORTER_LABEL);
+                var labelSecret = Internals.labelSecret(a.dtls, EXPORTER_LABEL);
+                var peerSrtpSecret = Internals.labelSecret(b.dtls, SRTP_EXPORTER_LABEL);
+                var peerLabelSecret = Internals.labelSecret(b.dtls, EXPORTER_LABEL);
+                if (srtpSecret == null || labelSecret == null || peerSrtpSecret == null || peerLabelSecret == null) {
+                    skip("dtls.keys-derived");
+                    context.note("keys of association " + assoc + " not derived: an exporter was wiped");
+                    return;
+                }
+                judge("dtls.keys-agree");
+                if (!Arrays.equals(srtpSecret, peerSrtpSecret) || !Arrays.equals(labelSecret, peerLabelSecret)) {
+                    violate("dtls.keys-agree", "the ends of association " + assoc + " hold different DTLS 1.3"
+                            + " exporter secrets (RFC 8446 section 7.5)");
+                    return;
+                }
+                material = DtlsSrtpOracles.export13(mac, srtpSecret, materialLength);
+                exported = DtlsSrtpOracles.export13(mac, labelSecret, 32);
+            }
+            judge("dtls.keys-derived");
+            var expected = DtlsSrtpOracles.srtpKeys(material, lengths[0], lengths[1]);
+            // A is the client: its local keys are the client's write keys
+            if (!Arrays.equals(a.keys.localKey(), expected.clientKey())
+                    || !Arrays.equals(a.keys.localSalt(), expected.clientSalt())
+                    || !Arrays.equals(a.keys.remoteKey(), expected.serverKey())
+                    || !Arrays.equals(a.keys.remoteSalt(), expected.serverSalt())
+                    || !Arrays.equals(b.keys.localKey(), expected.serverKey())
+                    || !Arrays.equals(b.keys.localSalt(), expected.serverSalt())
+                    || !Arrays.equals(b.keys.remoteKey(), expected.clientKey())
+                    || !Arrays.equals(b.keys.remoteSalt(), expected.clientSalt())) {
+                violate("dtls.keys-derived", "the SRTP keys of association " + assoc + " (" + version + ", suite 0x"
+                        + Integer.toHexString(suite) + ", " + profile + ") are not the " + SRTP_EXPORTER_LABEL
+                        + " exporter output split as RFC 5764 section 4.2 orders it, client write key and salt first"
+                        + describeKeys(expected));
+            }
+            try {
+                var fromA = a.dtls.exportKeyingMaterial(EXPORTER_LABEL, null, 32);
+                var fromB = b.dtls.exportKeyingMaterial(EXPORTER_LABEL, null, 32);
+                if (!Arrays.equals(fromA, exported) || !Arrays.equals(fromB, exported)) {
+                    violate("dtls.keys-derived", "association " + assoc + " (" + version + ", suite 0x"
+                            + Integer.toHexString(suite) + ") exports under " + EXPORTER_LABEL + " other material than "
+                            + (version == DtlsVersion.DTLS_1_2 ? "the PRF over the master secret, label and randoms"
+                            + " (RFC 5705 section 4)" : "HKDF-Expand-Label over the label's secret (RFC 8446"
+                            + " section 7.5)"));
+                }
+            } catch (IllegalStateException refused) {
+                context.note("association " + assoc + " refused to export: " + refused.getMessage());
+            }
+        }
+
+        /// {@return which of the eight key and salt comparisons of [#checkDerivation(int)] hold}
+        private String describeKeys(DtlsSrtpOracles.SrtpKeys expected) {
+            return ": A local key " + Arrays.equals(a.keys.localKey(), expected.clientKey()) + ", salt "
+                    + Arrays.equals(a.keys.localSalt(), expected.clientSalt()) + ", remote key "
+                    + Arrays.equals(a.keys.remoteKey(), expected.serverKey()) + ", salt "
+                    + Arrays.equals(a.keys.remoteSalt(), expected.serverSalt()) + "; B local key "
+                    + Arrays.equals(b.keys.localKey(), expected.serverKey()) + ", salt "
+                    + Arrays.equals(b.keys.localSalt(), expected.serverSalt()) + ", remote key "
+                    + Arrays.equals(b.keys.remoteKey(), expected.clientKey()) + ", salt "
+                    + Arrays.equals(b.keys.remoteSalt(), expected.clientSalt());
+        }
+
+        /// Keeps the DTLS 1.3 application traffic secrets the association that just completed its handshake starts
+        /// epoch 3 with, from which the record numbers of every later epoch are read back, and reads those of the
+        /// records sent so far.
+        private void captureTraffic(int assoc) {
+            if (a.dtls.negotiatedVersion().orElse(null) != DtlsVersion.DTLS_1_3) {
+                return;
+            }
+            var secrets = Internals.trafficSecrets(a.dtls);
+            var peerSecrets = Internals.trafficSecrets(b.dtls);
+            int suite;
+            synchronized (lock) {
+                suite = suites.getOrDefault(assoc, -1);
+            }
+            if (secrets == null || peerSecrets == null || DtlsSrtpOracles.keyLength13(suite) < 0) {
+                context.note("record numbers of association " + assoc + " not read: secrets "
+                        + (secrets != null && peerSecrets != null) + ", suite " + Integer.toHexString(suite));
+                return;
+            }
+            if (!Arrays.equals(secrets[0], peerSecrets[0]) || !Arrays.equals(secrets[1], peerSecrets[1])) {
+                violate("dtls.keys-agree", "the ends of association " + assoc + " hold different application traffic"
+                        + " secrets (RFC 8446 section 7.1)");
+                return;
+            }
+            synchronized (lock) {
+                traffic13.put(assoc, new Traffic13(suite, secrets[0], secrets[1]));
+                var waiting = new ArrayList<>(pending13);
+                pending13.clear();
+                for (var record : waiting) {
+                    recordNumber13(record);
+                }
+            }
+        }
+
+        /// {@return the record number of a unified header record, read back with its epoch's record number key, or `-1`
+        /// when its association's secrets are not known yet (the record then waits) or its epoch is the handshake's}:
+        /// also judges that no record number repeats in its epoch; the caller holds [#lock]
+        private long recordNumber13(Unified record) {
+            var traffic = traffic13.get(record.assoc());
+            if (traffic == null) {
+                pending13.add(record);
+                return -1;
+            }
+            if (record.epoch() < 3) {
+                skip("dtls.record-number-once");
+                return -1;
+            }
+            var sender = record.from().name + "/" + record.assoc();
+            var key = sender + "/" + record.epoch();
+            var mac = DtlsSrtpOracles.suiteMac(traffic.suite());
+            var snKey = snKeys.computeIfAbsent(key, _ -> {
+                var secret = record.from() == a ? traffic.client() : traffic.server();
+                for (var epoch = 3; epoch < record.epoch(); epoch++) {
+                    secret = DtlsSrtpOracles.nextTrafficSecret(mac, secret);
+                }
+                return DtlsSrtpOracles.snKey(mac, secret, DtlsSrtpOracles.keyLength13(traffic.suite()));
+            });
+            var mask = DtlsSrtpOracles.snMask(traffic.suite(), snKey, record.sample());
+            var low = record.bits() == 16 ? record.masked() ^ ((mask[0] & 0xFF) << 8 | mask[1] & 0xFF)
+                    : record.masked() ^ (mask[0] & 0xFF);
+            var number = DtlsSrtpOracles.recordNumber(low, record.bits(), lastNumbers.getOrDefault(key, -1L) + 1);
+            lastNumbers.merge(key, number, Math::max);
+            judge("dtls.record-number-once");
+            if (!recordNumbers.add(key + "/" + number)) {
+                violate("dtls.record-number-once", record.from().name + " sent two records of epoch "
+                        + record.epoch() + " under record number " + number + " (RFC 9147 sections 4 and 4.2.3,"
+                        + " RFC 8446 section 5.3: the number is the record's nonce)");
+            }
+            return number;
+        }
+
         @Override
         public void apply(int operation, int argument) throws Exception {
             raise();
@@ -678,8 +1127,8 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 case "restart" -> restart();
                 case "churn-a" -> churn(a, argument);
                 case "churn-b" -> churn(b, argument);
-                case "close-a" -> close(a);
-                case "close-b" -> close(b);
+                case "close-a" -> closeAnswered(a);
+                case "close-b" -> closeAnswered(b);
                 case "clock-jump" -> context.advance(Duration.ofSeconds(argument));
                 case "replay-a" -> replay(a, argument);
                 case "replay-b" -> replay(b, argument);
@@ -721,6 +1170,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 context.note("no connected association for data from " + end.name);
                 return;
             }
+            judge("dtls.send");
             var payload = tagged(8 + argument);
             var app = new AppSend(end, end.assoc, payload);
             synchronized (lock) {
@@ -771,6 +1221,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 context.note("no keyed SRTP for RTP from " + end.name);
                 return;
             }
+            judge("srtp.send");
             var slot = end.slots[stream];
             var index = slot.next + jump;
             if (slot.highestSent < 0) {
@@ -895,6 +1346,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 context.note("no keyed SRTP to rekey");
                 return;
             }
+            authClean();
             var keys = a.keys;
             var suite = keys.profile().suite();
             var keyLength = keys.localKey().length;
@@ -910,6 +1362,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
             }
             for (var end : List.of(a, b)) {
                 end.version++;
+                judge("srtp.rekey");
                 try {
                     end.srtp.rekey(end == a ? SrtpKeying.directional(forA, forB) : SrtpKeying.directional(forB, forA),
                             grace);
@@ -995,6 +1448,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 context.note("no restart: a side is closed or handshaking");
                 return;
             }
+            authClean();
             restarted = true;
             for (var end : List.of(a, b)) {
                 end.version++;
@@ -1029,6 +1483,24 @@ public final class DtlsSrtpSubject implements TraceSubject {
             end.slots[index] = newSlot();
         }
 
+        /// Closes a side and, on a path that impairs nothing with its peer connected in its association, judges that
+        /// the peer answers the `close_notify` and closes within 5 virtual seconds.
+        private void closeAnswered(End end) throws InterruptedException {
+            var peer = end.peer;
+            var clean = !context.scenario().forward().impairs() && !context.scenario().backward().impairs();
+            var judged = clean && !end.closed && bothReady(end);
+            close(end);
+            if (!judged) {
+                return;
+            }
+            judge("dtls.close-answered");
+            var answered = context.await(() -> peer.dtls.state() == DtlsState.CLOSED, Duration.ofSeconds(5));
+            if (!answered) {
+                violate("dtls.close-answered", peer.name + " is " + peer.dtls.state() + " 5 virtual s after "
+                        + end.name + " closed over a path that impairs nothing (RFC 5246 section 7.2.1)");
+            }
+        }
+
         private void close(End end) {
             if (end.closed) {
                 return;
@@ -1057,26 +1529,39 @@ public final class DtlsSrtpSubject implements TraceSubject {
                 var first = bytes.length == 0 ? -1 : bytes[0] & 0xFF;
                 var records = new ArrayList<Record>();
                 if (first >= 20 && first <= 63) {
-                    var headers = DtlsSrtpOracles.headers(bytes);
+                    var spans = DtlsSrtpOracles.spans(bytes);
                     judge("dtls.wire-parses");
-                    if (headers == null) {
+                    if (spans == null) {
                         violate("dtls.wire-parses", from.name + " sent a DTLS datagram of " + bytes.length
                                 + " bytes that is no sequence of whole records (RFC 6347 4.1, RFC 9147 4): "
                                 + java.util.HexFormat.of().formatHex(bytes, 0, Math.min(32, bytes.length)));
                     } else {
                         var sender = from.name + "/" + from.assoc;
-                        for (var header : headers) {
+                        readHandshake(from, bytes);
+                        for (var span : spans) {
+                            var header = span.header();
                             if (header.unified()) {
                                 var epoch = DtlsSrtpOracles.epoch(header.epoch(), epochs13.getOrDefault(sender, 2L));
                                 epochs13.merge(sender, epoch, Math::max);
                                 var number = recordNumbers13.merge(sender + "/" + epoch, 1L, Long::sum) - 1;
+                                if (span.length() >= DtlsSrtpOracles.MASK_SAMPLE) {
+                                    var at = span.start() + 1;
+                                    var masked = span.sequenceBytes() == 2
+                                            ? (bytes[at] & 0xFF) << 8 | bytes[at + 1] & 0xFF : bytes[at] & 0xFF;
+                                    var read = recordNumber13(new Unified(from, from.assoc, epoch,
+                                            8 * span.sequenceBytes(), masked, Arrays.copyOfRange(bytes, span.body(),
+                                            span.body() + DtlsSrtpOracles.MASK_SAMPLE)));
+                                    if (read >= 0) {
+                                        number = read;
+                                    }
+                                }
                                 records.add(new Record(epoch, number));
                             } else {
                                 records.add(new Record(header.epoch(), header.sequence()));
                                 if (header.epoch() > 0) {
                                     judge("dtls.record-number-once");
                                 }
-                                if (header.epoch() > 0 && !recordNumbers12.add(sender + "/" + header.epoch() + "/"
+                                if (header.epoch() > 0 && !recordNumbers.add(sender + "/" + header.epoch() + "/"
                                         + header.sequence())) {
                                     violate("dtls.record-number-once", from.name + " sent two records of epoch "
                                             + header.epoch() + " under sequence number " + header.sequence()
@@ -1118,13 +1603,45 @@ public final class DtlsSrtpSubject implements TraceSubject {
             }
         }
 
+        /// Reads the plaintext handshake fragments of a datagram a side sent: the randoms and the suite of the hellos,
+        /// and, during a handshake, when each message was sent; the caller holds [#lock].
+        private void readHandshake(End from, byte[] bytes) {
+            var now = context.scheduler().nanos();
+            var seen = new HashSet<Integer>();
+            for (var fragment : DtlsSrtpOracles.fragments(bytes)) {
+                if (from == a && fragment.type() == DtlsSrtpOracles.CLIENT_HELLO) {
+                    var random = DtlsSrtpOracles.helloRandom(fragment);
+                    if (random != null) {
+                        clientRandoms.put(from.assoc, random);
+                    }
+                } else if (from == b && fragment.type() == DtlsSrtpOracles.SERVER_HELLO) {
+                    var random = DtlsSrtpOracles.helloRandom(fragment);
+                    var suite = DtlsSrtpOracles.serverHelloSuite(fragment);
+                    if (random != null && suite >= 0 && !Arrays.equals(random, DtlsSrtpOracles.HELLO_RETRY_RANDOM)) {
+                        serverRandoms.put(from.assoc, random);
+                        suites.put(from.assoc, suite);
+                    }
+                }
+                if (handshaking && seen.add(fragment.sequence())) {
+                    var times = transmissions.computeIfAbsent(new Chain(from, fragment.sequence()),
+                            _ -> new ArrayList<>());
+                    if (times.isEmpty() || times.getLast() != now) {
+                        times.add(now);
+                    }
+                }
+            }
+        }
+
         /// Judges, before Parley sees it, what an arriving datagram must become.
         Snapshot beforeArrival(End to, byte[] bytes) {
             synchronized (lock) {
+                if (handshaking) {
+                    arrivals.computeIfAbsent(to, _ -> new TreeSet<>()).add(context.scheduler().nanos());
+                }
                 var wire = wires.get(ByteBuffer.wrap(bytes));
                 var version = to.version;
                 if (wire == null || wire.from == to) {
-                    return new Snapshot(wire, version, false, false, null, "unknown");
+                    return new Snapshot(wire, version, false, null, null, null, "unknown");
                 }
                 wire.arrivals++;
                 var mustApp = false;
@@ -1147,39 +1664,46 @@ public final class DtlsSrtpSubject implements TraceSubject {
                         }
                     }
                 }
-                var mustRtp = false;
+                String mustRtpRule = null;
                 String mustNot = null;
+                String mustNotRule = null;
                 if (wire.rtp != null && (version & 1) == 0) {
                     var packet = wire.rtp;
                     var stream = receiverKey(to, packet.assoc) + "/" + packet.ssrc;
                     if (to.assoc != packet.assoc) {
                         mustNot = "the receiver is in association " + to.assoc + ", the packet of " + packet.assoc;
+                        mustNotRule = "srtp.retired-key";
                     } else if (wire.gen > to.remoteGen) {
                         mustNot = "the packet is under key " + wire.gen + ", the receiver holds " + to.remoteGen;
+                        mustNotRule = "srtp.retired-key";
                     } else if (wire.gen < to.remoteGen && retiredWithoutGrace(to, wire.gen)) {
-                        mustNot = "the receiver replaced key " + wire.gen + " with no grace";
+                        mustNot = "the receiver replaced key " + wire.gen + " with no grace (SrtpTransport.rekey)";
+                        mustNotRule = "srtp.grace";
                     } else if (wire.gen == to.remoteGen - 1
                             && !to.graceStreams.get(to.remoteGen).contains(packet.ssrc)) {
                         mustNot = "the receiver replaced key " + wire.gen + " before it received from the stream, whose"
                                 + " packets then authenticate under the new key only (SrtpTransport.rekey)";
+                        mustNotRule = "srtp.grace";
                     }
-                    if (mustNot != null) {
-                        judge("srtp.retired-key");
+                    if (mustNotRule != null) {
+                        judge(mustNotRule);
                     }
-                    var keyHeld = wire.gen == to.remoteGen || wire.gen == to.remoteGen - 1
+                    var current = wire.gen == to.remoteGen;
+                    var graced = wire.gen == to.remoteGen - 1
                             && to.graceStreams.get(to.remoteGen).contains(packet.ssrc)
                             && to.graces.get(to.remoteGen).compareTo(GRACE_MARGIN) > 0
                             && System.nanoTime() - to.rekeyRealNanos.get(to.remoteGen)
                             < to.graces.get(to.remoteGen).minus(GRACE_MARGIN).toNanos();
-                    if (mustNot == null && keyHeld && !to.closed && to.srtp.isKeyed() && (version & 1) == 0
+                    if (mustNot == null && (current || graced) && !to.closed && to.srtp.isKeyed() && (version & 1) == 0
                             && rtpDeliveries.getOrDefault(stream + "/" + packet.index, 0) == 0) {
                         var highest = highestDelivered.getOrDefault(stream, -1L);
                         var estimate = DtlsSrtpOracles.estimate(highest, (int) (packet.index & 0xFFFF));
                         if (estimate == packet.index
                                 && (packet.index > highest || highest - packet.index < SRTP_WINDOW)) {
-                            judge("srtp.delivered-once-or-lost");
-                            mustRtp = true;
-                            why = "index " + packet.index + ", highest delivered " + highest;
+                            mustRtpRule = current ? "srtp.delivered-once-or-lost" : "srtp.grace";
+                            judge(mustRtpRule);
+                            why = "index " + packet.index + ", highest delivered " + highest
+                                    + (current ? "" : ", under the key the last rekey replaced, in its grace");
                         }
                     }
                 }
@@ -1192,7 +1716,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
                     arrivedEpoch.merge(arrivals, record.epoch(), Math::max);
                     arrivedMax.merge(arrivals + "/" + record.epoch(), record.sequence(), Math::max);
                 }
-                return new Snapshot(wire, version, mustApp, mustRtp, mustNot, why);
+                return new Snapshot(wire, version, mustApp, mustRtpRule, mustNotRule, mustNot, why);
             }
         }
 
@@ -1216,14 +1740,14 @@ public final class DtlsSrtpSubject implements TraceSubject {
                         + " bytes from " + wire.from.name + " and did not deliver it (" + snapshot.why() + "; RFC 6347"
                         + " 4.1.2.6: a window of at least 32; RFC 9147 8: pre-update keys kept)");
             }
-            if (snapshot.mustRtp() && !delivered.contains(wire.rtp)) {
-                violate("srtp.delivered-once-or-lost", to.name + " got an SRTP packet of SSRC " + wire.rtp.ssrc
+            if (snapshot.mustRtpRule() != null && !delivered.contains(wire.rtp)) {
+                violate(snapshot.mustRtpRule(), to.name + " got an SRTP packet of SSRC " + wire.rtp.ssrc
                         + " from " + wire.from.name + " and did not deliver it (" + snapshot.why() + "; RFC 3711 3.3.1"
                         + " and Appendix A, a window of " + SRTP_WINDOW + ")");
             }
-            if (snapshot.mustNotRtp() != null && delivered.contains(wire.rtp)) {
-                violate("srtp.retired-key", to.name + " delivered an SRTP packet of SSRC " + wire.rtp.ssrc + " index "
-                        + wire.rtp.index + " it holds no key for: " + snapshot.mustNotRtp());
+            if (snapshot.mustNotRule() != null && delivered.contains(wire.rtp)) {
+                violate(snapshot.mustNotRule(), to.name + " delivered an SRTP packet of SSRC " + wire.rtp.ssrc
+                        + " index " + wire.rtp.index + " it holds no key for: " + snapshot.mustNotRtp());
             }
         }
 
@@ -1294,29 +1818,11 @@ public final class DtlsSrtpSubject implements TraceSubject {
         public void check() throws Exception {
             context.settle();
             raise();
-            var clean = !context.scenario().forward().impairs() && !context.scenario().backward().impairs();
-            for (var end : List.of(a, b)) {
-                var peer = end.peer;
-                if (end.closed && !peer.closed && clean && peer.keys != null && peer.assoc == end.assoc) {
-                    judge("dtls.close-answered");
-                    var answered = context.await(() -> peer.dtls.state() == DtlsState.CLOSED, Duration.ofSeconds(5));
-                    if (!answered) {
-                        violate("dtls.close-answered", peer.name + " is " + peer.dtls.state() + " 5 virtual s after "
-                                + end.name + " closed over a path that impairs nothing (RFC 5246 section 7.2.1)");
-                    }
-                }
-            }
             checkIndexes();
-            if (clean && !rekeyed && !restarted) {
-                for (var end : List.of(a, b)) {
-                    judge("dtls.auth-clean");
-                    var dtlsFailures = end.dtls.statistics().authenticationFailures();
-                    var srtpFailures = end.srtp.statistics().authenticationFailures();
-                    if (dtlsFailures != 0 || srtpFailures != 0) {
-                        violate("dtls.auth-clean", end.name + " counted " + dtlsFailures + " DTLS and " + srtpFailures
-                                + " SRTP authentication failures on a path that impairs nothing");
-                    }
-                }
+            authClean();
+            raise();
+            if (bothReady(a)) {
+                closeAnswered((a.assoc & 1) == 0 ? a : b);
             }
             raise();
             for (var end : List.of(a, b)) {
@@ -1338,6 +1844,24 @@ public final class DtlsSrtpSubject implements TraceSubject {
                         + "closed");
             }
             raise();
+        }
+
+        /// Judges, on a path that impairs nothing, before the first rekey or restart, that no record and no packet
+        /// failed authentication; later calls judge nothing.
+        private void authClean() {
+            var clean = !context.scenario().forward().impairs() && !context.scenario().backward().impairs();
+            if (!clean || rekeyed || restarted) {
+                return;
+            }
+            for (var end : List.of(a, b)) {
+                judge("dtls.auth-clean");
+                var dtlsFailures = end.dtls.statistics().authenticationFailures();
+                var srtpFailures = end.srtp.statistics().authenticationFailures();
+                if (dtlsFailures != 0 || srtpFailures != 0) {
+                    violate("dtls.auth-clean", end.name + " counted " + dtlsFailures + " DTLS and " + srtpFailures
+                            + " SRTP authentication failures on a path that impairs nothing");
+                }
+            }
         }
 
         private void checkIndexes() {
@@ -1378,6 +1902,7 @@ public final class DtlsSrtpSubject implements TraceSubject {
 
         @Override
         public void close() {
+            count(context.scenario().seed(), runJudged, runSkipped);
             for (var end : List.of(a, b)) {
                 try {
                     if (end.srtp != null) {

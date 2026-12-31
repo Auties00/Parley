@@ -15,9 +15,11 @@ import java.util.concurrent.atomic.AtomicReference;
 ///
 /// The run happens on a thread of its own inside the scenario's [TraceRandom] scope, so every thread the run creates
 /// draws Parley's randomness from the scenario's seed. The caller waits for it at most the budget, in real time: a
-/// run still going then is a `watchdog.hang` failure, or `watchdog.deadlock` when the JVM finds deadlocked threads, as
-/// the hang watchdog of the suite would report it, with a dump of every thread written to `target/trace/dumps`. The
-/// hung thread is interrupted and left behind. Deadlocked threads found after a run that ended are a failure too.
+/// run still going then is a `watchdog.hang` failure, or `watchdog.deadlock` when the JVM finds deadlocked threads
+/// within a second, as the hang watchdog of the suite would report it, with a dump of every thread written to
+/// `target/trace/dumps`; the message names where the deadlocked threads wait, or, for a hang, the threads that wait for
+/// a lock another thread holds, so a known-failure row can name the symptom without the dump. The hung thread is
+/// interrupted and left behind. Deadlocked threads found after a run that ended are a failure too.
 ///
 /// A run is: [TraceSubject#start(TraceContext)], then for each step [TraceSubject.Run#apply(int, int)] and
 /// [TraceContext#advance(Duration)] by the step's advance, then [TraceSubject.Run#check()], then the receivers'
@@ -54,6 +56,8 @@ public final class TraceRunner {
             throws InterruptedException {
         var seeded = TraceRandom.install();
         var before = deadlocked();
+        var waitingBefore = java.util.Arrays.stream(lockWaiters(java.util.Set.of())).boxed()
+                .collect(java.util.stream.Collectors.toSet());
         var context = new AtomicReference<TraceContext>();
         var failure = new AtomicReference<TraceFailure>();
         var thread = Thread.ofPlatform().daemon().name("trace-" + subject.name() + "-" + RUNS.incrementAndGet())
@@ -62,11 +66,19 @@ public final class TraceRunner {
         thread.join(budget);
         if (thread.isAlive()) {
             var deadlocked = newlyDeadlocked(before);
+            // a cycle that closes as the budget ends, under a load that kept its threads busy until then, is found a
+            // moment later: look again for a second before calling the run a hang
+            for (var look = 0; deadlocked == null && look < 10; look++) {
+                Thread.sleep(100);
+                deadlocked = newlyDeadlocked(before);
+            }
+            var waiting = deadlocked == null ? lockWaiters(waitingBefore) : null;
             var dump = dump(subject.name());
             var check = deadlocked == null ? "watchdog.hang" : "watchdog.deadlock";
             failure.compareAndSet(null, new TraceFailure(check, "the run did not end within " + budget.toSeconds()
-                    + " s of real time" + (deadlocked == null ? "" : ", " + deadlocked.length + " threads deadlocked"
-                    + waitSites(deadlocked))
+                    + " s of real time" + (deadlocked != null ? ", " + deadlocked.length + " threads deadlocked"
+                    + waitSites(deadlocked) : waiting.length == 0 ? "" : ", " + waiting.length + " threads waiting"
+                    + " on locks other threads hold" + waitSites(waiting))
                     + "; thread dump " + dump, null));
             thread.interrupt();
             thread.join(Duration.ofSeconds(2));
@@ -133,6 +145,26 @@ public final class TraceRunner {
         } catch (Throwable thrown) {
             failure.compareAndSet(null, TraceFailure.of(thrown));
         }
+    }
+
+    /// {@return the threads that wait in Parley's main code for a lock another thread holds, but those of
+    /// `before`}: in a hang the JVM finds no cycle in, they say where the run is stuck
+    private static long[] lockWaiters(java.util.Set<Long> before) {
+        var ids = new java.util.ArrayList<Long>();
+        for (var info : ManagementFactory.getThreadMXBean().dumpAllThreads(true, true)) {
+            if (info.getLockOwnerId() < 0 || before.contains(info.getThreadId())) {
+                continue;
+            }
+            for (var frame : info.getStackTrace()) {
+                var name = frame.getClassName();
+                if (name.startsWith("com.github.auties00.parley.")
+                        && !name.startsWith("com.github.auties00.parley.harness.")) {
+                    ids.add(info.getThreadId());
+                    break;
+                }
+            }
+        }
+        return ids.stream().mapToLong(Long::longValue).toArray();
     }
 
     /// {@return where deadlocked threads wait: the first frame of Parley's main code in each one's stack, outside
