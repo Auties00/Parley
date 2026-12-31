@@ -306,8 +306,8 @@ def check(arguments):
                                                        skipped, counts[SKIPPED], counts[ABORTED], blocked, rejected,
                                                        totals["tests"]))
     print(line)
-    for name, (tests, failures, errors, skipped_tests) in by_execution.items():
-        print("  execution %s: %d test cases, %d failures, %d errors, %d skipped" % (name, tests, failures, errors,
+    for name, (cases_run, failures, errors, skipped_tests) in by_execution.items():
+        print("  execution %s: %d test cases, %d failures, %d errors, %d skipped" % (name, cases_run, failures, errors,
                                                                                   skipped_tests))
     print("skipped tests (%d):" % len(skips))
     for row in skips:

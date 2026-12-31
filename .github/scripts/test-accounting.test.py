@@ -343,6 +343,19 @@ class CheckTest(unittest.TestCase):
         self.assertIn("4 skipped test(s)", text)
         self.assertIn("| %s$BeforeAllAborts | first() | assumption |" % FIXTURES, text)
 
+    def test_outcomes_after_the_executions_of_the_log(self):
+        # every CI job passes both: the lines per execution must leave the tests to write intact
+        build = self.build()
+        with open(build.log, "w", encoding="utf-8") as file:
+            file.write("[INFO] --- surefire:3.5.2:test (default-test) @ parley ---\n" + CLEAN_LOG)
+        out = os.path.join(self.directory, "outcomes.tsv")
+        code, output = build.check("--executions", "default-test", "--out", out)
+        self.assertEqual(0, code, output)
+        self.assertIn("execution default-test: 11 test cases", output)
+        with open(out, encoding="utf-8") as file:
+            rows = [line for line in file if not line.startswith("#")]
+        self.assertEqual(13, len(rows))
+
 
 def outcome(job, cls, name, fate, reason=""):
     return "\t".join((job, cls, name, fate, "1" if fate in ("passed", "failed") else "-1", reason)) + "\n"
