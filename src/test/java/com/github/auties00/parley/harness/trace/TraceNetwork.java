@@ -28,6 +28,7 @@ public final class TraceNetwork {
     private final TraceLink forward;
     private final TraceLink backward;
     private final List<Consumer<MemoryNetworkStack.Sent>> taps = new CopyOnWriteArrayList<>();
+    private final List<Consumer<MemoryNetworkStack.Sent>> deliveries = new CopyOnWriteArrayList<>();
 
     /// Creates the network of a trace.
     ///
@@ -38,7 +39,10 @@ public final class TraceNetwork {
         this.backward = context.link("net.backward", Side.B, this::awaitRead);
         network.transit((sent, route) -> {
             taps.forEach(tap -> tap.accept(sent));
-            link(sent).transmit(sent.bytes(), _ -> route.run());
+            link(sent).transmit(sent.bytes(), _ -> {
+                deliveries.forEach(delivery -> delivery.accept(sent));
+                route.run();
+            });
         });
     }
 
@@ -77,6 +81,16 @@ public final class TraceNetwork {
     /// @param tap the tap
     public void tap(Consumer<MemoryNetworkStack.Sent> tap) {
         taps.add(tap);
+    }
+
+    /// Hands `delivery` every copy of a datagram the links deliver, on the thread that delivers it and just before the
+    /// receiving endpoint gets it: once per copy, so a duplicated datagram is handed over twice and a lost one never,
+    /// which is the network's own record of what each receiver was given.
+    ///
+    /// @param delivery the observer; it must not block, and it runs on whatever thread the delivery mode names,
+    ///                 possibly one inside a Parley layer's send
+    public void onDelivery(Consumer<MemoryNetworkStack.Sent> delivery) {
+        deliveries.add(delivery);
     }
 
     /// {@return the link that carries datagrams from a side}

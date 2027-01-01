@@ -33,6 +33,15 @@ public final class TraceContext implements AutoCloseable {
     /// The most rounds of one settle: a trace whose tasks keep scheduling tasks for now never settles.
     private static final int MAX_SETTLE_ROUNDS = 100_000;
 
+    /// The most due times one move of the clock may stop at, per virtual second it covers, beyond
+    /// [#MIN_EVENT_BUDGET]: a trace's own traffic (50 ms pacing, a few hundred datagrams a run) stays orders of
+    /// magnitude below, while a timer that keeps rescheduling itself a moment ahead would walk the clock forward in
+    /// real time without end.
+    static final long MAX_EVENTS_PER_SECOND = 5_000;
+
+    /// The due times any move of the clock may stop at, however short.
+    static final long MIN_EVENT_BUDGET = 10_000;
+
     private final Scenario scenario;
     private final DeterministicScheduler scheduler = Scheduler.deterministic();
     private final ParleyRuntime runtime;
@@ -42,6 +51,7 @@ public final class TraceContext implements AutoCloseable {
     private final List<TraceLink> links = new ArrayList<>();
     private final List<TraceDatagramPair> pairs = new ArrayList<>();
     private final List<AutoCloseable> resources = new ArrayList<>();
+    private final List<Runnable> observers = new java.util.concurrent.CopyOnWriteArrayList<>();
     private TraceNetwork network;
     private int unsettled;
 
@@ -108,6 +118,22 @@ public final class TraceContext implements AutoCloseable {
             resources.add(resource);
         }
         return resource;
+    }
+
+    /// Runs `observer` on the trace's thread after every event [#advance(Duration)] and [#await(BooleanSupplier,
+    /// Duration)] move the clock to, once the event settled, so a subject can watch a state that may change and
+    /// change back between two steps.
+    ///
+    /// @param observer what to run
+    public void observe(Runnable observer) {
+        observers.add(observer);
+    }
+
+    /// Runs the observers.
+    private void observed() {
+        for (var observer : observers) {
+            observer.run();
+        }
     }
 
     /// Creates a pair of datagram transports over two links of the scenario, of 1200-byte datagrams.
@@ -202,18 +228,24 @@ public final class TraceContext implements AutoCloseable {
     ///
     /// @param duration how far, zero or more
     /// @throws InterruptedException if a wait is interrupted
+    /// @throws TraceViolation       `trace.runaway` if the move stops at more due times than [#eventBudget(Duration)]
     public void advance(Duration duration) throws InterruptedException {
         var target = scheduler.nanos() + duration.toNanos();
+        var budget = eventBudget(duration);
         settle();
-        while (true) {
+        observed();
+        for (var events = 0L; ; events++) {
             var next = scheduler.nextDueNanos();
             if (next.isEmpty() || next.getAsLong() > target) {
                 scheduler.advanceTo(target);
                 settle();
+                observed();
                 return;
             }
+            requireWithin(events, budget, duration);
             scheduler.advanceTo(next.getAsLong());
             settle();
+            observed();
         }
     }
 
@@ -223,20 +255,44 @@ public final class TraceContext implements AutoCloseable {
     /// @param limit     the most virtual time to wait
     /// @return whether `condition` holds
     /// @throws InterruptedException if a wait is interrupted
+    /// @throws TraceViolation       `trace.runaway` if the wait stops at more due times than
+    ///                              [#eventBudget(Duration)]
     public boolean await(BooleanSupplier condition, Duration limit) throws InterruptedException {
         var target = scheduler.nanos() + limit.toNanos();
+        var budget = eventBudget(limit);
         settle();
-        while (!condition.getAsBoolean()) {
+        observed();
+        for (var events = 0L; !condition.getAsBoolean(); events++) {
             var next = scheduler.nextDueNanos();
             if (next.isEmpty() || next.getAsLong() > target) {
                 scheduler.advanceTo(target);
                 settle();
+                observed();
                 return condition.getAsBoolean();
             }
+            requireWithin(events, budget, limit);
             scheduler.advanceTo(next.getAsLong());
             settle();
+            observed();
         }
         return true;
+    }
+
+    /// {@return the most due times a move of the clock by `duration` may stop at: [#MIN_EVENT_BUDGET] and
+    /// [#MAX_EVENTS_PER_SECOND] for each virtual second}
+    static long eventBudget(Duration duration) {
+        return MIN_EVENT_BUDGET + duration.toNanos() / 1_000_000 * MAX_EVENTS_PER_SECOND / 1_000;
+    }
+
+    /// Fails a move of the clock that has stopped at `events` due times, past its budget: a timer that keeps
+    /// rescheduling itself is a rule failure of the run, reported with its virtual time, and never a run that only
+    /// the watchdog's real-time budget ends.
+    private void requireWithin(long events, long budget, Duration duration) {
+        if (events >= budget) {
+            throw new TraceViolation("trace.runaway", "a move of the clock by " + duration.toMillis() + " ms stopped "
+                    + "at " + events + " due times, more than the " + budget + " its length allows, and is at "
+                    + scheduler.nanos() + " ns: a timer keeps scheduling itself");
+        }
     }
 
     /// {@return the exceptions the receivers of the pairs threw}

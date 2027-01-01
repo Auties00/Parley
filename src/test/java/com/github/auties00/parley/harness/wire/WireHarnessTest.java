@@ -160,6 +160,43 @@ class WireHarnessTest {
     }
 
     @Test
+    @DisplayName("with -x, keeps the same units and gives each field's bytes under @, a non-ASCII label's too")
+    void fieldBytes() throws Exception {
+        var tshark = Tshark.require();
+        var capture = Capture.open(Capture.directory(), "harness-dcep-bytes");
+        var from = new InetSocketAddress("10.0.0.1", 5000);
+        var to = new InetSocketAddress("10.0.0.2", 5000);
+        var label = "\u00fcn\u00efcode";
+        capture.sctp(from, to, 1_000, sctp(
+                data(false, 100, 2, 0, 50, open(0x81, 512, 7, label, "proto")),
+                data(false, 101, 2, 1, 51, "hi".getBytes(StandardCharsets.US_ASCII))));
+        var labelBytes = WireCheck.hex(label.getBytes(StandardCharsets.UTF_8));
+        // the wrong encoding of the same text, which a dissector that reads the label by its bytes tells apart
+        var latin1 = WireCheck.hex(label.getBytes(StandardCharsets.ISO_8859_1));
+        capture.intend(Intent.one("open", "sctp.data", map("@rtcdc.label", labelBytes),
+                map("sctp.data_tsn_raw", "100", "sctp.data_sid", "2", "rtcdc.label_length", "9",
+                        "@rtcdc.protocol", WireCheck.hex("proto".getBytes(StandardCharsets.US_ASCII))),
+                "the packet as built"));
+        capture.intend(Intent.count("not latin-1", "sctp.data", map("@rtcdc.label", latin1), 0, map(),
+                "the packet as built"));
+        capture.intend(Intent.one("text", "sctp.data", map("sctp.data_tsn_raw", "101"),
+                map("@data.data", WireCheck.hex("hi".getBytes(StandardCharsets.US_ASCII)), "@rtcdc.label", "absent"),
+                "the packet as built"));
+        capture.close();
+        var report = WireCheck.check(capture, tshark, List.of(), Map.of(), List.of("-x"));
+        report.assertClean();
+        var plain = WireDecode.units(tshark.dissect(capture.pcap(), List.of()));
+        var raw = WireDecode.units(tshark.dissect(capture.pcap(), List.of("-x")));
+        assertEquals(plain.size(), raw.size(), "-x adds no unit");
+        for (var index = 0; index < plain.size(); index++) {
+            for (var field : plain.get(index).fields().entrySet()) {
+                assertEquals(field.getValue(), raw.get(index).all(field.getKey()), "field " + field.getKey()
+                        + " of " + plain.get(index) + " reads the same with -x");
+            }
+        }
+    }
+
+    @Test
     @DisplayName("reports planted breaks of the DCEP rules, one each")
     void dcepPlanted() throws Exception {
         var tshark = Tshark.require();

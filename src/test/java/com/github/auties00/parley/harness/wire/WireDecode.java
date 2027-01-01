@@ -15,11 +15,19 @@ import java.util.Set;
 /// | `sctp.data` | SCTP DATA chunk, or I-DATA chunk (RFC 8260) | the common header (`sctp.srcport`, ...), the chunk's fields (`sctp.data_tsn_raw`, `sctp.data_sid`, `sctp.data_u_bit`, `sctp.data_payload_proto_id`, ...), and the fields of the payload layer tshark dissected right after the chunk (`rtcdc.*` for DCEP, `data.data` and `data.len` otherwise) |
 /// | `sctp.chunk` | SCTP chunk of any type | the common header and the chunk's fields |
 ///
-/// Every unit also has its frame's `frame.number`, `ip.src` and `ip.dst` (the IPv6 addresses too, under the same
-/// names) and, over UDP, `udp.srcport` and `udp.dstport`. A field that occurs several times in a unit keeps every
+/// Every unit also has its frame's `frame.number`, `frame.time_epoch` (the record's time stamp, in seconds), `ip.src`
+/// and `ip.dst` (the IPv6 addresses too, under the same names) and, over UDP, `udp.srcport` and `udp.dstport`. A field that occurs several times in a unit keeps every
 /// value, in order. tshark writes a payload's layer right after the chunk that carried it, repeating the `sctp`
 /// layer's name for the chunks after it, which is how a payload is tied to its chunk.
+///
+/// A dissection made with tshark's `-x` also carries the bytes of every field: a field's bytes are kept under its
+/// name behind `@`, as Wireshark's display filters name a field's bytes, in colon-separated hexadecimal
+/// (`@rtcdc.label`), which is how a text field whose bytes tshark does not print as they are (a non-ASCII DCEP label)
+/// is compared. The byte dumps of whole layers (`frame_raw`, `sctp_raw`, ...) are not layers and are skipped.
 public final class WireDecode {
+    /// The prefix of the name under which a field's bytes are kept.
+    public static final String BYTES = "@";
+
     /// `PI_WARN`, the severity from which tshark's expert information is a problem.
     static final int EXPERT_WARNING = 0x00600000;
 
@@ -73,7 +81,7 @@ public final class WireDecode {
             var context = new LinkedHashMap<String, List<String>>();
             for (var layer : layers) {
                 switch (layer.getKey()) {
-                    case "frame" -> copy(layer.getValue(), Set.of("frame.number"), context);
+                    case "frame" -> copy(layer.getValue(), Set.of("frame.number", "frame.time_epoch"), context);
                     case "ip" -> copy(layer.getValue(), Set.of("ip.src", "ip.dst"), context);
                     case "ipv6" -> {
                         var v6 = new LinkedHashMap<String, List<String>>();
@@ -91,6 +99,10 @@ public final class WireDecode {
             var lastHasPayload = false;
             for (var layer : layers) {
                 var name = layer.getKey();
+                if (name.endsWith("_raw")) {
+                    // the byte dump of a layer, which -x writes before the layer itself
+                    continue;
+                }
                 if (name.equals("sctp") && layer.getValue() instanceof JsonTree.Members sctp) {
                     for (var member : sctp) {
                         if (member.getValue() instanceof JsonTree.Members chunk && chunk.first("sctp.chunk_type") != null) {
@@ -191,6 +203,12 @@ public final class WireDecode {
                 into.computeIfAbsent(member.getKey(), _ -> new ArrayList<>()).add(value);
             } else if (!(member.getValue() instanceof JsonTree.Members) && member.getValue() instanceof List<?> values
                     && values.stream().allMatch(String.class::isInstance)) {
+                var bytes = fieldBytes(member.getKey(), values);
+                if (bytes.isPresent()) {
+                    into.computeIfAbsent(BYTES + member.getKey().substring(0, member.getKey().length()
+                            - "_raw".length()), _ -> new ArrayList<>()).add(bytes.get());
+                    continue;
+                }
                 for (var value : values) {
                     into.computeIfAbsent(member.getKey(), _ -> new ArrayList<>()).add((String) value);
                 }
@@ -198,6 +216,29 @@ public final class WireDecode {
                 flatten(member.getValue(), into);
             }
         }
+    }
+
+    /// {@return the bytes of a field as `-x` writes them, colon-separated, or empty when the member is no such entry}:
+    /// a member named after the field and `_raw` whose value is the field's bytes in hexadecimal, then its offset,
+    /// length, bit mask and type
+    private static Optional<String> fieldBytes(String name, List<?> values) {
+        if (!name.endsWith("_raw") || values.size() != 5 || !(values.getFirst() instanceof String hex)
+                || !hex.matches("([0-9a-fA-F]{2})*")) {
+            return Optional.empty();
+        }
+        for (var index = 1; index < values.size(); index++) {
+            if (!((String) values.get(index)).matches("-?[0-9]+")) {
+                return Optional.empty();
+            }
+        }
+        var text = new StringBuilder();
+        for (var index = 0; index < hex.length(); index += 2) {
+            if (index > 0) {
+                text.append(':');
+            }
+            text.append(hex, index, index + 2);
+        }
+        return Optional.of(text.toString().toLowerCase(java.util.Locale.ROOT));
     }
 
     /// {@return a unit's key, which its repetitions share: the sender and the STUN transaction id, the sender and the

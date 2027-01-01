@@ -35,6 +35,12 @@ public interface TraceSubject {
     /// {@return the names of the operations a step can run, by code; a trace file names them}
     List<String> operations();
 
+    /// {@return the operations that leave the path alone, which the calm scenarios of a campaign draw their steps
+    /// from: no outage, block or anything else that takes a datagram's way away; every operation by default}
+    default List<String> calmOperations() {
+        return operations();
+    }
+
     /// Builds the components of one run on a trace.
     ///
     /// @param context the trace

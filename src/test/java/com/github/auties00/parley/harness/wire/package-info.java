@@ -12,6 +12,7 @@
 /// | [com.github.auties00.parley.harness.wire.WireCheck] | the judgement of a capture: intents, rules, the dissector's own complaints, and the table of what was compared |
 /// | [com.github.auties00.parley.harness.wire.WireDecode] | the units of a capture: STUN messages, SCTP chunks with their payloads |
 /// | [com.github.auties00.parley.harness.wire.DcepRules] | the data channel rules of RFC 8831 and RFC 8832 on the wire |
+/// | [com.github.auties00.parley.harness.wire.StunRules] | the connectivity check rules of RFC 8445, RFC 7675 and RFC 8489 on the wire: priority, integrity recomputed over the frame's bytes, tie-breaker, consent spacing |
 ///
 /// Only plaintext is tapped: SCTP below DTLS through `SctpTransport.overDatagrams`, STUN on the network. RTP before
 /// SRTP, mDNS, TURN ChannelData over TCP framing and RTCP are units still to add ([com.github.auties00.parley.harness.wire.WireDecode]).

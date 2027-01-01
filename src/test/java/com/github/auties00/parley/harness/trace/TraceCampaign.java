@@ -4,6 +4,7 @@ import com.github.auties00.parley.fuzz.FuzzInputs;
 import com.github.auties00.parley.harness.CaseLedger;
 import org.junit.jupiter.api.DynamicNode;
 import org.junit.jupiter.api.DynamicTest;
+import org.opentest4j.TestAbortedException;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -14,11 +15,17 @@ import java.util.stream.Stream;
 /// campaign seed `parley.fuzz.seed` ([FuzzInputs]), so a build replays the same scenarios and a campaign explores new
 /// ones, and the count multiplied by `parley.fuzz.scale`.
 ///
+/// Every [#CALM_EVERY]th scenario, the first included, is calm ([Scenario#random(java.util.Random, TraceSubject, int,
+/// boolean)]): a fixed share of the campaign where nothing is lost, repeated or cut, whatever the draws.
+///
 /// Each scenario is a test of the check `trace-<subject>`, counted by a [CaseLedger] that fails when the cases do not
 /// add up. A failing scenario is shrunk ([TraceShrinker]) and written as a trace file ([TraceFiles]), whose path, with
 /// the command that replays it, is printed and attached to the failure; the failure's message is the shrunk
 /// failure's check and message, so a known-failure row can name it exactly.
 public final class TraceCampaign {
+    /// One scenario of a campaign in this many is calm.
+    static final int CALM_EVERY = 4;
+
     private TraceCampaign() {
         throw new AssertionError("TraceCampaign cannot be instantiated");
     }
@@ -35,8 +42,9 @@ public final class TraceCampaign {
         var total = FuzzInputs.iterations(count);
         for (var index = 0; index < total; index++) {
             var seed = baseSeed + index;
+            var calm = index % CALM_EVERY == 0;
             tests.add(ledger.test("seed-" + seed, () -> {
-                var scenario = Scenario.random(FuzzInputs.random(seed), subject, maxSteps);
+                var scenario = Scenario.random(FuzzInputs.random(seed), subject, maxSteps, calm);
                 check(subject, scenario, "scenario " + seed + " of campaign " + FuzzInputs.campaignSeed());
             }));
         }
@@ -55,24 +63,54 @@ public final class TraceCampaign {
     public static void check(TraceSubject subject, Scenario scenario, String origin)
             throws InterruptedException, java.io.IOException {
         var result = TraceRunner.run(subject, scenario);
+        requireSeeded(result);
         if (result.passed()) {
+            requireSettled(result);
             return;
         }
         var failure = result.failure().orElseThrow();
+        var watchdog = TraceRunner.isWatchdog(failure);
         var shrunk = TraceShrinker.shrink(subject, scenario, failure, TraceShrinker.DEFAULT_TIME,
                 TraceRunner.DEFAULT_BUDGET);
-        var notes = new ArrayList<>(List.of(origin, "shrunk from " + scenario.steps().size() + " steps in "
+        var notes = new ArrayList<>(List.of(origin, watchdog ? "not shrunk: every run of a hang waits out its whole "
+                + "budget and leaves its thread behind" : "shrunk from " + scenario.steps().size() + " steps in "
                 + shrunk.runs() + " runs" + (shrunk.complete() ? "" : ", stopped by its time")
                 + (shrunk.reproduced() ? "" : "; the failure did not come back when run again, so the scenario is "
                 + "the original")));
-        var replay = TraceRunner.run(subject, shrunk.scenario());
-        var file = TraceFiles.write(subject, shrunk.scenario(), shrunk.failure(), replay.log(), notes);
+        // a hang is not run again for its log: the run that hung wrote one
+        var log = watchdog ? result.log() : TraceRunner.run(subject, shrunk.scenario()).log();
+        var file = TraceFiles.write(subject, shrunk.scenario(), shrunk.failure(), log, notes);
         System.out.println("trace of a failure written to " + file.toAbsolutePath());
         var error = new AssertionError(shrunk.failure().check() + ": " + shrunk.failure().message(),
                 shrunk.failure().cause());
         error.addSuppressed(new Exception("trace written to " + file.toAbsolutePath() + "\n"
                 + shrunk.scenario().toText(subject)));
         throw error;
+    }
+
+    /// Fails a run whose Parley draws did not come from its seed: the [TraceRandom] rewrite is missing, so the run
+    /// tested a scenario no file can replay.
+    ///
+    /// @param result the run
+    /// @throws AssertionError if the run was not seeded
+    static void requireSeeded(TraceResult result) {
+        if (!result.seeded()) {
+            throw new AssertionError("trace.unseeded: Parley's random draws did not come from the trace's seed, so "
+                    + "the run does not replay; the TraceRandom rewrite is not installed (the launcher session "
+                    + "installs it, and needs -Djdk.attach.allowAttachSelf=true)");
+        }
+    }
+
+    /// Aborts a passing run, visibly and with the reason, when a settle gave up waiting for another thread: its
+    /// verdict holds for what ran, but the trace may not replay it.
+    ///
+    /// @param result the run, passed
+    /// @throws TestAbortedException if a settle gave up
+    static void requireSettled(TraceResult result) {
+        if (result.unsettled() > 0) {
+            throw new TestAbortedException("trace not exact: " + result.unsettled() + " settles gave up waiting "
+                    + "for another thread, so the trace may not replay what ran (the log names them)");
+        }
     }
 
     /// {@return the default per-run budget, for the subjects' own tests}

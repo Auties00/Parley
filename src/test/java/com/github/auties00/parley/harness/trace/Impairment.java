@@ -77,9 +77,17 @@ public record Impairment(int lossPermille, int duplicatePermille, int reorderPer
         return new Impairment(values[0], values[1], values[2], values[3], values[4], values[5]);
     }
 
-    /// {@return whether a datagram can be lost, duplicated, held or delayed}
+    /// {@return whether a datagram can be lost, duplicated, held or delayed}: a hold without a chance of reordering, or
+    /// a chance of reordering without a hold, changes nothing
     public boolean impairs() {
-        return !equals(NONE);
+        return lossPermille > 0 || duplicatePermille > 0 || reorderPermille > 0 && holdMillis > 0 || delayMillis > 0
+                || jitterMillis > 0;
+    }
+
+    /// {@return the longest a datagram that is not lost travels, in milliseconds: the delay, the jitter and, when it
+    /// can be held, the hold}
+    public int maxTransitMillis() {
+        return delayMillis + jitterMillis + (reorderPermille > 0 ? holdMillis : 0);
     }
 
     /// {@return the text of a trace file: each field that is not zero, as `name=value`, or `none`}

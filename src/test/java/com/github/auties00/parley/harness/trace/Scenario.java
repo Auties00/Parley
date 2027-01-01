@@ -133,13 +133,34 @@ public record Scenario(long seed, Delivery delivery, Impairment forward, Impairm
     /// @param subject  the subject whose operations the steps name
     /// @param maxSteps the most steps, `1..64`
     public static Scenario random(Random random, TraceSubject subject, int maxSteps) {
+        return random(random, subject, maxSteps, false);
+    }
+
+    /// {@return a random scenario of up to `maxSteps` steps; a calm one impairs neither direction and draws its steps
+    /// from [TraceSubject#calmOperations()] only, so the rules that judge every datagram only where nothing is lost,
+    /// repeated or cut judge all of it}
+    ///
+    /// @param random   the source of the choices
+    /// @param subject  the subject whose operations the steps name
+    /// @param maxSteps the most steps, `1..64`
+    /// @param calm     whether the scenario is calm
+    /// @throws IllegalArgumentException if `calm` is set and the subject has no calm operation
+    public static Scenario random(Random random, TraceSubject subject, int maxSteps, boolean calm) {
         var delivery = Delivery.values()[random.nextInt(Delivery.values().length)];
         var steps = new ArrayList<Step>();
         var count = 1 + random.nextInt(Math.min(MAX_STEPS, maxSteps));
         int[] advances = {0, 10, 50, 200, 1_000, 5_000, 30_000};
+        var calmOperations = subject.calmOperations().stream().mapToInt(subject.operations()::indexOf).toArray();
+        if (calm && calmOperations.length == 0) {
+            throw new IllegalArgumentException(subject.name() + " has no calm operation");
+        }
         for (var i = 0; i < count; i++) {
-            steps.add(new Step(random.nextInt(subject.operations().size()), random.nextInt(256),
-                    advances[random.nextInt(advances.length)]));
+            var operation = calm ? calmOperations[random.nextInt(calmOperations.length)]
+                    : random.nextInt(subject.operations().size());
+            steps.add(new Step(operation, random.nextInt(256), advances[random.nextInt(advances.length)]));
+        }
+        if (calm) {
+            return new Scenario(random.nextLong(), delivery, Impairment.NONE, Impairment.NONE, steps);
         }
         return new Scenario(random.nextLong(), delivery, randomImpairment(random), randomImpairment(random), steps);
     }

@@ -53,7 +53,7 @@ public final class Tshark {
         if (pinned.isEmpty()) {
             unavailable("tools/testdata/oracles.tsv pins no tshark for " + platform);
         }
-        var executable = locate(pinned.get()[5]);
+        var executable = locate(pinned.get()[6]);
         if (executable.isEmpty()) {
             unavailable("tshark " + pinned.get()[2] + " is not installed: set -Dparley.wire.tshark or PARLEY_TSHARK, "
                     + "or put it on the PATH (" + pinned.get()[4] + ")");
@@ -133,8 +133,8 @@ public final class Tshark {
                     continue;
                 }
                 var columns = line.split("\t", -1);
-                if (columns.length != 7) {
-                    throw new IllegalStateException(ORACLES + ": a row has 7 columns: " + line);
+                if (columns.length != 8) {
+                    throw new IllegalStateException(ORACLES + ": a row has 8 columns: " + line);
                 }
                 if (columns[0].equals(platform) && columns[1].equals("tshark")) {
                     return Optional.of(columns);

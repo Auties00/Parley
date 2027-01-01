@@ -215,23 +215,58 @@ public final class MemoryNetworkStack implements NetworkStack {
             return unsettled.get();
         }
 
-        /// Waits until [#unsettled()] is `0`, in real time.
+        /// Waits until every datagram counted by [#unsettled()] was processed, or sits at an endpoint nobody reads
+        /// any more ([#unread()]), in real time.
+        ///
+        /// A datagram at an abandoned endpoint is never read, so waiting for it would only spend the timeout, on
+        /// every settle of a trace; it is left to [#unread()], which names the endpoint.
         ///
         /// @param timeout the longest wait
-        /// @return whether every routed datagram was processed in time
+        /// @return whether every routed datagram was processed or abandoned in time
         /// @throws InterruptedException if the wait is interrupted
         public boolean awaitSettled(Duration timeout) throws InterruptedException {
             var deadline = System.nanoTime() + timeout.toNanos();
-            synchronized (unsettled) {
-                while (unsettled.get() > 0) {
-                    var left = deadline - System.nanoTime();
-                    if (left <= 0) {
-                        return false;
+            // the endpoints are looked at outside the lock of the count, which their close and receive take while they
+            // hold their own; a reader that ends notifies nobody, so the wait looks again every few milliseconds
+            while (unsettled.get() - abandonedCount() > 0) {
+                var left = deadline - System.nanoTime();
+                if (left <= 0) {
+                    return false;
+                }
+                synchronized (unsettled) {
+                    if (unsettled.get() > 0) {
+                        unsettled.wait(Math.max(1, Math.min(5, left / 1_000_000)));
                     }
-                    unsettled.wait(Math.max(1, left / 1_000_000));
                 }
             }
             return true;
+        }
+
+        /// {@return the datagrams waiting at, or held by, endpoints nobody reads any more}
+        private int abandonedCount() {
+            var count = 0;
+            for (var endpoint : endpoints.values()) {
+                count += endpoint.abandoned();
+            }
+            return count;
+        }
+
+        /// {@return the endpoints nobody reads any more that still hold datagrams, each with how many}: an endpoint
+        /// still open whose last reader thread ended, with no thread in its `receive`
+        public Map<InetSocketAddress, Integer> unread() {
+            var unread = new java.util.LinkedHashMap<InetSocketAddress, Integer>();
+            for (var endpoint : endpoints.values()) {
+                var count = endpoint.abandoned();
+                if (count > 0) {
+                    unread.put(endpoint.address, count);
+                }
+            }
+            return unread;
+        }
+
+        /// {@return the addresses of the endpoints bound and not closed, unicast and multicast}
+        public List<InetSocketAddress> openEndpoints() {
+            return List.copyOf(endpoints.keySet());
         }
 
         /// Counts a datagram that reached an inbox.
@@ -501,6 +536,13 @@ public final class MemoryNetworkStack implements NetworkStack {
         /// endpoint.
         private boolean holding;
 
+        /// The threads inside [#receive(ByteBuffer)]; guarded by this endpoint.
+        private int reading;
+
+        /// The thread that called [#receive(ByteBuffer)] last, or `null` before the first call; guarded by this
+        /// endpoint.
+        private Thread lastReader;
+
         /// The multicast group the endpoint joined, or `null`.
         private volatile InetSocketAddress group;
 
@@ -574,14 +616,36 @@ public final class MemoryNetworkStack implements NetworkStack {
             network.travel(() -> network.deliver(sent, null));
         }
 
+        /// {@return the datagrams queued at this endpoint or held by its reader when nobody reads it any more, else
+        /// `0`}: the endpoint is open, no thread is in [#receive(ByteBuffer)], and the thread that called it last ended
+        synchronized int abandoned() {
+            if (closed || reading > 0 || lastReader == null || lastReader.isAlive()) {
+                return 0;
+            }
+            return inbox.size() + (holding ? 1 : 0);
+        }
+
         @Override
         public InetSocketAddress receive(ByteBuffer destination) throws IOException {
             synchronized (this) {
+                reading++;
+                lastReader = Thread.currentThread();
                 if (holding) {
                     holding = false;
                     network.settled(1);
                 }
             }
+            try {
+                return take(destination);
+            } finally {
+                synchronized (this) {
+                    reading--;
+                }
+            }
+        }
+
+        /// Takes the next datagram for [#receive(ByteBuffer)].
+        private InetSocketAddress take(ByteBuffer destination) throws IOException {
             try {
                 while (true) {
                     if (closed) {

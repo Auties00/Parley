@@ -37,6 +37,7 @@ public final class Capture implements AutoCloseable {
     private final Path sidecar;
     private final OutputStream out;
     private final List<Intent> intents = new ArrayList<>();
+    private final List<byte[]> payloads = new ArrayList<>();
     private int frames;
     private boolean closed;
 
@@ -103,7 +104,7 @@ public final class Capture implements AutoCloseable {
         // the checksum is left zero, which RFC 768 lets IPv4 mean "none"; over IPv6 tshark reports it unverified
         udp.putShort((short) from.getPort()).putShort((short) to.getPort()).putShort((short) (8 + payload.length))
                 .putShort((short) 0).put(payload);
-        return record(nanos, ip(from, to, 17, udp.array()));
+        return record(nanos, ip(from, to, 17, udp.array()), payload);
     }
 
     /// Writes a plaintext SCTP packet as the payload of an IP packet of protocol 132.
@@ -116,7 +117,7 @@ public final class Capture implements AutoCloseable {
     /// @throws IOException if the file cannot be written
     public synchronized int sctp(InetSocketAddress from, InetSocketAddress to, long nanos, byte[] packet)
             throws IOException {
-        return record(nanos, ip(from, to, 132, packet));
+        return record(nanos, ip(from, to, 132, packet), packet);
     }
 
     /// {@return a tap that writes every SCTP packet it is handed from `from` to `to`, stamped by `clock`}: a
@@ -171,7 +172,18 @@ public final class Capture implements AutoCloseable {
         return List.copyOf(intents);
     }
 
-    private int record(long nanos, byte[] packet) throws IOException {
+    /// {@return the bytes a frame carries above IP: the UDP datagram's payload, or the SCTP packet, as it was written}
+    ///
+    /// A rule that recomputes a value over the bytes on the wire (a message integrity code) reads them here, beside
+    /// what tshark reads in the same frame.
+    ///
+    /// @param frame the frame number, from 1 as tshark counts
+    /// @throws IndexOutOfBoundsException if no such frame was written
+    public synchronized byte[] payload(int frame) {
+        return payloads.get(frame - 1).clone();
+    }
+
+    private int record(long nanos, byte[] packet, byte[] payload) throws IOException {
         if (closed) {
             throw new IOException("the capture " + name + " is closed");
         }
@@ -181,6 +193,7 @@ public final class Capture implements AutoCloseable {
                 .putInt(packet.length);
         out.write(header.array());
         out.write(packet);
+        payloads.add(payload.clone());
         return ++frames;
     }
 

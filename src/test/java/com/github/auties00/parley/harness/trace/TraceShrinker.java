@@ -7,7 +7,9 @@ import java.time.Duration;
 /// The shrinker tries the candidates of [Scenario#simpler()], plainest first, and moves to the first that still
 /// fails with the same [TraceFailure#check()], until none does or its time is over. Every candidate is lighter by
 /// [Scenario#weight()], so it always ends. A failure that does not come back when its scenario runs again (a run on
-/// threads whose interleaving decided it) is returned as it is.
+/// threads whose interleaving decided it) is returned as it is. A watchdog failure
+/// ([TraceRunner#isWatchdog(TraceFailure)]) is returned as it is without a run: each run of a hang waits out the whole
+/// budget and leaves its thread behind.
 public final class TraceShrinker {
     /// The real time a shrink may take: `parley.trace.shrinkSeconds`, 120 by default.
     public static final Duration DEFAULT_TIME = Duration.ofSeconds(Long.getLong("parley.trace.shrinkSeconds", 120));
@@ -37,6 +39,9 @@ public final class TraceShrinker {
     /// @throws InterruptedException if the shrink is interrupted
     public static Shrunk shrink(TraceSubject subject, Scenario scenario, TraceFailure failure, Duration time,
                                 Duration budget) throws InterruptedException {
+        if (TraceRunner.isWatchdog(failure)) {
+            return new Shrunk(scenario, failure, 0, false, false);
+        }
         var end = System.nanoTime() + time.toNanos();
         var again = TraceRunner.run(subject, scenario, budget).failure();
         if (again.isEmpty() || !again.get().check().equals(failure.check())) {

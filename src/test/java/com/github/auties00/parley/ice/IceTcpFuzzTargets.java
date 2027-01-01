@@ -374,9 +374,30 @@ class IceTcpFuzzTargets {
         return frame.array();
     }
 
+    /// {@return a binding request for `ufrg` of `messageLength` bytes, RFC 4571 framed with `trailing` zero bytes
+    /// after the message in the frame}: `USERNAME` first, then an unknown comprehension-optional attribute (RFC 8489
+    /// section 14: `0x8000` to `0xFFFF`, which a reader ignores) that pads the message to its length
+    ///
+    /// @param messageLength the STUN message's length, a multiple of 4, at least 40
+    /// @param trailing      bytes after the message inside the frame
+    private static byte[] paddedRequest(int messageLength, int trailing) {
+        var username = (UFRAG + ":peer").getBytes(StandardCharsets.UTF_8);
+        var usernameAttribute = 4 + (username.length + 3 & ~3);
+        var padding = messageLength - 20 - usernameAttribute - 4;
+        var message = ByteBuffer.allocate(messageLength).putShort((short) 0x0001).putShort((short) (messageLength - 20))
+                .putInt(0x2112A442).put(new byte[12]).putShort((short) 0x0006).putShort((short) username.length)
+                .put(username).position(20 + usernameAttribute);
+        message.putShort((short) 0xFFF0).putShort((short) padding);
+        var frame = ByteBuffer.allocate(2 + messageLength + trailing).putShort((short) (messageLength + trailing))
+                .put(message.array());
+        return frame.array();
+    }
+
     /// {@return the seeds: framed STUN and RTP streams read whole and one byte at a time, a stream cut inside a frame;
     /// for the mux a binding request for the agent, one for another fragment, an Allocate request carrying the
-    /// agent's fragment, and junk}
+    /// agent's fragment, junk, and first frames around the 2048-byte cap: a request of 2044 bytes and one of 2048,
+    /// which are handed on, and one of 2052 and a 2048-byte request with a byte after it in a frame of 2049, which are
+    /// closed (a STUN message is a multiple of 4 bytes long, so 2044 is the longest one below the cap)}
     static FuzzSeeds seeds() {
         var request = bindingRequest(0x0001, UFRAG + ":peer");
         var rtp = FuzzSeeds.concat(FuzzSeeds.hex("000c"), FuzzSeeds.hex("80600001000000020000000a"));
@@ -396,6 +417,14 @@ class IceTcpFuzzTargets {
                         FuzzSeeds.concat(FuzzSeeds.u8(0), rtp),
                         FuzzSeeds.concat(FuzzSeeds.u8(5), Arrays.copyOf(request, 9)))))
                 .add("tcpMux", "allocate-request-for-the-agent", FuzzSeeds.concat(FuzzSeeds.u8(0),
-                        bindingRequest(0x0003, UFRAG + ":peer")));
+                        bindingRequest(0x0003, UFRAG + ":peer")))
+                .add("tcpMux", "valid-TcpMux-below-the-cap", FuzzSeeds.concat(FuzzSeeds.u8(0),
+                        paddedRequest(MAX_FIRST_MESSAGE - 4, 0)))
+                .add("tcpMux", "valid-TcpMux-at-the-cap", FuzzSeeds.concat(FuzzSeeds.u8(0),
+                        paddedRequest(MAX_FIRST_MESSAGE, 0)))
+                .add("tcpMux", "frame-one-byte-over-the-cap", FuzzSeeds.concat(FuzzSeeds.u8(0),
+                        paddedRequest(MAX_FIRST_MESSAGE, 1)))
+                .add("tcpMux", "request-over-the-cap", FuzzSeeds.concat(FuzzSeeds.u8(0),
+                        paddedRequest(MAX_FIRST_MESSAGE + 4, 0)));
     }
 }

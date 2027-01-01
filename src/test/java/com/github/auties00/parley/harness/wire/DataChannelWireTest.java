@@ -109,13 +109,10 @@ class DataChannelWireTest {
                     var id = opened.id().orElseThrow();
                     ordered.put((long) id, channel.init().ordered());
                     var init = channel.init();
-                    var ascii = StandardCharsets.US_ASCII.newEncoder().canEncode(channel.label());
-                    // tshark 4.2 reads the label as ASCII and writes each byte of a non-ASCII one as U+FFFD (a
-                    // dissector gap), so such an OPEN is selected by its stream, and its UTF-8 length is compared
-                    var where = ascii
-                            ? map("ip.src", host(from), "rtcdc.message_type", "3", "rtcdc.label", channel.label())
-                            : map("ip.src", host(from), "rtcdc.message_type", "3", "sctp.data_sid",
-                            Integer.toString(id));
+                    // tshark 4.2 writes each byte of a non-ASCII label as U+FFFD, so the label is compared by the
+                    // bytes tshark read for the field (-x), which RFC 8832 section 5.1 says are its UTF-8 encoding
+                    var where = map("ip.src", host(from), "rtcdc.message_type", "3",
+                            WireDecode.BYTES + "rtcdc.label", WireCheck.hex(utf8(channel.label())));
                     capture.intend(Intent.one("open " + channel.label(), "sctp.data", where,
                             map("sctp.data_payload_proto_id", "50",
                                     "sctp.data_sid", Integer.toString(id),
@@ -160,8 +157,9 @@ class DataChannelWireTest {
                         map("sctp.data_sid", Integer.toString(negotiatedId), "sctp.data_payload_proto_id", "50"), 0,
                         map(), "RFC 8832 section 6: a channel negotiated out of band opens without DCEP"));
                 capture.close();
+                // -x adds the bytes of every field, which the OPEN's label is compared by
                 var report = WireCheck.check(capture, tshark, DcepRules.rules(host(CLIENT), host(SERVER), ordered),
-                        Map.of(), List.of());
+                        Map.of(), List.of("-x"));
                 System.out.println("wire check of " + capture.pcap() + ": " + report.frames() + " frames, "
                         + report.comparisons() + " comparisons, table " + report.table());
                 assertTrue(report.comparisons() > 0, "nothing was compared");

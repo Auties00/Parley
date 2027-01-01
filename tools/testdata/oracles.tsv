@@ -1,14 +1,21 @@
 # The black-box oracle tools of the tests, pinned per platform. A test reads its tool's row for the platform it runs
 # on and checks the version the tool reports; a tool that is missing, or reports another version, is a visible skip
-# with the reason, and a failure where the run requires its tools (-Dparley.wire.required=true for tshark, which the
-# ubuntu test job of ci.yml sets after installing the row's package).
-# Columns, separated by tabs: platform, package, version, method, source, path, provides
+# with the reason, and a failure where the run requires its tools (-Dparley.wire.required=true for tshark, which every
+# CI job that runs the wire tests sets after .github/scripts/install-oracle.sh installed the row of its platform).
+# Columns, separated by tabs: platform, package, version, method, source, sha256, path, provides
 #   platform  windows, linux or macos, as the JVM's os.name reads
 #   version   what the tool reports (the version field of tshark --version); the method's own package version
 #             in source when it differs
-#   method    apt: install the package version of source with apt-get; installer: installed by hand from
-#             source, the developer machine's own setup
+#   method    apt: install the package version of source with apt-get; installer: download source, check its
+#             sha256 and run it silently (/S); dmg: download source, check its sha256 and copy the application of
+#             the disk image to /Applications; source: download the release tarball source names, check its sha256,
+#             build the command-line tools only and link the program at path (the Linux runners, whose archive
+#             carries another version; CI caches the build by this file's hash)
+#   source    the apt package version, or the URL of the installer, disk image or source tarball
+#   sha256    the SHA-256 of the file source names, as the vendor's signed list publishes it; - for apt, which
+#             checks its packages against the signed archive itself
 #   path      where the tool is looked for after the system property and the PATH, or -
 #   provides  what the tests use it for
-windows	tshark	4.2.5	installer	https://2.na.dl.wireshark.org/win64/Wireshark-4.2.5-x64.exe	C:/Program Files/Wireshark/tshark.exe	wire tap dissectors: STUN, SCTP, DCEP (harness.wire)
-linux	tshark	4.2.2	apt	tshark=4.2.2-1.1build3 (Ubuntu 24.04 noble universe)	/usr/bin/tshark	wire tap dissectors: STUN, SCTP, DCEP (harness.wire)
+windows	tshark	4.2.5	installer	https://2.na.dl.wireshark.org/win64/all-versions/Wireshark-4.2.5-x64.exe	3d921ee584d0984f694f60a771a6581a6f32a9de995a5cd4bca1931185a4e618	C:/Program Files/Wireshark/tshark.exe	wire tap dissectors: STUN, SCTP, DCEP (harness.wire)
+macos	tshark	4.2.5	dmg	https://2.na.dl.wireshark.org/osx/all-versions/Wireshark%204.2.5%20Arm%2064.dmg	72d670ad068ac46c1d16ffb5fc8e6b582136a0eed6fc278b9f36877311e4e4af	/Applications/Wireshark.app/Contents/MacOS/tshark	wire tap dissectors: STUN, SCTP, DCEP (harness.wire)
+linux	tshark	4.2.5	source	https://2.na.dl.wireshark.org/src/all-versions/wireshark-4.2.5.tar.xz	55e793ab87a9a73aac44336235c92cb76c52180c469b362ed3a54f26fbb1261f	/usr/local/bin/tshark	wire tap dissectors: STUN, SCTP, DCEP (harness.wire)

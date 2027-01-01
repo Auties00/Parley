@@ -39,10 +39,9 @@ public final class TraceReplays {
             tests.add(ledger.test("named/" + file.getFileName(), () -> replay(file)));
         }
         if (tests.isEmpty()) {
+            // a rejection alone is no verdict, so the account fails: every subject keeps a saved trace
             ledger.reject("saved traces", "no trace is saved under " + TraceFiles.SAVED + " and none is named by -D"
                     + TraceFiles.REPLAY_PROPERTY);
-            return Stream.of(DynamicTest.dynamicTest("no saved trace", () -> {
-            }));
         }
         tests.add(DynamicTest.dynamicTest("every saved trace ran to a verdict", ledger::verify));
         return tests.stream();
@@ -58,11 +57,13 @@ public final class TraceReplays {
         var subject = TraceSubjects.named(name).orElseThrow(() -> new IllegalArgumentException(file
                 + " names the subject " + name + ", which TraceSubjects does not list"));
         var result = TraceRunner.run(subject, Scenario.parse(text, subject));
+        TraceCampaign.requireSeeded(result);
         System.out.println("replay of " + file + (result.replayable() ? "" : " (not exact: seeded="
                 + result.seeded() + ", unsettled waits=" + result.unsettled() + ")") + ":\n" + result.log());
         if (result.failure().isPresent()) {
             var failure = result.failure().get();
             throw new AssertionError(failure.check() + ": " + failure.message(), failure.cause());
         }
+        TraceCampaign.requireSettled(result);
     }
 }

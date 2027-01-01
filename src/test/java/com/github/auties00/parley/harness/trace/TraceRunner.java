@@ -7,6 +7,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -19,6 +21,10 @@ import java.util.concurrent.atomic.AtomicReference;
 /// the hang watchdog of the suite would report it, with a dump of every thread written to `target/trace/dumps`. The
 /// hung thread is interrupted and left behind. Deadlocked threads found after a run that ended are a failure too.
 ///
+/// Left-behind threads pile up in the test JVM, so they are capped: while [#MAX_LEFT_BEHIND] of them are still alive, a
+/// run does not start and fails at once as `watchdog.left-behind`, naming them. Every scenario then still gets a
+/// verdict its campaign counts, instead of a JVM that runs out of threads or memory before it writes its account.
+///
 /// A run is: [TraceSubject#start(TraceContext)], then for each step [TraceSubject.Run#apply(int, int)] and
 /// [TraceContext#advance(Duration)] by the step's advance, then [TraceSubject.Run#check()], then the receivers'
 /// exceptions ([TraceDatagramPair#receiverFailures()]) as `trace.receiver-threw`; the run and the context are closed
@@ -27,7 +33,14 @@ public final class TraceRunner {
     /// The real time a run may take before it is a hang: `parley.trace.budgetSeconds`, 60 by default.
     public static final Duration DEFAULT_BUDGET = Duration.ofSeconds(Long.getLong("parley.trace.budgetSeconds", 60));
 
+    /// The most run threads a hang may leave alive before no run starts: `parley.trace.maxLeftBehind`, 10 by default,
+    /// a fifth of a campaign's 50 scenarios.
+    static final int MAX_LEFT_BEHIND = Integer.getInteger("parley.trace.maxLeftBehind", 10);
+
     private static final AtomicInteger RUNS = new AtomicInteger();
+
+    /// The run threads hangs left behind, alive or not; guarded by itself.
+    private static final List<Thread> LEFT_BEHIND = new ArrayList<>();
 
     private TraceRunner() {
         throw new AssertionError("TraceRunner cannot be instantiated");
@@ -53,6 +66,13 @@ public final class TraceRunner {
     public static TraceResult run(TraceSubject subject, Scenario scenario, Duration budget)
             throws InterruptedException {
         var seeded = TraceRandom.install();
+        var alive = leftBehind();
+        if (alive.size() >= MAX_LEFT_BEHIND) {
+            var failure = new TraceFailure("watchdog.left-behind", "not run: " + alive.size() + " runs that hung "
+                    + "earlier are still alive (" + alive + "), the most a JVM keeps (parley.trace.maxLeftBehind)",
+                    null);
+            return new TraceResult(scenario, Optional.of(failure), new TraceLog(() -> 0), seeded, 0, 0);
+        }
         var before = deadlocked();
         var context = new AtomicReference<TraceContext>();
         var failure = new AtomicReference<TraceFailure>();
@@ -69,6 +89,11 @@ public final class TraceRunner {
                     + "; thread dump " + dump, null));
             thread.interrupt();
             thread.join(Duration.ofSeconds(2));
+            if (thread.isAlive()) {
+                synchronized (LEFT_BEHIND) {
+                    LEFT_BEHIND.add(thread);
+                }
+            }
         } else if (failure.get() == null) {
             var deadlocked = newlyDeadlocked(before);
             if (deadlocked != null) {
@@ -80,6 +105,21 @@ public final class TraceRunner {
         var log = ran == null ? new TraceLog(() -> 0) : ran.log();
         return new TraceResult(scenario, Optional.ofNullable(failure.get()), log, seeded,
                 ran == null ? 0 : ran.unsettledWaits(), ran == null ? 0 : ran.scheduler().nanos());
+    }
+
+    /// {@return the names of the run threads hangs left behind that are still alive}; the ended ones are forgotten
+    static List<String> leftBehind() {
+        synchronized (LEFT_BEHIND) {
+            LEFT_BEHIND.removeIf(thread -> !thread.isAlive());
+            return LEFT_BEHIND.stream().map(Thread::getName).toList();
+        }
+    }
+
+    /// {@return whether a failure is the watchdog's: a run that hung or deadlocked, or one not started because of them}
+    ///
+    /// @param failure the failure
+    public static boolean isWatchdog(TraceFailure failure) {
+        return failure.check().startsWith("watchdog.");
     }
 
     /// {@return the ids of the threads deadlocked now}

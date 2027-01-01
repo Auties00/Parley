@@ -47,7 +47,12 @@ class TraceHarnessTest {
 
         @Override
         public List<String> operations() {
-            return List.of("send", "wait", "hang");
+            return List.of("send", "wait", "hang", "spin");
+        }
+
+        @Override
+        public List<String> calmOperations() {
+            return List.of("send", "wait");
         }
 
         @Override
@@ -78,9 +83,23 @@ class TraceHarnessTest {
                         }
                         case 2 -> {
                             var latch = hang;
-                            if (latch != null) {
-                                latch.await();
+                            // an interrupt does not end the hang, as it would not end a thread stuck in a loop
+                            while (latch != null) {
+                                try {
+                                    latch.await();
+                                    break;
+                                } catch (InterruptedException ignored) {
+                                    // the watchdog's interrupt, which this hang outlives
+                                }
                             }
+                        }
+                        case 3 -> {
+                            // a timer that keeps rescheduling itself a microsecond ahead, as a broken retransmission
+                            // or consent timer would
+                            var scheduler = context.scheduler();
+                            var spin = new Runnable[1];
+                            spin[0] = () -> scheduler.schedule(1_000, spin[0]);
+                            scheduler.schedule(1_000, spin[0]);
                         }
                         default -> {
                         }
@@ -144,6 +163,29 @@ class TraceHarnessTest {
             }
             var empty = Scenario.decode(new byte[0], subject);
             assertEquals(new Scenario(0, Delivery.SCHEDULED, Impairment.NONE, Impairment.NONE, List.of()), empty);
+        }
+
+        @Test
+        @DisplayName("a calm scenario impairs neither direction and runs only calm operations")
+        void calm() {
+            var subject = new Toy();
+            var random = new Random(17);
+            var calm = List.of(subject.operations().indexOf("send"), subject.operations().indexOf("wait"));
+            for (var i = 0; i < 200; i++) {
+                var scenario = Scenario.random(random, subject, 64, true);
+                assertEquals(Impairment.NONE, scenario.forward());
+                assertEquals(Impairment.NONE, scenario.backward());
+                for (var step : scenario.steps()) {
+                    assertTrue(calm.contains(step.operation()), () -> "step " + step + " of " + scenario);
+                }
+            }
+            var ice = new IcePairSubject();
+            for (var i = 0; i < 200; i++) {
+                for (var step : Scenario.random(random, ice, 12, true).steps()) {
+                    var name = ice.operations().get(step.operation());
+                    assertFalse(name.startsWith("outage"), () -> "a calm ICE scenario runs " + name);
+                }
+            }
         }
 
         @Test
@@ -355,6 +397,62 @@ class TraceHarnessTest {
             } finally {
                 toy.hang.countDown();
             }
+        }
+
+        @Test
+        @DisplayName("a timer that keeps rescheduling itself fails as a runaway in virtual time, not as a hang")
+        void runaway() throws Exception {
+            var toy = new Toy();
+            var scenario = new Scenario(15, Delivery.SCHEDULED, Impairment.NONE, Impairment.NONE,
+                    List.of(new Scenario.Step(3, 0, 60_000)));
+            var started = System.nanoTime();
+            var result = TraceRunner.run(toy, scenario, Duration.ofSeconds(60));
+            var failure = result.failure().orElseThrow();
+            assertEquals("trace.runaway", failure.check(), failure::toString);
+            // the budget of a 60 s move is 310,000 due times, a microsecond apart: 0.31 s of virtual time after the
+            // step began, far from the 60 s it asked for
+            assertTrue(result.virtualNanos() < Duration.ofSeconds(10).toNanos(), () -> "stopped at "
+                    + result.virtualNanos() + " ns");
+            assertTrue(System.nanoTime() - started < Duration.ofSeconds(30).toNanos(), "ended well within the budget");
+        }
+
+        @Test
+        @DisplayName("while the most hung runs are alive, a run fails at once as left behind, and runs again after")
+        void leftBehind() throws Exception {
+            awaitNoneLeftBehind();
+            var latch = new CountDownLatch(1);
+            try {
+                var hang = new Scenario(16, Delivery.SCHEDULED, Impairment.NONE, Impairment.NONE,
+                        List.of(new Scenario.Step(2, 0, 0)));
+                for (var i = 0; i < TraceRunner.MAX_LEFT_BEHIND; i++) {
+                    var toy = new Toy();
+                    toy.hang = latch;
+                    assertEquals("watchdog.hang", TraceRunner.run(toy, hang, Duration.ofMillis(300)).failure()
+                            .orElseThrow().check());
+                }
+                assertEquals(TraceRunner.MAX_LEFT_BEHIND, TraceRunner.leftBehind().size());
+                var started = System.nanoTime();
+                var refused = TraceRunner.run(new Toy(), hang, Duration.ofSeconds(60));
+                assertEquals("watchdog.left-behind", refused.failure().orElseThrow().check());
+                assertTrue(System.nanoTime() - started < Duration.ofSeconds(5).toNanos(), "refused without running");
+                var shrunk = TraceShrinker.shrink(new Toy(), hang, refused.failure().orElseThrow(),
+                        Duration.ofSeconds(60), Duration.ofSeconds(60));
+                assertEquals(0, shrunk.runs(), "a watchdog failure is not run again to shrink it");
+            } finally {
+                latch.countDown();
+            }
+            awaitNoneLeftBehind();
+            var clean = TraceRunner.run(new Toy(), scenario(17, Delivery.SCHEDULED, Impairment.NONE, 2, 10));
+            assertTrue(clean.passed(), () -> String.valueOf(clean.failure()));
+        }
+
+        /// Waits until the hung runs of this class's tests, released, have ended.
+        private static void awaitNoneLeftBehind() throws InterruptedException {
+            var deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (!TraceRunner.leftBehind().isEmpty() && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertEquals(List.of(), TraceRunner.leftBehind(), "the released hung runs ended");
         }
 
         @Test

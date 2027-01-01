@@ -1,0 +1,14 @@
+# A clean path on which each agent sends three datagrams, of sizes either side of 64 bytes: every one arrives exactly
+# once, not only the first of each agent.
+trace ice-pair
+seed 0x00000000001ce010
+delivery SCHEDULED
+forward none
+backward none
+step send-a 99 200
+step send-a 10 0
+step send-b 40 200
+step send-a 70 50
+step send-b 80 0
+step send-b 1 200
+step wait 0 1000

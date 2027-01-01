@@ -45,7 +45,8 @@ class TraceFuzzTargets {
         run.output(kind);
     }
 
-    /// {@return the seeds: scenarios over a clean path in each delivery mode, and over a lossy one}
+    /// {@return the seeds: scenarios over a clean path in each delivery mode, over a lossy one, with several sends of
+    /// each agent, and with an outage consent outlasts}
     static FuzzSeeds seeds() {
         var subject = new IcePairSubject();
         var steps = List.of(new Scenario.Step(1, 99, 200), new Scenario.Step(2, 40, 200),
@@ -59,6 +60,18 @@ class TraceFuzzTargets {
         var lossy = new Impairment(100, 20, 100, 40, 20, 10);
         seeds.add("icePair", "lossy.trace", new Scenario(0x1CE9L, Delivery.SCHEDULED, lossy, lossy, steps)
                 .toText(subject).getBytes(StandardCharsets.UTF_8));
+        // several sends of each agent on a clean path, so every send after the first is judged too
+        var several = List.of(new Scenario.Step(1, 99, 200), new Scenario.Step(1, 10, 0),
+                new Scenario.Step(2, 40, 200), new Scenario.Step(1, 70, 50), new Scenario.Step(2, 80, 0),
+                new Scenario.Step(2, 1, 200), new Scenario.Step(0, 0, 1_000));
+        seeds.add("icePair", "valid-IcePair-several-sends", new Scenario(0x1CEAL, Delivery.SCHEDULED,
+                Impairment.NONE, Impairment.NONE, several).encode());
+        // an outage of A's link for 10 s on a clean path, which consent outlasts (RFC 7675: 30 s)
+        var outage = List.of(new Scenario.Step(1, 99, 200), new Scenario.Step(3, 0, 10_000),
+                new Scenario.Step(3, 0, 1_000), new Scenario.Step(1, 50, 200), new Scenario.Step(2, 60, 200),
+                new Scenario.Step(0, 0, 1_000));
+        seeds.add("icePair", "valid-IcePair-outage-recovers", new Scenario(0x1CEBL, Delivery.SCHEDULED,
+                Impairment.NONE, Impairment.NONE, outage).encode());
         return seeds;
     }
 }
