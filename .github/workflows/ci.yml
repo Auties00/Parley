@@ -3,8 +3,9 @@
 # SCTP), once more on the scalar byte kernels on each Linux architecture, the browser interop scenarios against the
 # headless Chrome for Testing and Firefox versions the suite is validated with (Chrome on Linux and Windows), the codec
 # interop tests against the FFmpeg and OpenH264 releases .github/interop-tools.tsv pins, the DTLS and SRTP matrix
-# against OpenSSL, GnuTLS and FFmpeg built from pinned sources and, without gating the change, Safari, the JMH smoke
-# benchmarks, then a release dry run that builds the sources and
+# against OpenSSL, GnuTLS and FFmpeg built from pinned sources and, without gating the change, Safari, the black-box
+# stacks (coturn, pion, aiortc, libdatachannel; tools/stacks), the JMH smoke benchmarks, then a release dry run that
+# builds the sources and
 # javadoc jars, so a comment doclint rejects fails the change. No test is run again after a failure (pom.xml), so a
 # flaky test fails the change; every job that runs tests accounts for them (.github/scripts/test-accounting.py: what
 # was planned, run, skipped and blocked, the reports against the accounting and the Maven log, every skip by name),
@@ -1136,6 +1137,103 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # The black-box stacks (tools/stacks, tagged stacks): Parley's TURN client against coturn over UDP, TCP and TLS, and
+  # ICE, DTLS, SCTP and data channels against pion, aiortc and libdatachannel (usrsctp), plus Parley's bare SCTP and
+  # DCEP against pion/sctp over UDP. tools/stacks/install.sh installs the versions tools/stacks/oracles.tsv pins, each
+  # download checked against its sha256 or commit, builds the drivers and writes the versions to the job summary;
+  # parley.interop.required turns a missing stack, or one of another version, into a failure. The other jobs skip
+  # these tests, by name, and the skips job counts them as run here
+  stacks:
+    name: stacks interop
+    runs-on: ubuntu-24.04
+    # The keepalive case alone holds a TURN allocation for eleven minutes
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+          cache: maven
+
+      # aiortc's interpreter, at the version tools/stacks/oracles.tsv pins and tools/stacks/aiortc/requirements.txt
+      # is resolved for
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.18'
+
+      - name: Restore the stack downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.parley-stacks/downloads
+            ~/.parley-stacks/gopath/pkg/mod
+          key: stacks-${{ runner.os }}-${{ hashFiles('tools/stacks/oracles.tsv', 'tools/stacks/pion/go.sum') }}
+
+      # srtp and sctp at the -SNAPSHOT versions pom.xml pins, which Maven Central does not serve, built from the
+      # commits .github/dependencies.txt names; a release version is left to Maven Central
+      - name: Install the pinned dependencies
+        run: bash .github/scripts/install-dependencies.sh
+
+      - name: Install the stacks
+        run: bash tools/stacks/install.sh ~/.parley-stacks
+
+      - name: Test against the stacks
+        run: mvn -B -ntp test -Dgroups=stacks -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=4200 2>&1 | tee maven-test.log
+
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "stacks" --log maven-test.log --out "target/test-outcomes/stacks.tsv"
+
+      # The surefire reports, the case ledgers and comparison tables of the stacks checks (target/harness), the logs
+      # of every driver and coturn (target/stacks) and the versions the installer found
+      - name: Upload the test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-stacks
+          path: |
+            target/surefire-reports/
+            target/test-accounting/
+            target/harness/
+            target/stacks/
+            maven-test.log
+            ~/.parley-stacks/versions.tsv
+          retention-days: 14
+
+      - name: Upload the test outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-stacks
+          path: target/test-outcomes/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thread-dumps-stacks
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
   # The tests that depend on timers and on the runner's scheduler (every reader of it/RealtimeTimer, and the classes
   # that failed now and then under load) under CPU contention: a JVM that believes it has two processors, twice as
   # many busy loops as the runner has processors, three rounds; a failure in any round fails the change, with the
@@ -1195,7 +1293,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: always()
-    needs: [test, scalar, hang, turn-long, chrome, chrome-matrix, firefox, firefox-matrix, safari, codecs, matrix, contention]
+    needs: [test, scalar, hang, turn-long, chrome, chrome-matrix, firefox, firefox-matrix, safari, codecs, matrix, stacks, contention]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1214,8 +1312,8 @@ jobs:
           shopt -s nullglob
           python3 .github/scripts/test-accounting.py cover --approved .github/test-accounting/approved-skips.tsv \
             --differences src/test/resources/com/github/auties00/parley/it/browser-differences.tsv \
-            --jobs test-ubuntu-latest,test-ubuntu-24.04-arm,test-windows-latest,test-macos-latest,scalar-ubuntu-latest,scalar-ubuntu-24.04-arm,hang-ubuntu-latest,hang-windows-latest,hang-macos-latest,turn-long,chrome-ubuntu-latest,chrome-windows-latest,chrome-matrix-ubuntu-latest,firefox,firefox-matrix,safari,codecs,matrix \
-            outcomes/test-*.tsv outcomes/scalar-*.tsv outcomes/hang-*.tsv outcomes/turn-long*.tsv outcomes/chrome-*.tsv outcomes/firefox*.tsv outcomes/safari*.tsv outcomes/codecs*.tsv outcomes/matrix*.tsv
+            --jobs test-ubuntu-latest,test-ubuntu-24.04-arm,test-windows-latest,test-macos-latest,scalar-ubuntu-latest,scalar-ubuntu-24.04-arm,hang-ubuntu-latest,hang-windows-latest,hang-macos-latest,turn-long,chrome-ubuntu-latest,chrome-windows-latest,chrome-matrix-ubuntu-latest,firefox,firefox-matrix,safari,codecs,matrix,stacks \
+            outcomes/test-*.tsv outcomes/scalar-*.tsv outcomes/hang-*.tsv outcomes/turn-long*.tsv outcomes/chrome-*.tsv outcomes/firefox*.tsv outcomes/safari*.tsv outcomes/codecs*.tsv outcomes/matrix*.tsv outcomes/stacks*.tsv
 
       # Runs whatever the check above found, so a failure there never hides this one
       - name: Fail the tests no contention round ran
