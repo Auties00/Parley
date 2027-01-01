@@ -25,8 +25,10 @@ A rejection of that family is clean and the run goes on. Anything else that esca
   validation, and in a few places by a narrow catch of the bounds check of a byte or bit reader at the statement that
   raises it, so `IndexOutOfBoundsException` and `BufferUnderflowException` are the only internal exceptions a
   rejection may carry;
-- a `DtlsException` with the `internal_error` alert, which is how the DTLS connection reports that its handshake
-  failed internally: peer bytes alone must never cause one (RFC 5246 section 7.2.2);
+- a `DtlsException` with an `internal_error` alert this side raised, which is how the DTLS connection reports that
+  its handshake failed internally: peer bytes alone must never cause one (RFC 5246 section 7.2.2). An
+  `internal_error` alert the peer sent (`isRemote()`) is the peer's report of its own failure, a clean end of the
+  association;
 - a fact of the output that does not hold (`FuzzRun.require`), each taken from outside Parley: an RFC rule, or a
   reading of the format written in the target independently of Parley (below);
 - an input slower than the target's time budget (`targets.tsv`).

@@ -22,9 +22,11 @@ import java.util.Optional;
 /// are the only internal exceptions a rejection may carry. An [IllegalArgumentException] a JDK method other than those
 /// throws (a negative `ArrayList` capacity, a `subList` range, a `ByteBuffer.position` past the limit) is a misuse of
 /// the JDK on peer bytes and not clean ([#jdkMisuse(Throwable)]), wherever a parser turns it into a rejection. A
-/// [DtlsException] with the `internal_error` alert is not clean either: it is how the DTLS connection reports that its
-/// handshake failed internally, and peer bytes alone must never cause one (RFC 5246 section 7.2.2: an internal error
-/// is one unrelated to the peer or the correctness of the protocol).
+/// [DtlsException] with the `internal_error` alert this side raised is not clean either: it is how the DTLS connection
+/// reports that its handshake failed internally, and peer bytes alone must never cause one (RFC 5246 section 7.2.2: an
+/// internal error is one unrelated to the peer or the correctness of the protocol). An `internal_error` alert the
+/// peer sent ([DtlsException#isRemote()]) is the peer's report of its own failure, which any peer may send and which
+/// ends the association like any other fatal alert (RFC 5246 section 7.2), so it is a clean rejection.
 ///
 /// Known gap: four parsers catch [IndexOutOfBoundsException] around a whole parse rather than at the bounds check of
 /// their reader, so an out-of-bounds bug inside them is a clean rejection here: `MdnsMessage.decode`,
@@ -88,7 +90,8 @@ public final class Fuzz {
     /// @param exception the exception the step threw
     /// @throws AssertionError if the rejection is not clean
     public static void check(String step, Exception exception) {
-        if (exception instanceof DtlsException dtls && dtls.alert().filter(DtlsAlert.INTERNAL_ERROR::equals).isPresent()) {
+        if (exception instanceof DtlsException dtls && !dtls.isRemote()
+                && dtls.alert().filter(DtlsAlert.INTERNAL_ERROR::equals).isPresent()) {
             throw new AssertionError(step + " failed internally on peer bytes: " + exception, exception);
         }
         var depth = 0;

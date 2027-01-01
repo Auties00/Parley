@@ -210,8 +210,9 @@ class DtlsFuzzTargets {
     /// byte chooses (bit 0: DTLS 1.3, bit 1: the server receives): each packet of the input is a record of the kind
     /// its first byte names ([DtlsFuzzConnection.Kind]: an alert, a post-handshake message, application data, an
     /// `ACK`, a `ChangeCipherSpec`) holding the rest as its plaintext, sealed under the peer's real write keys, or
-    /// a raw datagram. Nothing the receive path throws may escape it, and an association it ends must end with an
-    /// alert other than `internal_error` (RFC 5246 section 7.2.2: no peer bytes cause one).
+    /// a raw datagram. Nothing the receive path throws may escape it, and an association it ends must not end with an
+    /// `internal_error` alert of its own (RFC 5246 section 7.2.2: no peer bytes cause one); one the peer sends ends it
+    /// like any fatal alert.
     @FuzzTest
     void established(byte[] data) throws Exception {
         var run = Fuzz.start();
