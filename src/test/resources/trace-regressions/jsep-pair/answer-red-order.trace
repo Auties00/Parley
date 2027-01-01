@@ -1,0 +1,10 @@
+# fails jsep.answer-formats/audio/red (NEW-jsep-1 of the known failures): the answer to an offer of audio lists RED after the
+# other formats instead of in the offer's order (RFC 9429 section 5.3.1)
+# found by JsepSequenceTraceTest, scenario 367591444 of campaign 0, shrunk from 30 steps to one: an audio
+# transceiver on B, whose offer A answers when the run settles
+trace jsep-pair
+seed 0x595918614b4cd8f0
+delivery SCHEDULED
+forward none
+backward none
+step add-b 0 0

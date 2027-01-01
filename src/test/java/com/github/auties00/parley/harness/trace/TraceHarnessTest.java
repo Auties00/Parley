@@ -137,6 +137,7 @@ class TraceHarnessTest {
         @DisplayName("bytes and text read back as the same scenario for 500 random scenarios")
         void roundTrips() {
             var subject = new Toy();
+            // seed: a fixed sample of the scenario codec's forms; TraceFuzzTargets feeds it any bytes
             var random = new Random(7);
             for (var i = 0; i < 500; i++) {
                 var scenario = Scenario.random(random, subject, 64);
@@ -151,6 +152,7 @@ class TraceHarnessTest {
         @DisplayName("any bytes are a scenario, the missing ones read as zero")
         void anyBytes() {
             var subject = new Toy();
+            // seed: a fixed sample of the scenario codec's forms; TraceFuzzTargets feeds it any bytes
             var random = new Random(11);
             for (var i = 0; i < 2_000; i++) {
                 var data = new byte[random.nextInt(400)];
@@ -192,6 +194,7 @@ class TraceHarnessTest {
         @DisplayName("every simpler candidate is lighter, so shrinking ends")
         void simplerIsLighter() {
             var subject = new Toy();
+            // seed: a fixed sample of the scenario codec's forms; TraceFuzzTargets feeds it any bytes
             var random = new Random(13);
             for (var i = 0; i < 100; i++) {
                 var scenario = Scenario.random(random, subject, 16);

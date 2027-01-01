@@ -1,0 +1,22 @@
+# fails jsep.ice-credentials and jsep.negotiationneeded (NEW-jsep-2 of the known failures): after restartIce(), A
+# answers an offer of B with credentials none of which restartIce() marked for replacement, which W3C says ends the
+# restart ("If none of the ICE credentials in [[LocalIceCredentialsToReplace]] are present in description, then set
+# [[LocalIceCredentialsToReplace]] to an empty set"); A still raises NegotiationNeeded when its answer returns it
+# to stable, and its next offer restarts ICE
+# found by JsepSequenceTraceTest, scenario 367591443 of campaign 0, shrunk, then written with video so that NEW-jsep-1
+# does not fail it too
+trace jsep-pair
+seed 0x7286bd35a75b9b12
+delivery SCHEDULED
+forward none
+backward none
+step add-a 1 0
+step offer-a 0 0
+step deliver-b 0 0
+step deliver-a 0 0
+step restart-a 0 0
+step stop-b 0 0
+step add-b 1 0
+step offer-b 0 0
+step deliver-a 0 0
+step offer-a 0 0

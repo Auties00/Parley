@@ -48,6 +48,22 @@ public interface TraceSubject {
     /// @throws Exception if the components cannot be built; a failure of the run
     Run start(TraceContext context) throws Exception;
 
+    /// {@return a random scenario of this subject for a campaign ([TraceCampaign]): by default
+    /// [Scenario#random(java.util.Random, TraceSubject, int, boolean)], whose steps are uniform over the operations
+    /// (the calm ones, for a calm scenario) and their arguments}
+    ///
+    /// A subject whose rules are about situations that uniform steps reach rarely (a whole exchange, then a change,
+    /// then another exchange) overrides it to draw such sequences more often; the result must still be drawn from
+    /// `random` alone, so that a seed names one scenario, and a calm one must impair neither direction and hold only
+    /// steps of [#calmOperations()].
+    ///
+    /// @param random   the source, the only one the scenario may draw from
+    /// @param maxSteps the most steps
+    /// @param calm     whether the scenario is calm
+    default Scenario randomScenario(java.util.Random random, int maxSteps, boolean calm) {
+        return Scenario.random(random, this, maxSteps, calm);
+    }
+
     /// One run of a subject.
     interface Run extends AutoCloseable {
         /// Runs one operation.
