@@ -61,8 +61,10 @@ import java.util.stream.Stream;
 ///   again every round trip (the initial round trip of the configuration) up to the configured limit, and given up
 ///   once it waited the wait budget (three round trips within the configured bounds), each NACK at the first timer
 ///   run of its millisecond (an insert other than a duplicate, or a poll); none without retransmissions. A complete
-///   frame that cannot be decoded is dropped once it waited the budget and asks for a key frame, at most one per
-///   configured interval, a request held back by the interval leaving once it passed; a frame dropped after a newer
+///   frame that cannot be decoded is dropped once it waited the budget, and not while the frame it references is
+///   complete and held (the Loss section: that frame's release or drop decides it), and a drop asks for a key frame,
+///   at most one per configured interval, a request held back by the interval leaving once it passed; a frame dropped
+///   after a newer
 ///   complete key frame arrived asks for none (the reading `video-keyframe-after-recovery` of `model-differences.tsv`).
 ///   The statistics follow the definitions of [VideoAssemblerStatistics]: packets received (every insert), discarded
 ///   (every copy of a number already inserted, whatever became of the first), recovered (a number first inserted
@@ -872,8 +874,16 @@ class PlayoutModelTest {
                     }
                 }
                 for (var frame = 0; frame < frameNumbers.size(); frame++) {
-                    if (decodable[frame] || expired[frame] || completed[frame] == Long.MIN_VALUE
-                            || tick - completed[frame] <= budget) {
+                    if (decodable[frame] || expired[frame] || completed[frame] == Long.MIN_VALUE) {
+                        continue;
+                    }
+                    // VideoFrameAssembler (Loss): a frame whose reference (the previous picture of a delta frame)
+                    // is complete and held is not dropped while it is, the reference's release or drop deciding
+                    // it; any other complete frame that cannot be decoded is dropped once it waited the budget
+                    var reference = frame % gop == 0 ? -1 : frame - 1;
+                    var heldByReference = reference >= 0 && completed[reference] != Long.MIN_VALUE
+                            && !expired[reference] && !decodable[reference];
+                    if (heldByReference || tick - completed[frame] <= budget) {
                         continue;
                     }
                     expired[frame] = true;
