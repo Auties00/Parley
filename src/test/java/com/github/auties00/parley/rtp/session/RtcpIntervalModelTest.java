@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.SplittableRandom;
+import java.util.random.RandomGenerator;
 import java.util.stream.Stream;
 
 /// The RTCP transmission timing of an RTP session against a model of RFC 3550 section 6.3 and appendix A.7 and of
@@ -24,13 +25,33 @@ import java.util.stream.Stream;
 /// `initial`, `allow_early`, `t_rr_last`, `T_rr`) and applies each rule as the RFC states it: section 6.3.1 and A.7 for
 /// `T` (5% of the session bandwidth, a quarter for senders, `e - 3/2`), 6.3.2 for the start, 6.3.3 for the size
 /// average, 6.3.4 for reverse reconsideration, 6.3.6 for the timer expiry, 6.3.7 for a BYE, RFC 4585 3.5.2 step 6
-/// after an early packet and 3.5.3 for `trr-int`. Two values come from Parley's documented configuration instead of
-/// the RFCs: the minimum interval is [RtcpConfig#minimumInterval()] (the RFCs' `Tmin`), and the lower-layer
-/// overhead counted in a packet size is 28 bytes (UDP over IPv4, RFC 3550 section 6.2's example).
+/// after an early packet and 3.5.3 for `trr-int`. Every compound packet sent enters the size average, the early AVPF
+/// packets too (RFC 3550 section 6.3.3: "each time a compound RTCP packet is sent or received"), and `allow_early`
+/// is set again at every expiry at or after `tn`, whether the regular report then leaves or is held back (RFC 4585
+/// section 3.5.2: "as soon as the newly calculated tn is reached, regardless whether R sends its next Regular RTCP
+/// packet"). The lower-layer overhead counted in a packet size is 28 bytes (UDP over IPv4, RFC 3550 section 6.2's
+/// example).
 ///
-/// Times are compared to the nanosecond, with the one difference listed in `model-differences.tsv`: the scheduler
-/// and the model evaluate the A.7 formula in another order, so a time may differ by its rounding, at most
-/// [#ROUNDING_NANOS] nanoseconds.
+/// Both random sources count their draws, and the count is compared with every time: the RFC draws once per `T` and
+/// once per dithered `T_rr_current_interval`, no more.
+///
+/// Three rules Parley is known to break are recognised by their exact symptom, and the seed goes on past them from
+/// Parley's state ([ModelTrace#diverged(String)]), so the rest of the seed still checks every other rule: the push of
+/// the next report after an early packet (RFC 4585 section 3.5.2 step 6; Parley keeps `tp`, draws a new `T` and
+/// takes `max(tn, tp + 2T)`, or does not push before the first regular report), `allow_early` after a report held
+/// back (Parley sets it only when a regular report leaves; the model takes Parley's refusal), and `pmembers` after a
+/// report held back (RFC 3550 section 6.3.6; Parley keeps the members of the last report or reverse reconsideration,
+/// which the check tracks beside the model to recognise the symptom). The seed still fails, at its end, with the
+/// first of them.
+///
+/// Times are compared to the nanosecond. Where the model is not exact it names a row of `model-differences.tsv`,
+/// which the owner has to approve before a seed relying on it passes: `rtcp-rounding` (the scheduler and the model
+/// evaluate the A.7 formula in another order, so a time may differ by its rounding, at most [#ROUNDING_NANOS]
+/// nanoseconds), `rtcp-unsent-average` (an average corrected for unsent bytes, within a relative 1e-9), and two
+/// readings, counted only where the other reading would have expected another time: `rtcp-initial-order` (the
+/// interval after the first report is drawn with `initial` cleared, the prose of section 6.3.6, where A.7's code
+/// draws it first) and `rtcp-tmin` (the minimum is [RtcpConfig#minimumInterval()], halved before the first report,
+/// where RFC 4585 section 3.4 d) lets AVPF use none after the first packet).
 @Tag("harness")
 @DisplayName("Model check: RTCP transmission interval")
 class RtcpIntervalModelTest {
@@ -75,7 +96,9 @@ class RtcpIntervalModelTest {
                     .compares(name, "reverse reconsideration verdict", "RFC 3550 6.3.4")
                     .compares(name, "average RTCP size", "RFC 3550 6.3.3");
             if (family == Family.AVPF_EARLY) {
-                CHECK.compares(name, "early verdict and tn after it", "RFC 4585 3.5.2 step 6");
+                CHECK.compares(name, "early verdict and tn after it", "RFC 4585 3.5.2 step 6")
+                        .compares(name, "allow_early set at every expiry at or after tn", "RFC 4585 3.5.2")
+                        .compares(name, "average RTCP size over early packets sent", "RFC 3550 6.3.3");
             } else if (family == Family.TRR_INT) {
                 CHECK.compares(name, "trr-int verdict", "RFC 4585 3.5.3");
             } else if (family == Family.RFC3550_TIMER) {
@@ -94,7 +117,12 @@ class RtcpIntervalModelTest {
         private final long seed;
         private final ModelTrace trace;
         private RtcpScheduler scheduler;
+        /// The scheduler's random source, which counts its draws.
+        private Counted parleyRandom;
         private Model model;
+        /// The members a scheduler that keeps `pmembers` through a report held back would compare with: those of the
+        /// last regular report or reverse reconsideration, to recognise that known divergence by its exact symptom.
+        private int stalePmembers = 1;
         private int members = 2;
         private int senders;
         private boolean weSent;
@@ -113,8 +141,9 @@ class RtcpIntervalModelTest {
             var initialSize = random.nextInt(20, 400);
             var start = random.nextLong(0, 1L << 50);
             trace.op("create " + config + " initial size " + initialSize + " at " + start);
-            scheduler = new RtcpScheduler(config, new SplittableRandom(seed), start, initialSize);
-            model = new Model(config, new SplittableRandom(seed), start, initialSize);
+            parleyRandom = new Counted(new SplittableRandom(seed));
+            scheduler = new RtcpScheduler(config, parleyRandom, start, initialSize);
+            model = new Model(config, new Counted(new SplittableRandom(seed)), start, initialSize);
             compareTimes("first report time tn");
             if (family == Family.INITIAL_INTERVAL) {
                 return;
@@ -136,17 +165,14 @@ class RtcpIntervalModelTest {
                 } else if (choice < 60 && tn - now > 2 && family == Family.AVPF_EARLY) {
                     now = random.nextLong(now, tn - 1);
                     trace.op("early at " + now + " members " + members + " senders " + senders + " weSent " + weSent);
-                    trace.same("early allowed at " + now, model.tryEarly(now), scheduler.tryEarly(now, members,
-                            senders, weSent));
-                    compareTimes("tn after early feedback");
+                    early(now);
                 } else if (choice < 64 && family == Family.RFC3550_TIMER) {
                     var byeMembers = random.nextInt(1, 200);
                     var byeSize = random.nextInt(8, 200);
                     trace.op("bye interval members " + byeMembers + " size " + byeSize);
                     var parley = scheduler.byeInterval(byeMembers, byeSize);
                     var expected = model.byeInterval(byeMembers, byeSize);
-                    trace.holds(Math.abs(parley - expected) <= ROUNDING_NANOS, "BYE interval",
-                            () -> "model " + expected + ", Parley " + parley);
+                    rounded("BYE interval", expected, parley);
                 } else {
                     now = Math.max(now, tn);
                     expire(now);
@@ -174,6 +200,60 @@ class RtcpIntervalModelTest {
             return config;
         }
 
+        /// Tries early feedback at `now` (RFC 4585 section 3.5.2) on both.
+        private void early(long now) {
+            var expected = model.earlyAllowed();
+            var armedByRegular = model.armedByRegular;
+            var tnBefore = model.tn;
+            var tpBefore = model.tp;
+            var drawsBefore = parleyRandom.draws;
+            var early = scheduler.tryEarly(now, members, senders, weSent);
+            if (expected && !early && !armedByRegular) {
+                // Known: Parley arms allow_early only when a regular report leaves, not at an expiry that held the
+                // report back; the model takes the refusal
+                trace.diverged("early allowed at " + now + ": model true, Parley false");
+                model.disarm();
+            } else {
+                trace.same("early allowed at " + now, expected, early);
+            }
+            if (!early) {
+                compareTimes("tn after early feedback");
+                return;
+            }
+            model.tryEarly(now);
+            // The early compound packet leaves and enters the average (RFC 3550 section 6.3.3); the average is
+            // compared before the time, so a wrong average shows even where the time differs
+            var size = random.nextInt(20, 400);
+            trace.op("early sent " + size);
+            scheduler.onFeedbackSent(size);
+            model.onReceived(size);
+            compareAverage();
+            var parleyTn = scheduler.nextRegularNanos();
+            var drawn = parleyRandom.draws - drawsBefore;
+            if (model.tn != parleyTn || drawn != 0) {
+                // Known: Parley keeps tp and pushes tn to max(tn, tp + 2T) with a newly drawn T, or leaves tn
+                // before the first regular report; recognised only when Parley's time is exactly that
+                var pushed = drawn == 1 ? model.intervalFor(members, senders, weSent, parleyRandom.last) : -1;
+                var recognised = drawn == 0 && !model.regularSeen && parleyTn == tnBefore
+                        || drawn == 1 && model.regularSeen
+                        && Math.abs(parleyTn - Math.max(tnBefore, tpBefore + 2 * pushed)) <= ROUNDING_NANOS;
+                if (recognised) {
+                    trace.diverged(model.tn != parleyTn ? "tn after early feedback: model " + model.tn + ", Parley "
+                            + parleyTn : "randomization draws of early feedback: model 0, Parley " + drawn);
+                    model.tn = parleyTn;
+                    model.tp = tpBefore;
+                    if (drawn == 1) {
+                        // The model takes the draw Parley took, so the two sources stay in step
+                        model.random.nextLong();
+                        model.lastInterval = pushed;
+                    }
+                    compareTimes("tn after early feedback");
+                    return;
+                }
+            }
+            compareTimes("tn after early feedback");
+        }
+
         private void membership(long now) {
             var previous = members;
             var leave = random.nextBoolean() && (family == Family.REVERSE_RECONSIDERATION && !heldSinceSend
@@ -184,8 +264,38 @@ class RtcpIntervalModelTest {
             trace.op("members " + previous + " -> " + members + " senders " + senders + " weSent " + weSent + " at "
                     + now);
             if (members < previous) {
-                trace.same("reverse reconsideration at " + now, model.onMembership(now, members),
-                        scheduler.onMembership(now, members));
+                var tnBefore = model.tn;
+                var tpBefore = model.tp;
+                var pmembersBefore = model.pmembers;
+                var expected = model.onMembership(now, members);
+                var parley = scheduler.onMembership(now, members);
+                var parleyTn = scheduler.nextRegularNanos();
+                if ((expected != parley || Math.abs(model.tn - parleyTn) > ROUNDING_NANOS)
+                        && stalePmembers != pmembersBefore && !model.fixed) {
+                    // Known: Parley keeps pmembers through a report held back; recognised only when its verdict and
+                    // time are exactly those of RFC 3550 section 6.3.4 with the members of the last report or reverse
+                    // reconsideration
+                    var staleVerdict = members < stalePmembers;
+                    var ratio = (double) members / stalePmembers;
+                    var staleTn = staleVerdict ? now + (long) (ratio * (tnBefore - now)) : tnBefore;
+                    var staleTp = staleVerdict ? now - (long) (ratio * (now - tpBefore)) : tpBefore;
+                    if (parley == staleVerdict && parleyTn == staleTn) {
+                        trace.diverged(expected != parley ? "reverse reconsideration at " + now + ": model " + expected
+                                + ", Parley " + parley : "tn after reverse reconsideration: model " + model.tn
+                                + ", Parley " + parleyTn);
+                        model.tn = staleTn;
+                        model.tp = staleTp;
+                        if (parley) {
+                            stalePmembers = members;
+                        }
+                        compareTimes("tn after reverse reconsideration");
+                        return;
+                    }
+                }
+                trace.same("reverse reconsideration at " + now, expected, parley);
+                if (parley) {
+                    stalePmembers = members;
+                }
                 compareTimes("tn after reverse reconsideration");
             }
         }
@@ -205,6 +315,7 @@ class RtcpIntervalModelTest {
             var size = random.nextInt(40, 1200);
             scheduler.onRegular(now, size, allowed, members, senders, weSent);
             model.onRegular(now, size, allowed, members, senders, weSent);
+            stalePmembers = Math.max(members, 1);
             trace.op((allowed ? "regular sent " : "regular suppressed ") + size);
             compareTimes("tn after a regular report");
             compareAverage();
@@ -219,27 +330,46 @@ class RtcpIntervalModelTest {
                 trace.op("received " + received + " then unsent " + unsent + " of the report");
                 scheduler.onRegularUnsent(scheduler.regularMark(), unsent);
                 model.onRegularUnsent(unsent);
-                var expected = model.average();
-                var parley = scheduler.averageSize();
-                trace.holds(Math.abs(expected - parley) <= 1e-9 * Math.abs(expected), "average after unsent bytes",
-                        () -> "model " + expected + ", Parley " + parley);
+                averaged("average after unsent bytes", model.average(), scheduler.averageSize());
+            }
+            for (var reading : model.takeReadings()) {
+                trace.differs(reading);
             }
         }
 
         private void compareTimes(String property) {
-            var expected = model.tn;
-            var parley = scheduler.nextRegularNanos();
+            for (var reading : model.takeReadings()) {
+                trace.differs(reading);
+            }
+            rounded(property, model.tn, scheduler.nextRegularNanos());
+            trace.same("randomization draws (RFC 3550 A.7, RFC 4585 3.5.3: one per T and per T_rr)",
+                    model.random.draws, parleyRandom.draws);
+        }
+
+        /// Compares two times exactly, or within the rounding of row rtcp-rounding.
+        private void rounded(String property, long expected, long parley) {
+            if (expected == parley) {
+                return;
+            }
             trace.holds(Math.abs(expected - parley) <= ROUNDING_NANOS, property,
                     () -> "model " + expected + ", Parley " + parley);
+            trace.differs("rtcp-rounding");
+        }
+
+        /// Compares two averages exactly, or within the relative 1e-9 of row rtcp-unsent-average.
+        private void averaged(String property, double expected, double parley) {
+            if (expected == parley) {
+                return;
+            }
+            trace.holds(Math.abs(expected - parley) <= 1e-9 * Math.abs(expected), property,
+                    () -> "model " + expected + ", Parley " + parley);
+            trace.differs("rtcp-unsent-average");
         }
 
         private void compareAverage() {
             if (family == Family.UNSENT_BYTES) {
                 // The scheduler corrects its running average, the model recomputes it: equal but for rounding
-                var expected = model.average();
-                var parley = scheduler.averageSize();
-                trace.holds(Math.abs(expected - parley) <= 1e-9 * Math.abs(expected), "average RTCP size",
-                        () -> "model " + expected + ", Parley " + parley);
+                averaged("average RTCP size", model.average(), scheduler.averageSize());
             } else {
                 trace.same("average RTCP size", model.average(), scheduler.averageSize());
             }
@@ -260,23 +390,30 @@ class RtcpIntervalModelTest {
         private static final double MAX_SECONDS = 86_400;
 
         private final RtcpConfig config;
-        private final SplittableRandom random;
-        private final boolean fixed;
+        final Counted random;
+        final boolean fixed;
         long tn;
-        private long tp;
-        private int pmembers = 1;
+        long tp;
+        int pmembers = 1;
         private boolean initial = true;
         private boolean allowEarly = true;
+        /// Whether `allow_early` was last set by a regular report leaving, rather than by an expiry that held the
+        /// report back; the first report counts as armed.
+        boolean armedByRegular = true;
+        /// Whether a regular report left or was suppressed by `trr-int`.
+        boolean regularSeen;
         private long trrLast = Long.MIN_VALUE;
         /// `T_rr`: the last calculated interval, in nanoseconds.
-        private long lastInterval;
+        long lastInterval;
         /// Every size the average took in, in order, the sent size of each regular report included.
         private final List<Integer> sizes = new ArrayList<>();
         private final int initialSize;
         /// The index in [#sizes] of the last regular report sent.
         private int regularIndex = -1;
+        /// The readings of `model-differences.tsv` that decided a time since the last [#takeReadings()].
+        private final List<String> readings = new ArrayList<>();
 
-        Model(RtcpConfig config, SplittableRandom random, long now, int initialSize) {
+        Model(RtcpConfig config, Counted random, long now, int initialSize) {
             this.config = config;
             this.random = random;
             this.fixed = config.intervalPolicy() instanceof FixedRtcpIntervalPolicy;
@@ -294,19 +431,54 @@ class RtcpIntervalModelTest {
             return average;
         }
 
+        /// {@return the readings that decided a time since the last call, and forgets them}
+        List<String> takeReadings() {
+            var taken = List.copyOf(readings);
+            readings.clear();
+            return taken;
+        }
+
         /// The calculated interval `T` of A.7, in nanoseconds.
         private long interval(int members, int senders, boolean weSent) {
+            return interval(members, senders, weSent, false);
+        }
+
+        /// The calculated interval `T` of A.7, in nanoseconds; `cleared` when `initial` was cleared by the
+        /// transmission it follows, which A.7's code would still see set.
+        private long interval(int members, int senders, boolean weSent, boolean cleared) {
             if (fixed) {
                 return ((FixedRtcpIntervalPolicy) config.intervalPolicy()).interval().toNanos();
             }
-            var t = rfc3550(Math.max(members, 1), senders, weSent, average(), initial);
-            lastInterval = Math.max(1, (long) Math.floor(Math.min(t, MAX_SECONDS) * 1e9));
+            var draw = random.nextDouble();
+            var n = Math.max(members, 1);
+            var t = rfc3550(n, senders, weSent, average(), initial, config.minimumInterval().toNanos() / 1e9, draw);
+            lastInterval = nanos(t);
+            if (cleared && nanos(rfc3550(n, senders, weSent, average(), true,
+                    config.minimumInterval().toNanos() / 1e9, draw)) != lastInterval) {
+                readings.add("rtcp-initial-order");
+            }
+            if (config.avpf() && !initial && nanos(rfc3550(n, senders, weSent, average(), false, 0, draw))
+                    != lastInterval) {
+                readings.add("rtcp-tmin");
+            }
             return lastInterval;
+        }
+
+        private static long nanos(double seconds) {
+            return Math.max(1, (long) Math.floor(Math.min(seconds, MAX_SECONDS) * 1e9));
         }
 
         /// `rtcp_interval()` of RFC 3550 appendix A.7, with the configured minimum for `RTCP_MIN_TIME`.
         private double rfc3550(int members, int senders, boolean weSent, double averageSize, boolean initial) {
-            var rtcpMinTime = config.minimumInterval().toNanos() / 1e9;
+            return rfc3550(members, senders, weSent, averageSize, initial, config.minimumInterval().toNanos() / 1e9,
+                    random.nextDouble());
+        }
+
+        /// `rtcp_interval()` of RFC 3550 appendix A.7 with `minimum` seconds for `RTCP_MIN_TIME` and `draw` for the
+        /// randomization.
+        private double rfc3550(int members, int senders, boolean weSent, double averageSize, boolean initial,
+                               double minimum, double draw) {
+            var rtcpMinTime = minimum;
             if (initial) {
                 rtcpMinTime /= 2;
             }
@@ -325,7 +497,7 @@ class RtcpIntervalModelTest {
             if (t < rtcpMinTime) {
                 t = rtcpMinTime;
             }
-            t = t * (random.nextDouble() + 0.5);
+            t = t * (draw + 0.5);
             return t / COMPENSATION;
         }
 
@@ -336,6 +508,12 @@ class RtcpIntervalModelTest {
         /// RFC 3550 section 6.3.6, the first two steps; the third (`pmembers`) and the transmission are
         /// [#onRegular].
         boolean reconsider(long now, int members, int senders, boolean weSent) {
+            // RFC 4585 section 3.5.2: allow_early is set "as soon as the newly calculated tn is reached, regardless
+            // whether R sends its next Regular RTCP packet"; the timer expires at or after tn
+            if (!allowEarly) {
+                armedByRegular = false;
+            }
+            allowEarly = true;
             if (fixed) {
                 return true;
             }
@@ -367,11 +545,31 @@ class RtcpIntervalModelTest {
                 regularIndex = sizes.size() - 1;
                 trrLast = now;
             }
+            var wasInitial = initial;
             initial = false;
+            regularSeen |= sent;
             tp = now;
-            tn = now + interval(members, senders, weSent);
+            tn = now + interval(members, senders, weSent, wasInitial);
             pmembers = Math.max(members, 1);
             allowEarly = true;
+            armedByRegular = true;
+        }
+
+        /// {@return whether an early packet may leave now (RFC 4585 section 3.5.2 step 4)}
+        boolean earlyAllowed() {
+            return config.avpf() && allowEarly;
+        }
+
+        /// Takes a refused early packet: `allow_early` is cleared as the scheduler holds it.
+        void disarm() {
+            allowEarly = false;
+        }
+
+        /// {@return the interval `T`, in nanoseconds, for the membership given and the raw draw `raw`, drawing
+        /// nothing}
+        long intervalFor(int members, int senders, boolean weSent, long raw) {
+            return nanos(rfc3550(Math.max(members, 1), senders, weSent, average(), initial,
+                    config.minimumInterval().toNanos() / 1e9, Counted.asDouble(raw)));
         }
 
         /// RFC 3550 section 6.3.4.
@@ -392,6 +590,7 @@ class RtcpIntervalModelTest {
                 return false;
             }
             allowEarly = false;
+            armedByRegular = false;
             if (!fixed) {
                 var previous = tn;
                 tn = tp + 2 * lastInterval;
@@ -409,6 +608,31 @@ class RtcpIntervalModelTest {
         /// Takes `unsent` bytes out of the size the last regular report entered the average with.
         void onRegularUnsent(int unsent) {
             sizes.set(regularIndex, sizes.get(regularIndex) - unsent);
+        }
+    }
+
+    /// A random source that counts its draws and keeps the last one; every `nextDouble` is one `nextLong`, as
+    /// [RandomGenerator#nextDouble()] and [SplittableRandom#nextDouble()] define it.
+    private static final class Counted implements RandomGenerator {
+        private final SplittableRandom source;
+        /// The value of the last draw.
+        long last;
+        long draws;
+
+        Counted(SplittableRandom source) {
+            this.source = source;
+        }
+
+        @Override
+        public long nextLong() {
+            draws++;
+            last = source.nextLong();
+            return last;
+        }
+
+        /// {@return `raw` as the double [RandomGenerator#nextDouble()] makes of it}
+        static double asDouble(long raw) {
+            return (raw >>> 11) * 0x1.0p-53;
         }
     }
 }

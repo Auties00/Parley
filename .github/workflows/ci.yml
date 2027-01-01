@@ -72,7 +72,7 @@ jobs:
       # The tests of real-time pacing skip themselves on a host whose short sleeps overshoot (the macOS runners)
       # On Ubuntu the coverage profile also measures the suite with JaCoCo and fails below the pom's floors
       - name: Test
-        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dparley.forkTimeoutSeconds=4200 -Dparley.fuzz.strict=true 2>&1 | tee maven-test.log
+        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dparley.forkTimeoutSeconds=4200 -Dparley.fuzz.strict=true -Dparley.harness.strict=true 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -154,7 +154,7 @@ jobs:
         run: bash .github/scripts/install-dependencies.sh
 
       - name: Test on the scalar kernels
-        run: mvn -B -ntp test -Dparley.vector=false -Dparley.forkTimeoutSeconds=3300 -Dparley.fuzz.strict=true 2>&1 | tee maven-test.log
+        run: mvn -B -ntp test -Dparley.vector=false -Dparley.forkTimeoutSeconds=3300 -Dparley.fuzz.strict=true -Dparley.harness.strict=true 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary

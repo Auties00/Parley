@@ -26,8 +26,26 @@ import java.util.stream.Stream;
 /// known and the 10 ms shortest retry ([NackPolicy]'s documentation), and the recovered-ahead window, which the
 /// tracker documents as at most the policy's list size above the newest media packet. Every operation compares the
 /// return values, the numbers due (cut to their 16 wire bits, oldest first), the key frame and give-up flags, the
-/// missing count and the newest sequence number exactly; the next deadline, documented as a bound that may be early
-/// but never late, is compared as one.
+/// missing count and the newest sequence number exactly. The next deadline is compared as a bound: never later than
+/// the model's, and, right after a `due` with the same round trip left nothing due at that instant, after it (the
+/// earliest time something is due is then in the future, so a deadline at or before it is a wake-up for nothing).
+/// How often the owner wakes is the cost check's to count, not this one's.
+///
+/// In `ahead-and-clear` and `ahead-at-bound` two rules Parley is known to break are recognised by their exact symptom:
+/// a clear forgets the packets recovered ahead, and the packets recovered ahead inside a new gap count toward the list
+/// size. The check runs a second model with both beside the first; when Parley agrees with it on everything one
+/// operation compares and not with the first, the difference is recorded as known ([ModelTrace#diverged(String)])
+/// and the first model takes the second one's state, so the seed goes on and any other difference still fails it.
+/// When Parley agrees with the first, the second takes the first one's state.
+///
+/// The tracker takes unwrapped numbers. Every family but `wire-wrap` feeds it the generator's own unwrapped numbers,
+/// some near multiples of 2^16, so only the 16-bit cut of the numbers it hands out and looks up is on the wire; the
+/// `wire-wrap` family sends 16-bit wire numbers across the wrap through [com.github.auties00.parley.rtp.SequenceUnwrapper],
+/// the receive stream's unwrapper, used as the receive stream uses it (a media packet moves its reference, a recovered
+/// one only reads it, a new source starts a new one), and compares the number it gives with RFC 3550 appendix A.1's
+/// extension of the wire number (the first media packet of a source keeps its 16 bits, every later one is its distance
+/// from it, below it for a packet sent earlier; a packet recovered before the first media packet keeps its own, as
+/// the unwrapper documents for a first value) before the tracker and the model take it.
 @Tag("harness")
 @DisplayName("Model check: NACK tracker")
 class NackTrackerModelTest {
@@ -53,8 +71,12 @@ class NackTrackerModelTest {
         /// Packets recovered ahead of the media stream inside a gap that reaches the list size: they are not missing,
         /// so they do not count toward it.
         AHEAD_AT_BOUND,
-        /// Sequence numbers that cross the 16-bit wrap, sequence restarts and SSRC changes.
+        /// Unwrapped sequence numbers near multiples of 2^16 (the tracker's own numbering), SSRC changes, and sequence
+        /// numbers that restart lower on the same source (the tracker sees older numbers, which open no gap).
         WRAP_AND_RESTART,
+        /// 16-bit wire numbers that cross the wrap, unwrapped by the receive stream's unwrapper, with restarts and SSRC
+        /// changes.
+        WIRE_WRAP,
         /// Small list sizes, so gaps reach the bound and clear the list.
         LIST_BOUND,
         /// Late packets of the stream's reordered start at `MAX_MISORDER - 1`, `MAX_MISORDER` and `MAX_MISORDER + 1`
@@ -74,6 +96,9 @@ class NackTrackerModelTest {
                     .compares(name, "key frame and give-up flags", "NackPolicy doc")
                     .compares(name, "isNacked and requeue", "NackTracker doc")
                     .compares(name, "next deadline never later than the model's", "NackTracker doc");
+            if (family == Family.WIRE_WRAP) {
+                CHECK.compares(name, "unwrapped number of each wire number", "RFC 3550 A.1");
+            }
             tests = Stream.concat(tests, CHECK.family(name, 0x4E41434BL + family.ordinal(),
                     (seed, trace) -> new Run(family, new Random(seed), trace).run()));
         }
@@ -88,6 +113,10 @@ class NackTrackerModelTest {
         private NackPolicy policy;
         private NackTracker tracker;
         private Model model;
+        /// The model with the two known divergences, in the families that recognise them, else `null`.
+        private Model known;
+        /// The comparisons of the operation under way, when [#known] is set: property, model, known model, Parley.
+        private final List<Object[]> pending = new ArrayList<>();
         private long now;
         /// The next number the media stream sends.
         private long next;
@@ -99,6 +128,10 @@ class NackTrackerModelTest {
         private final TreeSet<Long> overtaken = new TreeSet<>();
         /// The numbers handed out by the last `due`, 16 wire bits.
         private List<Integer> lastDue = List.of();
+        /// The receive stream's unwrapper, for the `wire-wrap` family.
+        private com.github.auties00.parley.rtp.SequenceUnwrapper unwrapper;
+        /// The first number of the current source the unwrapper saw, or `Long.MIN_VALUE` before one.
+        private long origin = Long.MIN_VALUE;
 
         Run(Family family, Random random, ModelTrace trace) {
             this.family = family;
@@ -113,15 +146,61 @@ class NackTrackerModelTest {
             for (var step = 0; step < steps; step++) {
                 now += random.nextLong(0, 40_000_000L);
                 operation();
-                trace.same("missing count", model.missingCount(), tracker.missingCount());
-                trace.same("newest sequence", model.highest, tracker.highest());
+                compare("missing count", model.missingCount(), known == null ? null : known.missingCount(),
+                        tracker.missingCount());
+                compare("newest sequence", model.highest, known == null ? null : known.highest, tracker.highest());
+                settle();
             }
+        }
+
+        /// Compares Parley's value with the model's, at once without [#known], else at the operation's
+        /// [#settle()].
+        private void compare(String property, Object expected, Object knownValue, Object parley) {
+            if (known == null) {
+                trace.same(property, expected, parley);
+                return;
+            }
+            pending.add(new Object[]{property, expected, knownValue, parley});
+        }
+
+        /// Judges the comparisons of the operation: Parley agrees with the model, or with the known model on all of
+        /// them, when the model takes its state; otherwise the first difference with the model fails the seed.
+        private void settle() {
+            if (known == null || pending.isEmpty()) {
+                return;
+            }
+            Object[] first = null;
+            var knownAgrees = true;
+            for (var comparison : pending) {
+                if (first == null && !java.util.Objects.equals(comparison[1], comparison[3])) {
+                    first = comparison;
+                }
+                knownAgrees &= java.util.Objects.equals(comparison[2], comparison[3]);
+            }
+            pending.clear();
+            if (first == null) {
+                if (!knownAgrees) {
+                    known = model.copy(true);
+                }
+                return;
+            }
+            var what = first[0] + ": model " + first[1] + ", Parley " + first[3];
+            if (!knownAgrees) {
+                throw trace.mismatch(what);
+            }
+            trace.diverged(what);
+            model = known.copy(false);
+        }
+
+        /// Whether the family recognises the two known divergences.
+        private boolean recognises() {
+            return family == Family.AHEAD_AND_CLEAR || family == Family.AHEAD_AT_BOUND;
         }
 
         /// {@return the policy a family starts with}
         private NackPolicy policy(Family family) {
             return switch (family) {
-                case DEFAULT_POLICY, RECOVERED_AHEAD, AHEAD_AND_CLEAR, WRAP_AND_RESTART -> NackPolicy.DEFAULT;
+                case DEFAULT_POLICY, RECOVERED_AHEAD, AHEAD_AND_CLEAR, WRAP_AND_RESTART, WIRE_WRAP -> NackPolicy.DEFAULT;
                 case AHEAD_AT_BOUND -> randomPolicy(pick(new int[]{8, 16, 63, 64, 100, 1000}));
                 case POLICIES -> randomPolicy(pick(new int[]{1, 2, 7, 64, 100, 1000, 1 + random.nextInt(10_000)}));
                 case LIST_BOUND -> randomPolicy(pick(new int[]{1, 2, 3, 5, 16, 63, 64, 65}));
@@ -145,16 +224,32 @@ class NackTrackerModelTest {
         private void restart() {
             if (tracker == null) {
                 tracker = new NackTracker(policy);
-                model = new Model(policy);
+                model = new Model(policy, false);
+                known = recognises() ? new Model(policy, true) : null;
                 trace.op("create " + policy);
+            } else if (family == Family.WRAP_AND_RESTART && random.nextInt(3) == 0 && delivered >= 0) {
+                // The same source renumbers lower, with no SSRC change: every number it sends is older than the
+                // newest one, so it opens no gap until it passes it
+                next = Math.max(0, delivered - random.nextLong(200, 60_000));
+                trace.op("renumber to " + next);
+                lost.clear();
+                overtaken.clear();
+                lastDue = List.of();
+                return;
             } else {
                 tracker.reset();
                 model.reset();
+                if (known != null) {
+                    known.reset();
+                }
                 trace.op("reset");
             }
-            next = family == Family.WRAP_AND_RESTART
+            next = family == Family.WRAP_AND_RESTART || family == Family.WIRE_WRAP
                     ? 65_536L * random.nextInt(1, 40) - random.nextInt(1, 300)
                     : random.nextLong(0, 1L << 31);
+            // A new source starts a new unwrapper, as the receive stream does for an SSRC change
+            unwrapper = com.github.auties00.parley.rtp.SequenceUnwrapper.forSequenceNumbers();
+            origin = Long.MIN_VALUE;
             delivered = -1;
             lost.clear();
             overtaken.clear();
@@ -200,29 +295,56 @@ class NackTrackerModelTest {
             } else if (choice < 930 && !lastDue.isEmpty()) {
                 var sequence = lastDue.get(random.nextInt(lastDue.size()));
                 trace.op("requeue " + sequence);
-                trace.same("isNacked " + sequence, model.isNacked(sequence), tracker.isNacked(sequence));
+                compare("isNacked " + sequence, model.isNacked(sequence),
+                        known == null ? null : known.isNacked(sequence), tracker.isNacked(sequence));
                 tracker.requeue(sequence);
                 model.requeue(sequence);
+                if (known != null) {
+                    known.requeue(sequence);
+                }
             } else if (choice < 950) {
                 var sequence = random.nextInt(0x10000);
                 trace.op("isNacked " + sequence);
-                trace.same("isNacked " + sequence, model.isNacked(sequence), tracker.isNacked(sequence));
+                compare("isNacked " + sequence, model.isNacked(sequence),
+                        known == null ? null : known.isNacked(sequence), tracker.isNacked(sequence));
             } else if (choice < 965 && family != Family.DEFAULT_POLICY) {
                 var changed = randomPolicy(policy.maxListSize());
                 trace.op("setPolicy " + changed);
                 tracker.setPolicy(changed, now);
                 model.setPolicy(changed, now);
+                if (known != null) {
+                    known.setPolicy(changed, now);
+                }
                 policy = changed;
             } else if (choice < 975) {
                 var to = next - random.nextInt(0, 80);
                 trace.op("clearUpTo " + to);
+                if (family == Family.WIRE_WRAP) {
+                    if (origin == Long.MIN_VALUE) {
+                        return;
+                    }
+                    // The receive stream clears up to the unwrapped number of a key frame's first packet
+                    var parley = unwrapper.peek(to & 0xFFFF);
+                    var expected = extended(to);
+                    trace.same("unwrapped number of " + (to & 0xFFFF), expected, parley);
+                    tracker.clearUpTo(parley);
+                    model.clearUpTo(expected);
+                    return;
+                }
                 tracker.clearUpTo(to);
                 model.clearUpTo(to);
+                if (known != null) {
+                    known.clearUpTo(to);
+                }
             } else if (choice < (family == Family.AHEAD_AND_CLEAR ? 995 : 985) && clears()) {
                 trace.op("clear");
                 tracker.clear();
                 model.clear();
-            } else if (choice >= 990 && choice < 990 + (family == Family.WRAP_AND_RESTART ? 10 : 2)) {
+                if (known != null) {
+                    known.clear();
+                }
+            } else if (choice >= 990 && choice < 990 + (family == Family.WRAP_AND_RESTART
+                    || family == Family.WIRE_WRAP ? 10 : 2)) {
                 restart();
             } else {
                 due();
@@ -287,6 +409,11 @@ class NackTrackerModelTest {
             if (lost.size() > 20_000) {
                 lost.subList(0, lost.size() - 20_000).clear();
             }
+            if (family == Family.WIRE_WRAP) {
+                // A 16-bit number names one packet only within half the sequence space of the last one: a packet
+                // older than that never arrives
+                lost.removeIf(number -> sequence - number > 30_000);
+            }
             packet(sequence, false);
         }
 
@@ -303,8 +430,31 @@ class NackTrackerModelTest {
 
         private void packet(long sequence, boolean recovered) {
             trace.op((recovered ? "recovered " : "media ") + sequence + " at " + now);
+            if (family == Family.WIRE_WRAP) {
+                var wire = (int) (sequence & 0xFFFF);
+                // The receive stream peeks for the NACK state and moves the reference with a media packet only, so
+                // the first media packet of a source is the one that keeps its 16 bits; a recovered packet before
+                // it keeps its own (SequenceUnwrapper: "the first value unwraps to itself")
+                if (origin == Long.MIN_VALUE && !recovered) {
+                    origin = sequence;
+                }
+                var unwrapped = recovered ? unwrapper.peek(wire) : unwrapper.unwrap(wire);
+                var expected = origin == Long.MIN_VALUE ? wire : extended(sequence);
+                trace.same("unwrapped number of wire " + wire, expected, unwrapped);
+                var parley = tracker.onPacket(unwrapped, recovered, now);
+                trace.same("onPacket " + sequence + " was NACKed", model.onPacket(expected, recovered, now), parley);
+                return;
+            }
             var parley = tracker.onPacket(sequence, recovered, now);
-            trace.same("onPacket " + sequence + " was NACKed", model.onPacket(sequence, recovered, now), parley);
+            var expected = model.onPacket(sequence, recovered, now);
+            var knownValue = known == null ? null : known.onPacket(sequence, recovered, now);
+            compare("onPacket " + sequence + " was NACKed", expected, knownValue, parley);
+        }
+
+        /// {@return RFC 3550 appendix A.1's extension of the number `sequence` was sent with: the first packet of the
+        /// source keeps its 16 bits, every later one is its distance from that packet away from them}
+        private long extended(long sequence) {
+            return (origin & 0xFFFF) + (sequence - origin);
         }
 
         private void due() {
@@ -316,11 +466,16 @@ class NackTrackerModelTest {
                 parley.add(tracker.dueSequences()[index]);
             }
             var expected = model.due(now, rtt);
-            trace.same("due numbers", expected, parley);
+            var knownDue = known == null ? null : known.due(now, rtt);
+            compare("due numbers", expected, knownDue, parley);
             lastDue = parley;
-            trace.same("key frame needed", model.takeKeyFrameNeeded(), tracker.takeKeyFrameNeeded());
-            trace.same("given up", model.takeGivenUp(), tracker.takeGivenUp());
-            var checkRtt = random.nextBoolean() ? rtt : random.nextLong(1, 400_000_000L);
+            compare("key frame needed", model.takeKeyFrameNeeded(),
+                    known == null ? null : known.takeKeyFrameNeeded(), tracker.takeKeyFrameNeeded());
+            compare("given up", model.takeGivenUp(), known == null ? null : known.takeGivenUp(),
+                    tracker.takeGivenUp());
+            settle();
+            var sameRtt = random.nextBoolean();
+            var checkRtt = sameRtt ? rtt : random.nextLong(1, 400_000_000L);
             var exact = model.nextDeadline(checkRtt);
             var deadline = tracker.nextDeadline(checkRtt);
             trace.holds(deadline <= exact, "next deadline never late",
@@ -328,6 +483,12 @@ class NackTrackerModelTest {
             trace.holds((deadline == Long.MAX_VALUE) == (model.missingCount() == 0), "next deadline only without "
                     + "missing packets is none", () -> "Parley " + deadline + ", model missing "
                             + model.missingCount());
+            if (sameRtt && exact > now) {
+                // NackTracker: the deadline is "the earliest time a first NACK, a retry or a give-up is due"; right
+                // after a due at now with the same round trip nothing is due at now
+                trace.holds(deadline > now, "next deadline after a due that left nothing due now is in the future",
+                        () -> "Parley " + deadline + " at " + now + ", model " + exact + " (rtt " + rtt + ")");
+            }
         }
     }
 
@@ -344,6 +505,9 @@ class NackTrackerModelTest {
         /// No value.
         private static final long NONE = Long.MIN_VALUE;
 
+        /// Whether this model has the two known divergences: a clear forgets the packets recovered ahead, and the
+        /// packets recovered ahead inside a gap count toward the list size.
+        private final boolean withKnown;
         private double rttMultiplier;
         private int maxRetries;
         private final int maxListSize;
@@ -368,9 +532,34 @@ class NackTrackerModelTest {
             }
         }
 
-        Model(NackPolicy policy) {
+        Model(NackPolicy policy, boolean withKnown) {
             this.maxListSize = policy.maxListSize();
+            this.withKnown = withKnown;
             take(policy);
+        }
+
+        private Model(Model other, boolean withKnown) {
+            this.withKnown = withKnown;
+            this.rttMultiplier = other.rttMultiplier;
+            this.maxRetries = other.maxRetries;
+            this.maxListSize = other.maxListSize;
+            this.toleranceNanos = other.toleranceNanos;
+            for (var entry : other.missing.entrySet()) {
+                var copy = new Missing(entry.getValue().seen);
+                copy.sent = entry.getValue().sent;
+                copy.retries = entry.getValue().retries;
+                missing.put(entry.getKey(), copy);
+            }
+            ahead.addAll(other.ahead);
+            this.highest = other.highest;
+            this.lowest = other.lowest;
+            this.keyFrameNeeded = other.keyFrameNeeded;
+            this.givenUp = other.givenUp;
+        }
+
+        /// {@return a copy of this model's state, with or without the known divergences}
+        Model copy(boolean withKnown) {
+            return new Model(this, withKnown);
         }
 
         private void take(NackPolicy policy) {
@@ -425,7 +614,7 @@ class NackTrackerModelTest {
                     added.add(s);
                 }
             }
-            if (missing.size() + added.size() > maxListSize) {
+            if (missing.size() + (withKnown ? sequence - highest - 1 : added.size()) > maxListSize) {
                 clear();
                 keyFrameNeeded = true;
             } else {
@@ -527,6 +716,9 @@ class NackTrackerModelTest {
         void clear() {
             missing.clear();
             lowest = NONE;
+            if (withKnown) {
+                ahead.clear();
+            }
         }
 
         void clearUpTo(long sequence) {
