@@ -22,8 +22,10 @@ import java.util.List;
 ///
 /// A sender transport protects packets the input describes and a receiver transport keyed for it unprotects what the
 /// input makes of them. The judge is RFC 3711: a packet protected once unprotects once, to the bytes that were
-/// protected (section 3.3), which under cryptex a packet with CSRCs and no header extension receives with the
-/// zero-length extension block RFC 9335 sections 5.1 and 5.2 let it keep; a packet with any byte changed never
+/// protected (section 3.3), when the index the receiver estimates for it is the one the sender used; which under
+/// cryptex a packet with CSRCs and no header extension receives with the zero-length extension block RFC 9335 sections
+/// 5.1 and 5.2 let it keep; when the estimate is another index, the packet never unprotects, since the sender's index
+/// enters its authentication ([ReceiverIndex]); a packet with any byte changed never
 /// unprotects, since the tag covers the header and the encrypted payload (section 3.4); a packet received again is
 /// dropped as a replay (section 3.3.2); and bytes the sender never protected never unprotect. The keys are fixed: the
 /// master key and salt of RFC 3711 appendix B.3 for the counter-mode suite and those of RFC 7714 section 16.1 for
@@ -101,6 +103,12 @@ class SrtpFuzzTargets {
         });
         var sequences = new int[SSRCS.length];
         Arrays.fill(sequences, FIRST_SEQUENCE - 1);
+        var senders = new SenderIndex[SSRCS.length];
+        var receivers = new ReceiverIndex[SSRCS.length];
+        for (var i = 0; i < SSRCS.length; i++) {
+            senders[i] = new SenderIndex();
+            receivers[i] = new ReceiverIndex();
+        }
         byte[] lastProtected = null;
         try {
             for (var part : input.packets()) {
@@ -121,10 +129,20 @@ class SrtpFuzzTargets {
                         if (wire == null) {
                             continue;
                         }
+                        var index = senders[stream].send(sequences[stream]);
                         if (operation == 0) {
                             receiverBelow.receiver.receive(ByteBuffer.wrap(wire.clone()), 0);
+                            var estimate = receivers[stream].estimate(sequences[stream]);
+                            if (estimate != index) {
+                                run.require(rtp.isEmpty() && rtcp.isEmpty(), () -> "a protected RTP packet of index "
+                                        + index + " unprotected, where the receiver estimates index " + estimate
+                                        + " from the packets it authenticated (RFC 3711 section 3.3.1)");
+                                run.reject("RTP packet of an index the receiver cannot estimate refused");
+                                continue;
+                            }
                             run.require(rtp.size() == 1 && rtcp.isEmpty(), () -> "a protected RTP packet unprotected "
                                     + rtp.size() + " times (RFC 3711 section 3.3)");
+                            receivers[stream].authenticated(sequences[stream], estimate);
                             run.require(unprotectedAs(rtp.getFirst(), plain, cryptex), () -> "a protected RTP packet "
                                     + "unprotected to other bytes than were protected (RFC 3711 section 3.3)");
                             lastProtected = wire;
@@ -185,6 +203,65 @@ class SrtpFuzzTargets {
     @FunctionalInterface
     private interface Send {
         void run() throws Exception;
+    }
+
+    /// The packet index of RFC 3711 section 3.3.1 a sender gives the packets of one stream: its rollover counter
+    /// starts at zero and grows by one each time the sequence number wraps.
+    private static final class SenderIndex {
+        private long rollover;
+        private int last = -1;
+
+        /// {@return the index of the packet of sequence number `sequence` this stream protects next}
+        long send(int sequence) {
+            if (last >= 0 && sequence < last) {
+                rollover++;
+            }
+            last = sequence;
+            return rollover << 16 | sequence;
+        }
+    }
+
+    /// The index a receiver estimates for a packet of one stream, by RFC 3711 section 3.3.1 and the pseudocode of its
+    /// appendix A: the rollover counter starts at zero, since no signalling gives it (a receiver joining a session
+    /// MUST be told it out of band), `s_l` is the sequence number of the first packet, and the estimate takes
+    /// `v` from `ROC - 1`, `ROC` and `ROC + 1` so that the index is the closest to `2^16 * ROC + s_l`. Only an
+    /// authenticated packet updates them (section 3.3.1: after the packet has been processed and authenticated), so a
+    /// packet with a byte changed leaves them as they were. A packet estimated at another index than the sender's
+    /// never authenticates: the rollover counter is part of the authenticated input of the HMAC suites (RFC 3711
+    /// section 4.2) and of the IV of AES-GCM (RFC 7714 section 8.1).
+    private static final class ReceiverIndex {
+        private boolean started;
+        private long rollover;
+        private int highest;
+
+        /// {@return the index the receiver estimates for a packet of sequence number `sequence`}
+        long estimate(int sequence) {
+            if (!started) {
+                return sequence;
+            }
+            var v = rollover;
+            if (highest < 32_768) {
+                if (sequence - highest > 32_768) {
+                    v = rollover - 1;
+                }
+            } else if (highest - 32_768 > sequence) {
+                v = rollover + 1;
+            }
+            return v < 0 ? -1 : v << 16 | sequence;
+        }
+
+        /// Updates the rollover counter and `s_l` after a packet of sequence number `sequence` and index `index`
+        /// authenticated.
+        void authenticated(int sequence, long index) {
+            var v = index >>> 16;
+            if (!started || v == rollover + 1) {
+                started = true;
+                rollover = v;
+                highest = sequence;
+            } else if (v == rollover && sequence > highest) {
+                highest = sequence;
+            }
+        }
     }
 
     /// {@return the one datagram a send put on the wire, or `null` when the send refused its packet}
