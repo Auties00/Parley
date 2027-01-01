@@ -10,9 +10,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Stream;
 
-/// The random traces of a subject that every build runs: `count` scenarios, each from its own seed mixed with the
-/// campaign seed `parley.fuzz.seed` ([FuzzInputs]), so a build replays the same scenarios and a campaign explores new
-/// ones, and the count multiplied by `parley.fuzz.scale`.
+/// The random traces of a subject that every build runs: `count` scenarios ([TraceSubject#randomScenario]), each from
+/// its own seed mixed with the campaign seed `parley.fuzz.seed` ([FuzzInputs]), so a build replays the same scenarios
+/// and a campaign explores new ones, and the count multiplied by `parley.fuzz.scale`.
 ///
 /// Each scenario is a test of the check `trace-<subject>`, counted by a [CaseLedger] that fails when the cases do not
 /// add up. A failing scenario is shrunk ([TraceShrinker]) and written as a trace file ([TraceFiles]), whose path, with
@@ -30,14 +30,31 @@ public final class TraceCampaign {
     /// @param count    how many scenarios, before `parley.fuzz.scale`
     /// @param maxSteps the most steps of a scenario
     public static Stream<DynamicNode> cases(TraceSubject subject, long baseSeed, int count, int maxSteps) {
+        return cases(subject, subject, baseSeed, count, maxSteps);
+    }
+
+    /// {@return the tests of `count` random scenarios of a subject ([TraceSubject#randomScenario]), each run once by
+    /// `subject` and, when it fails, shrunk and replayed by `shrinking`, and a last one that holds the account}
+    ///
+    /// Two subjects let a campaign count what its scenarios reached on their first run alone, not on the many runs
+    /// of a shrink: `shrinking` must judge by the same rules.
+    ///
+    /// @param subject   the subject of each scenario's first run
+    /// @param shrinking the same subject, for the runs of a shrink and the replay of its result
+    /// @param baseSeed  the subject's fixed seed; scenario `i` is drawn from `baseSeed + i` mixed with the campaign
+    /// @param count     how many scenarios, before `parley.fuzz.scale`
+    /// @param maxSteps  the most steps of a scenario
+    public static Stream<DynamicNode> cases(TraceSubject subject, TraceSubject shrinking, long baseSeed, int count,
+                                            int maxSteps) {
         var ledger = new CaseLedger("trace-" + subject.name());
         var tests = new ArrayList<DynamicNode>();
         var total = FuzzInputs.iterations(count);
         for (var index = 0; index < total; index++) {
             var seed = baseSeed + index;
             tests.add(ledger.test("seed-" + seed, () -> {
-                var scenario = Scenario.random(FuzzInputs.random(seed), subject, maxSteps);
-                check(subject, scenario, "scenario " + seed + " of campaign " + FuzzInputs.campaignSeed());
+                var scenario = subject.randomScenario(FuzzInputs.random(seed), maxSteps);
+                check(subject, shrinking, scenario, "scenario " + seed + " of campaign "
+                        + FuzzInputs.campaignSeed());
             }));
         }
         tests.add(DynamicTest.dynamicTest("every scenario ran to a verdict", ledger::verify));
@@ -54,18 +71,33 @@ public final class TraceCampaign {
     /// @throws AssertionError       if the scenario fails
     public static void check(TraceSubject subject, Scenario scenario, String origin)
             throws InterruptedException, java.io.IOException {
+        check(subject, subject, scenario, origin);
+    }
+
+    /// Runs a scenario with `subject` and fails, after shrinking it with `shrinking` and writing its trace file,
+    /// unless every rule held.
+    ///
+    /// @param subject   the subject of the first run
+    /// @param shrinking the same subject, for the runs of the shrink and the replay of its result
+    /// @param scenario  the scenario
+    /// @param origin    where the scenario comes from, for the trace file
+    /// @throws InterruptedException if the run is interrupted
+    /// @throws java.io.IOException  if the trace file cannot be written
+    /// @throws AssertionError       if the scenario fails
+    public static void check(TraceSubject subject, TraceSubject shrinking, Scenario scenario, String origin)
+            throws InterruptedException, java.io.IOException {
         var result = TraceRunner.run(subject, scenario);
         if (result.passed()) {
             return;
         }
         var failure = result.failure().orElseThrow();
-        var shrunk = TraceShrinker.shrink(subject, scenario, failure, TraceShrinker.DEFAULT_TIME,
+        var shrunk = TraceShrinker.shrink(shrinking, scenario, failure, TraceShrinker.DEFAULT_TIME,
                 TraceRunner.DEFAULT_BUDGET);
         var notes = new ArrayList<>(List.of(origin, "shrunk from " + scenario.steps().size() + " steps in "
                 + shrunk.runs() + " runs" + (shrunk.complete() ? "" : ", stopped by its time")
                 + (shrunk.reproduced() ? "" : "; the failure did not come back when run again, so the scenario is "
                 + "the original")));
-        var replay = TraceRunner.run(subject, shrunk.scenario());
+        var replay = TraceRunner.run(shrinking, shrunk.scenario());
         var file = TraceFiles.write(subject, shrunk.scenario(), shrunk.failure(), replay.log(), notes);
         System.out.println("trace of a failure written to " + file.toAbsolutePath());
         var error = new AssertionError(shrunk.failure().check() + ": " + shrunk.failure().message(),

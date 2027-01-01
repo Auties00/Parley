@@ -10,10 +10,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -104,6 +106,16 @@ class JsepRulesTest {
 
     private static final Map<String, String> DIRECTIONS = Map.of("0", "sendrecv", "1", "recvonly");
 
+    /// [#OFFER] with an `a=tls-id` in each section (RFC 8842 section 5.2).
+    private static final String OFFER_TLS = OFFER.replace("a=setup:actpass", "a=setup:actpass\r\na=tls-id:offertls1");
+
+    /// [#ANSWER] with an `a=tls-id` in its tagged section.
+    private static final String ANSWER_TLS = ANSWER.replace("a=setup:active", "a=setup:active\r\na=tls-id:answertls1");
+
+    /// [#OFFER] with its video section rejected: the current description of a session whose video was stopped.
+    private static final String OFFER_VIDEO_REJECTED = OFFER.replace("m=video 9 UDP/TLS/RTP/SAVPF 96 97",
+            "m=video 0 UDP/TLS/RTP/SAVPF 96 97");
+
     private static JsepSdp sdp(String text) {
         return JsepSdp.parse(text);
     }
@@ -157,6 +169,29 @@ class JsepRulesTest {
         JsepRules.codecPreferences("answer", answer.sections().getFirst(), List.of(
                 new JsepSdp.CodecId("opus", 48000, 2), new JsepSdp.CodecId("red", 48000, 2),
                 new JsepSdp.CodecId("pcmu", 8000, 1)));
+        // a rejected section not recycled keeps its MID, rejected
+        JsepRules.offerSections("offer", sdp(OFFER_VIDEO_REJECTED), sdp(OFFER_VIDEO_REJECTED), answer,
+                Set.of("0", "1"));
+        // recycled with a new MID
+        JsepRules.offerSections("offer", sdp(OFFER_VIDEO_REJECTED.replace("m=video 0", "m=video 9")
+                .replace("a=mid:1", "a=mid:2").replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 0 2")),
+                sdp(OFFER_VIDEO_REJECTED), answer, Set.of("0", "1"));
+        JsepRules.sectionAgrees("0", Optional.of(new JsepRules.Endpoint("audio", Optional.of("sendonly"))),
+                Optional.of(new JsepRules.Endpoint("audio", Optional.of("recvonly"))));
+        JsepRules.offerGrowth("offer", offer, offer);
+        // candidates gathered between two offers are not growth
+        JsepRules.offerGrowth("offer", offer, sdp(insert(OFFER, "a=mid:0",
+                "a=candidate:1 1 udp 2122260223 192.0.2.1 50000 typ host")));
+        // the answerer answered before and keeps its role (active), its a=tls-id and its fingerprint
+        JsepRules.dtlsRole("answer", sdp(OFFER_TLS), sdp(ANSWER_TLS), sdp(ANSWER_TLS), sdp(OFFER_TLS), true);
+        // a new a=tls-id in the offer: a new association, with a new a=tls-id and any role
+        JsepRules.dtlsRole("answer", sdp(OFFER_TLS.replace("offertls1", "offertls2")), sdp(ANSWER_TLS
+                .replace("answertls1", "answertls2").replace("a=setup:active", "a=setup:passive")), sdp(ANSWER_TLS),
+                sdp(OFFER_TLS), true);
+        // the answerer offered before, and the other side's answer made it passive: it stays passive
+        JsepRules.dtlsRole("answer", sdp(OFFER_TLS.replace("offertls1", "answertls1")), sdp(ANSWER_TLS
+                .replace("answertls1", "offertls1").replace("a=setup:active", "a=setup:passive")), sdp(OFFER_TLS),
+                sdp(ANSWER_TLS), false);
     }
 
     @TestFactory
@@ -191,6 +226,19 @@ class JsepRulesTest {
                 new Plant("a bundled section without the MID extension", "bundle.single-session",
                         () -> JsepRules.bundleSingleSession("offer", sdp(OFFER.replaceFirst(
                                 "a=mid:1\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n", "a=mid:1\r\n")))),
+                new Plant("an ice-pwd of 16 characters", "ice.credentials-grammar",
+                        () -> JsepRules.iceCredentialsGrammar("offer", sdp(OFFER.replace("offerpassword1offerpass1",
+                                "offerpassword1of")))),
+                new Plant("an ice-ufrag of 3 characters", "ice.credentials-grammar",
+                        () -> JsepRules.iceCredentialsGrammar("offer", sdp(OFFER.replace("offeruf1", "ouf")))),
+                new Plant("an ice-ufrag with a character that is no ice-char", "ice.credentials-grammar",
+                        () -> JsepRules.iceCredentialsGrammar("offer", sdp(OFFER.replace("offeruf1", "offer_u1")))),
+                new Plant("an a=rtcp-fb line twice in one section", "sdp.no-duplicate-lines",
+                        () -> JsepRules.noDuplicateLines("offer", sdp(insert(insert(OFFER, "a=rtpmap:96 VP8/90000",
+                                "a=rtcp-fb:96 nack"), "a=rtcp-fb:96 nack", "a=rtcp-fb:96 nack")))),
+                new Plant("an offer created right after another with one line more", "sdp.offer-growth",
+                        () -> JsepRules.offerGrowth("offer", offer, sdp(insert(OFFER, "a=rtpmap:96 VP8/90000",
+                                "a=rtcp-fb:96 nack")))),
                 new Plant("an answer with one m= line less", "jsep.answer-shape",
                         () -> JsepRules.answerShape("answer", offer, sdp(ANSWER.substring(0,
                                 ANSWER.indexOf("m=video"))))),
@@ -232,6 +280,24 @@ class JsepRulesTest {
                                 "a=extmap:1/sendonly urn:ietf:params:rtp-hdrext:ssrc-audio-level")), sdp(ANSWER.replace(
                                 "a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level",
                                 "a=extmap:1/sendonly urn:ietf:params:rtp-hdrext:ssrc-audio-level")))),
+                new Plant("an answered extension the offered section does not have", "rtp.extmap-answer",
+                        () -> JsepRules.answerExtmaps("answer", offer, sdp(insert(ANSWER,
+                                "a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level",
+                                "a=extmap:14 urn:ietf:params:rtp-hdrext:ntp-64")))),
+                new Plant("a renegotiation answer that flips the DTLS role and keeps its a=tls-id", "jsep.dtls-role",
+                        () -> JsepRules.dtlsRole("answer", sdp(OFFER_TLS), sdp(ANSWER_TLS.replace("a=setup:active",
+                                "a=setup:passive")), sdp(ANSWER_TLS), sdp(OFFER_TLS), true)),
+                new Plant("an answer of the former offerer that takes the role of the other side", "jsep.dtls-role",
+                        () -> JsepRules.dtlsRole("answer", sdp(OFFER_TLS.replace("offertls1", "answertls1")),
+                                sdp(ANSWER_TLS.replace("answertls1", "offertls1")), sdp(OFFER_TLS), sdp(ANSWER_TLS),
+                                false)),
+                new Plant("a renegotiation answer with another fingerprint and the same a=tls-id", "jsep.dtls-role",
+                        () -> JsepRules.dtlsRole("answer", sdp(OFFER_TLS), sdp(ANSWER_TLS.replaceFirst(
+                                "a=fingerprint:sha-256 AB:", "a=fingerprint:sha-256 AC:")), sdp(ANSWER_TLS),
+                                sdp(OFFER_TLS), true)),
+                new Plant("an offer with a new a=tls-id answered with the old one", "jsep.dtls-role",
+                        () -> JsepRules.dtlsRole("answer", sdp(OFFER_TLS.replace("offertls1", "offertls2")),
+                                sdp(ANSWER_TLS), sdp(ANSWER_TLS), sdp(OFFER_TLS), true)),
                 new Plant("a codec the preferences exclude", "jsep.codec-preferences/audio/pcmu",
                         () -> JsepRules.codecPreferences("answer", answer.sections().getFirst(), List.of(
                                 new JsepSdp.CodecId("opus", 48000, 2), new JsepSdp.CodecId("red", 48000, 2)))),
@@ -270,6 +336,33 @@ class JsepRulesTest {
                                 "m=video 0 UDP/TLS/RTP/SAVPF 96 97") + "m=audio 9 UDP/TLS/RTP/SAVPF 0\r\na=mid:2\r\n"),
                                 offer, sdp(edit(ANSWER, "m=video 9 UDP/TLS/RTP/SAVPF 96 97",
                                         "m=video 0 UDP/TLS/RTP/SAVPF 96 97")), Set.of("0", "1"))),
+                new Plant("a rejected section offered live again with its MID", "jsep.offer-sections",
+                        () -> JsepRules.offerSections("offer", sdp(OFFER), sdp(OFFER_VIDEO_REJECTED), answer,
+                                Set.of("0", "1"))),
+                new Plant("a rejected section's MID on a live section of other media", "jsep.offer-sections",
+                        () -> JsepRules.offerSections("offer", sdp(OFFER.replace("m=video 9 UDP/TLS/RTP/SAVPF 96 97",
+                                        "m=audio 9 UDP/TLS/RTP/SAVPF 0").replace("a=sendonly", "a=sendrecv")),
+                                sdp(OFFER_VIDEO_REJECTED), answer, Set.of("0", "1"))),
+                new Plant("a rejected section's MID on a rejected section of other media", "jsep.offer-sections",
+                        () -> JsepRules.offerSections("offer", sdp(OFFER_VIDEO_REJECTED.replace(
+                                        "m=video 0 UDP/TLS/RTP/SAVPF 96 97", "m=audio 0 UDP/TLS/RTP/SAVPF 0")),
+                                sdp(OFFER_VIDEO_REJECTED), answer, Set.of("0", "1"))),
+                new Plant("an accepted section with a transceiver on A only", "jsep.sides-agree",
+                        () -> JsepRules.sectionAgrees("1", Optional.of(new JsepRules.Endpoint("video",
+                                Optional.of("sendonly"))), Optional.empty())),
+                new Plant("an accepted section with a transceiver on B only", "jsep.sides-agree",
+                        () -> JsepRules.sectionAgrees("1", Optional.empty(), Optional.of(new JsepRules.Endpoint(
+                                "video", Optional.of("recvonly"))))),
+                new Plant("an accepted section with a transceiver on neither side", "jsep.sides-agree",
+                        () -> JsepRules.sectionAgrees("1", Optional.empty(), Optional.empty())),
+                new Plant("an accepted section whose directions are not each other's reverse", "jsep.sides-agree",
+                        () -> JsepRules.sectionAgrees("1", Optional.of(new JsepRules.Endpoint("video",
+                                Optional.of("sendonly"))), Optional.of(new JsepRules.Endpoint("video",
+                                Optional.of("sendonly"))))),
+                new Plant("an accepted section of two kinds", "jsep.sides-agree",
+                        () -> JsepRules.sectionAgrees("1", Optional.of(new JsepRules.Endpoint("video",
+                                Optional.of("sendonly"))), Optional.of(new JsepRules.Endpoint("audio",
+                                Optional.of("recvonly"))))),
                 new Plant("a re-offer with another s=", "jsep.offer-sections",
                         () -> JsepRules.offerSections("offer", sdp(edit(OFFER, "s=-", "s=other")), offer, answer,
                                 Set.of("0", "1"))),
@@ -325,6 +418,27 @@ class JsepRulesTest {
             }
             fail(plant.name() + " passed " + plant.check());
         }));
+    }
+
+    @Test
+    @DisplayName("an exception of a run joins the violations it recorded, under a harness check, with its cause")
+    void crashKeepsViolations() {
+        var violations = new JsepSequenceSubject.Violations();
+        violations.record(new TraceViolation("jsep.sides-agree", "the accepted section 1 has a transceiver on A only"));
+        violations.record(new TraceViolation("bundle.answer-group", "the answer leaves 1 out of its group"));
+        violations.record(new TraceViolation("jsep.sides-agree", "a second message of a recorded check"));
+        var thrown = new java.util.NoSuchElementException("No value present");
+        var failure = violations.composite(JsepSequenceSubject.Violations.crashed("the end of the run", thrown));
+        assertEquals("bundle.answer-group+harness.exception/java.util.NoSuchElementException+jsep.sides-agree",
+                failure.check());
+        assertTrue(failure.getMessage().contains("transceiver on A only"), failure::getMessage);
+        assertTrue(failure.getMessage().contains("leaves 1 out of its group"), failure::getMessage);
+        assertTrue(!failure.getMessage().contains("a second message"), failure::getMessage);
+        assertSame(thrown, failure.getCause());
+        // alone, the exception is the failure
+        var alone = new JsepSequenceSubject.Violations().composite(JsepSequenceSubject.Violations.crashed("x", thrown));
+        assertEquals("harness.exception/java.util.NoSuchElementException", alone.check());
+        assertSame(thrown, alone.getCause());
     }
 
     @Test

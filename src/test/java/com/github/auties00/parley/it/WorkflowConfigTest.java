@@ -378,10 +378,12 @@ class WorkflowConfigTest {
     /// A numeric literal of a thousand or more, as a fuzz loop's fixed round count is written.
     private static final Pattern LARGE_LITERAL = Pattern.compile("(?<![\\w.(])\\d[\\d_]{3,}(?![\\w)])");
 
-    /// A call of `FuzzInputs.random`, not the name quoted in a string.
-    private static final Pattern FUZZ_CALL = Pattern.compile("(?<!\")FuzzInputs\\.random\\(");
+    /// A call of `FuzzInputs.random`, or of `TraceCampaign.cases`, whose scenarios draw from it, not the name quoted in
+    /// a string.
+    private static final Pattern FUZZ_CALL = Pattern.compile("(?<!\")(FuzzInputs\\.random|TraceCampaign\\.cases)\\(");
 
-    /// {@return the test classes that draw from `FuzzInputs`, except the harness's own test}
+    /// {@return the test classes that draw from `FuzzInputs`, directly or through the trace campaign, except the
+    /// harness's own test}
     private static Set<String> fuzzTests() throws IOException {
         var names = new TreeSet<String>();
         try (var sources = Files.walk(Path.of("src", "test", "java"))) {

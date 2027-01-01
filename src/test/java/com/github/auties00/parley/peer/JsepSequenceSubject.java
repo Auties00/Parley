@@ -1,5 +1,6 @@
 package com.github.auties00.parley.peer;
 
+import com.github.auties00.parley.harness.trace.Scenario;
 import com.github.auties00.parley.harness.trace.TraceContext;
 import com.github.auties00.parley.harness.trace.TraceSubject;
 import com.github.auties00.parley.harness.trace.TraceViolation;
@@ -51,7 +52,8 @@ import java.util.function.Supplier;
 /// stream), `direction`, `stop`, `codecs` (codec preferences from the kind's capabilities: reset, reversed, rotated or
 /// thinned), `extensions` (one header extension's direction), `channel` (a data channel), `restart` (`restartIce`),
 /// `streams` (`setStreams`, or `removeTrack`), `offer` (bit 0 of the argument: the `iceRestart` option; bit 1: first
-/// apply a copy with one security line changed, which must be refused), `deliver` (the next message to the side;
+/// apply copies with a security line changed or removed, which must be refused; bit 2: call `createOffer` twice and
+/// send the second), `deliver` (the next message to the side;
 /// bit 0: an explicit rollback in glare; bit 1: leave the answer for a later `answer`; bits 2 and up: the argument
 /// of that answer), `answer` (bit 0: provisional first; bit 1: the security line check) and `rollback` (bit 0:
 /// through `setRemoteDescription`).
@@ -64,10 +66,14 @@ import java.util.function.Supplier;
 ///   allow in the current state succeeds, and an unmodified description of the other side is accepted (RFC 9429
 ///   section 5.4: "any implementation of this specification will be able to process, as a remote offer or answer,
 ///   unmodified SDP coming from any other implementation");
-/// - `jsep.munging-refused`: a description whose `a=fingerprint`, `a=setup`, `a=ice-ufrag`, `a=ice-pwd` or
-///   `a=crypto` line was changed is refused by `setLocalDescription` with an `InvalidModificationException`, and
-///   nothing changes (RFC 9429 section 5.5: "its contents are identical to those generated in the last call ...
-///   otherwise, processing MUST stop and an error MUST be returned"; W3C `InvalidModificationError`);
+/// - `jsep.munging-refused`: a description in which one `a=fingerprint`, `a=setup`, `a=ice-ufrag`, `a=ice-pwd` or
+///   `a=crypto` line was changed, every line of one of these kinds was removed, an `a=crypto` or a second
+///   `a=fingerprint` line was added, or the hash function of an `a=fingerprint` was swapped, is refused by
+///   `setLocalDescription` with an `InvalidModificationException`, and nothing changes (RFC 9429 section 5.5: "its
+///   contents are identical to those generated in the last call ... otherwise, processing MUST stop and an error
+///   MUST be returned"; W3C `InvalidModificationError`); every variant is tried on each description the step munges;
+/// - `sdp.offer-growth`: of two offers created back to back, the second has no more lines than the first (see
+///   [JsepRules#offerGrowth(String, JsepSdp, JsepSdp)]);
 /// - `jsep.rollback-refused`: a rollback in `stable` or a provisional state is refused with an
 ///   `InvalidStateException` and changes nothing (RFC 9429 section 5.7, W3C "set a session description" step 3);
 /// - `jsep.rollback-restores`: after a rollback, the state is the one before the rolled-back offer: `stable`, no
@@ -80,10 +86,11 @@ import java.util.function.Supplier;
 ///   signalingstatechange");
 /// - `jsep.negotiationneeded`: no `NegotiationNeeded` outside `stable` (W3C 4.7.3: "If
 ///   connection.[[SignalingState]] is not stable, abort these steps") or from a call that does not update the flag
-///   (`createOffer`, `createAnswer`, `setCodecPreferences`, `setHeaderExtensionsToNegotiate`); and one whenever the
-///   W3C "check if negotiation is needed", computed here from the API and the current local description, is true:
-///   on every return to `stable` (the flag is cleared and updated there) and on a change made in `stable` while
-///   the flag is clear. An event the check does not explain is allowed (an implementation-specific negotiation);
+///   (`createOffer`, `createAnswer`, `setCodecPreferences`, `setHeaderExtensionsToNegotiate`); on every return to
+///   `stable`, exactly one when the W3C "check if negotiation is needed", computed here from the API and the current
+///   descriptions, is true and none when it is false; and on a change made in `stable`, exactly one when the check is
+///   true and the flag was clear, none otherwise (webrtc-pc 4.7.3 "update the negotiation-needed flag"). Parley
+///   documents no implementation-specific negotiation, so no event the check does not explain is allowed;
 /// - `jsep.current-direction`: once an answer (provisional included) is applied, a transceiver of an accepted
 ///   section has the answer's direction, reversed for a remote answer (RFC 9429 section 4.2.5);
 /// - `jsep.offer-direction`: an offered section carries its transceiver's direction (RFC 9429 section 4.2.3: "When
@@ -94,6 +101,16 @@ import java.util.function.Supplier;
 ///   is false on both (webrtc-pc 4.7.2); `jsep.sides-agree`, each side's current local description is the other's
 ///   current remote description, and the current directions of each accepted section are each other's reverse
 ///   (RFC 3264 section 6.1); `jsep.close`, a closed connection is in the `closed` signaling state.
+///
+/// An exception out of a step or the end of a run, other than a call the rules judge, is recorded as
+/// `harness.exception/<class>` beside the violations already recorded (see [Violations]).
+///
+/// # Cost
+///
+/// The rules judge what a description says, not what it cost: a `createOffer` that does the same work many times over
+/// keeps every rule. Cost is the cost check's (`CostLimitsTest`, check 5 of the harness design), whose `local-offer`
+/// and `negotiation` cases count the work and allocation of `createOffer`, `createAnswer` and `setLocalDescription`
+/// against the input's growth and against their per-unit baselines, which hold once the owner approves them.
 public final class JsepSequenceSubject implements TraceSubject {
     private static final List<String> OPERATIONS = List.of("wait",
             "add-a", "add-b", "direction-a", "direction-b", "stop-a", "stop-b", "codecs-a", "codecs-b",
@@ -137,10 +154,22 @@ public final class JsepSequenceSubject implements TraceSubject {
     }
 
     /// The situations a campaign must reach for its rules to have judged what they are for.
+    ///
+    /// `answer-direction/<offered>/<own>` is an answer judged by `jsep.answer-direction` for a section offered
+    /// `<offered>` whose transceiver is `<own>`; the pairs listed are those where the transceiver narrows a `sendrecv`
+    /// offer. `munged-edit/<kind>` and `munged-removal/<kind>` are a description refused with one line of that kind
+    /// changed or every line of it removed (`a=crypto` is left out of both, since DTLS descriptions carry none);
+    /// `munged-add/<kind>` a description refused with a line of that kind added, and `munged-hash/fingerprint` one
+    /// refused with the hash function of its `a=fingerprint` swapped.
     public static final List<String> SITUATIONS = List.of("glare-ignored", "glare-implicit-rollback",
             "glare-explicit-rollback", "local-rollback", "rejected-offer", "refused-rollback", "provisional-answer",
             "replaced-queued-offer", "replaced-remote-offer", "ice-restart-offer", "munged-description",
-            "stopped-section", "recycled-section", "codec-preferences", "data-channel", "settle-exchange");
+            "munged-edit/fingerprint", "munged-edit/setup", "munged-edit/ice-ufrag", "munged-edit/ice-pwd",
+            "munged-removal/fingerprint", "munged-removal/setup", "munged-removal/ice-ufrag",
+            "munged-removal/ice-pwd", "munged-add/crypto", "munged-add/fingerprint", "munged-hash/fingerprint",
+            "stopped-section", "recycled-section", "codec-preferences", "data-channel",
+            "settle-exchange", "repeated-offer", "answer-direction/sendrecv/sendonly",
+            "answer-direction/sendrecv/recvonly", "answer-direction/sendrecv/inactive");
 
     /// The checks a campaign must have judged at least once.
     public static final List<String> CHECKS = List.of("sdp.grammar", "jsep.mid-unique", "rtp.extmap-ids",
@@ -149,7 +178,203 @@ public final class JsepSequenceSubject implements TraceSubject {
             "jsep.offer-sections", "jsep.offer-stopped", "jsep.msid-stable", "jsep.ice-credentials", "jsep.origin",
             "jsep.mapping-stable", "jsep.munging-refused", "jsep.rollback-refused", "jsep.rollback-restores",
             "jsep.signaling-events", "jsep.negotiationneeded", "jsep.current-direction", "jsep.offer-direction",
-            "jsep.negotiation-settles", "jsep.sides-agree", "jsep.close");
+            "jsep.negotiation-settles", "jsep.sides-agree", "jsep.close", "ice.credentials-grammar",
+            "sdp.no-duplicate-lines", "sdp.offer-growth", "jsep.dtls-role");
+
+    /// {@inheritDoc}
+    ///
+    /// One pick in three is a uniform step ([Scenario#random]); the others are sequences that reach what uniform
+    /// steps reach rarely, each on a side the source picks: a whole exchange, then a transceiver stopped or added and
+    /// another exchange (a stopped and a recycled section); a track in a stream, exchanged twice and given other
+    /// streams (the `a=msid` of a re-offer); a provisional answer; glare, rolled back either way; a replaced remote
+    /// offer; codec preferences, header extensions, an ICE restart, a munged offer and answer, a repeated offer, a
+    /// data channel and directions the answerer narrows, each followed by an exchange; an offer of a transceiver or a
+    /// data channel that is rejected, or rolled back before it is delivered; a refused rollback. Added media is video
+    /// three times in four, so that the known reordering of audio RED in answers (NEW-jsep-1) fails fewer scenarios.
+    @Override
+    public Scenario randomScenario(java.util.Random random, int maxSteps) {
+        var base = Scenario.random(random, this, maxSteps);
+        var limit = Math.min(Scenario.MAX_STEPS, maxSteps);
+        var target = Math.max(1, limit / 2 + random.nextInt(limit - limit / 2 + 1));
+        var steps = new ArrayList<Scenario.Step>();
+        var uniform = base.steps().iterator();
+        while (steps.size() < target) {
+            List<Scenario.Step> next;
+            if (random.nextInt(3) == 0 && uniform.hasNext()) {
+                next = List.of(uniform.next());
+            } else {
+                next = sequence(random);
+            }
+            if (steps.size() + next.size() > limit) {
+                break;
+            }
+            steps.addAll(next);
+        }
+        if (steps.isEmpty()) {
+            steps.addAll(base.steps().subList(0, 1));
+        }
+        return new Scenario(base.seed(), base.delivery(), base.forward(), base.backward(), steps);
+    }
+
+    /// {@return one of the sequences of [#randomScenario], on a side the source picks}
+    private static List<Scenario.Step> sequence(java.util.Random random) {
+        var x = random.nextBoolean() ? "a" : "b";
+        var y = x.equals("a") ? "b" : "a";
+        var steps = new ArrayList<Scenario.Step>();
+        // an added transceiver: video three times in four, any direction, method and streams
+        java.util.function.IntSupplier media = () -> (random.nextInt(256) & ~1) | (random.nextInt(4) == 0 ? 0 : 1);
+        // what an offer that is then rolled back carries: a transceiver, or a data channel the rollback must not forget
+        java.util.function.Consumer<String> addition = side -> {
+            if (random.nextBoolean()) {
+                step(steps, "add-" + side, media.getAsInt());
+            } else {
+                step(steps, "channel-" + side, 0);
+            }
+        };
+        java.util.function.Consumer<String> exchange = side -> {
+            var other = side.equals("a") ? "b" : "a";
+            step(steps, "offer-" + side, 0);
+            step(steps, "deliver-" + other, 0);
+            step(steps, "deliver-" + side, 0);
+        };
+        switch (random.nextInt(18)) {
+            case 0 -> {
+                // a stopped section: an exchange, a stop, another exchange from either side
+                step(steps, "add-" + x, media.getAsInt());
+                exchange.accept(x);
+                step(steps, "stop-" + x, random.nextInt(256));
+                exchange.accept(random.nextBoolean() ? x : y);
+            }
+            case 1 -> {
+                // a recycled section: the same, then a transceiver added and offered into the rejected slot
+                var kind = media.getAsInt();
+                step(steps, "add-" + x, kind);
+                exchange.accept(x);
+                step(steps, "stop-" + x, random.nextInt(256));
+                exchange.accept(x);
+                step(steps, "add-" + x, random.nextBoolean() ? kind : media.getAsInt());
+                exchange.accept(random.nextBoolean() ? x : y);
+            }
+            case 2 -> {
+                // a sending track in a stream (addTrack, sendrecv or sendonly), exchanged twice, then other streams
+                var stream = random.nextInt(4);
+                step(steps, "add-" + x, (random.nextInt(4) == 0 ? 0 : 1) | (2 << 1) | 0x20 | (stream << 6));
+                exchange.accept(x);
+                exchange.accept(random.nextBoolean() ? x : y);
+                step(steps, "streams-" + x, random.nextInt(256) & ~0x10 | 0x20);
+                exchange.accept(x);
+                exchange.accept(random.nextBoolean() ? x : y);
+            }
+            case 3 -> {
+                // a provisional answer, then the final one
+                step(steps, "add-" + x, media.getAsInt());
+                step(steps, "offer-" + x, 0);
+                step(steps, "deliver-" + y, 1 << 2);
+                step(steps, "deliver-" + x, 0);
+                step(steps, "answer-" + y, 0);
+                step(steps, "deliver-" + x, 0);
+            }
+            case 4, 16 -> {
+                // glare: both offer; the polite side rolls back explicitly (case 4) or implicitly (case 16)
+                var explicit = random.nextBoolean() ? 1 : 0;
+                step(steps, "add-a", media.getAsInt());
+                step(steps, "add-b", media.getAsInt());
+                step(steps, "offer-a", 0);
+                step(steps, "offer-b", 0);
+                step(steps, "deliver-a", explicit);
+                step(steps, "deliver-b", explicit);
+                step(steps, "deliver-a", 0);
+                step(steps, "deliver-b", 0);
+            }
+            case 5 -> {
+                // a replaced remote offer: the answer deferred, then another offer reaches the answerer
+                step(steps, "add-" + x, media.getAsInt());
+                step(steps, "offer-" + x, 0);
+                step(steps, "deliver-" + y, 2);
+                step(steps, "add-" + x, media.getAsInt());
+                step(steps, "offer-" + x, 0);
+                step(steps, "deliver-" + y, 0);
+                step(steps, "deliver-" + x, 0);
+            }
+            case 6 -> {
+                // a rejected offer
+                addition.accept(x);
+                step(steps, "offer-" + x, 0);
+                step(steps, "deliver-" + y, 2);
+                step(steps, "rollback-" + y, random.nextInt(2));
+                step(steps, "deliver-" + x, random.nextInt(2));
+            }
+            case 7 -> {
+                // codec preferences, then an exchange from either side
+                step(steps, "add-" + x, media.getAsInt());
+                step(steps, "codecs-" + x, random.nextInt(256));
+                exchange.accept(random.nextBoolean() ? x : y);
+            }
+            case 8 -> {
+                // an ICE restart, by restartIce or by the offer option
+                if (random.nextBoolean()) {
+                    step(steps, "restart-" + x, 0);
+                    exchange.accept(random.nextBoolean() ? x : y);
+                } else {
+                    step(steps, "offer-" + x, 1);
+                    step(steps, "deliver-" + y, 0);
+                    step(steps, "deliver-" + x, 0);
+                }
+            }
+            case 9 -> {
+                // a munged offer and a munged answer
+                step(steps, "add-" + x, media.getAsInt());
+                step(steps, "offer-" + x, 2);
+                step(steps, "deliver-" + y, 2 << 2);
+                step(steps, "deliver-" + x, 0);
+            }
+            case 10 -> {
+                // an offer created twice
+                step(steps, "add-" + x, media.getAsInt());
+                step(steps, "offer-" + x, 4 | (random.nextInt(2) << 1));
+                step(steps, "deliver-" + y, 0);
+                step(steps, "deliver-" + x, 0);
+            }
+            case 11 -> {
+                // a data channel, then an exchange
+                step(steps, "channel-" + x, 0);
+                exchange.accept(random.nextBoolean() ? x : y);
+            }
+            case 12, 17 -> {
+                // a sendrecv transceiver offered; the answerer's transceivers turn sendonly, then inactive, and the
+                // answers to the next sendrecv offers must narrow them
+                step(steps, "add-" + x, (random.nextInt(4) == 0 ? 0 : 1) | (1 << 1));
+                exchange.accept(x);
+                step(steps, "direction-" + y, 1 << 4 | random.nextInt(16));
+                exchange.accept(x);
+                step(steps, "direction-" + y, 3 << 4 | random.nextInt(16));
+                exchange.accept(x);
+            }
+            case 13 -> {
+                // a local rollback of a queued offer
+                addition.accept(x);
+                step(steps, "offer-" + x, 0);
+                step(steps, "rollback-" + x, random.nextInt(2));
+            }
+            case 14 -> {
+                // header extensions to negotiate, then an exchange
+                step(steps, "add-" + x, media.getAsInt());
+                step(steps, "extensions-" + x, random.nextInt(256));
+                exchange.accept(random.nextBoolean() ? x : y);
+            }
+            default -> {
+                // a rollback in stable, refused, then a plain exchange
+                step(steps, "rollback-" + x, random.nextInt(2));
+                exchange.accept(x);
+            }
+        }
+        return steps;
+    }
+
+    /// Adds a step that runs `operation` with `argument` and does not move the clock.
+    private static void step(List<Scenario.Step> steps, String operation, int argument) {
+        steps.add(new Scenario.Step(OPERATIONS.indexOf(operation), argument & 0xFF, 0));
+    }
 
     @Override
     public Run start(TraceContext context) {
@@ -226,15 +451,73 @@ public final class JsepSequenceSubject implements TraceSubject {
         return Collections.newSetFromMap(new IdentityHashMap<>());
     }
 
+    /// The violations one run recorded, and the failure they make together.
+    static final class Violations {
+        /// The check of a run that threw an exception other than a [TraceViolation]: a defect of the harness, or an
+        /// exception of Parley outside the calls the rules judge; followed by `/` and the exception's class.
+        static final String CRASH = "harness.exception";
+
+        /// The first violation of each check, in the order recorded.
+        private final List<TraceViolation> first = new ArrayList<>();
+
+        /// Records a violation, unless one of its check is recorded already.
+        void record(TraceViolation violation) {
+            if (first.stream().noneMatch(known -> known.check().equals(violation.check()))) {
+                first.add(violation);
+            }
+        }
+
+        /// {@return whether nothing was recorded}
+        boolean isEmpty() {
+            return first.isEmpty();
+        }
+
+        /// {@return the violation that stands for an exception a run threw: of the check `harness.exception/` and
+        /// the exception's class, caused by the exception, so that it joins the recorded violations instead of
+        /// replacing them}
+        ///
+        /// @param where  the step, or the end of the run, that threw
+        /// @param thrown the exception
+        static TraceViolation crashed(String where, RuntimeException thrown) {
+            var violation = new TraceViolation(CRASH + "/" + thrown.getClass().getName(), where + " threw " + thrown);
+            violation.initCause(thrown);
+            return violation;
+        }
+
+        /// {@return one violation for every check the run broke, recorded ones and the fatal one: its check is the
+        /// sorted checks joined by `+`, so that shrinking keeps the same set and a new broken rule beside a known one
+        /// is a failure of its own; its message has the first message of each check}
+        ///
+        /// @param fatal the violation that ended the run, or `null` when it ran to its end
+        TraceViolation composite(TraceViolation fatal) {
+            var all = new ArrayList<>(first);
+            if (fatal != null && all.stream().noneMatch(known -> known.check().equals(fatal.check()))) {
+                all.add(fatal);
+            }
+            all.sort(java.util.Comparator.comparing(TraceViolation::check));
+            if (all.size() == 1) {
+                return all.getFirst();
+            }
+            var check = String.join("+", all.stream().map(TraceViolation::check).toList());
+            var message = String.join("\n", all.stream().map(TraceViolation::getMessage).toList());
+            var violation = new TraceViolation(check, message);
+            if (fatal != null) {
+                violation.initCause(fatal.getCause() != null ? fatal.getCause() : fatal);
+            }
+            return violation;
+        }
+    }
+
     /// One run.
     private static final class PairRun implements Run {
         private final TraceContext context;
         private final Side a;
         private final Side b;
+        /// Every MID of a description that was current on either side, for the recycling rule.
         private final Set<String> usedMids = new HashSet<>();
         private final Map<String, Map<String, JsepSdp.CodecId>> payloadTypes = new HashMap<>();
         private final Map<String, Map<String, Integer>> extensionIds = new HashMap<>();
-        private final List<TraceViolation> violations = new ArrayList<>();
+        private final Violations violations = new Violations();
 
         PairRun(TraceContext context) {
             this.context = context;
@@ -263,6 +546,8 @@ public final class JsepSequenceSubject implements TraceSubject {
                 run(side, name.substring(0, name.length() - 2), argument);
             } catch (TraceViolation fatal) {
                 throw composite(fatal);
+            } catch (RuntimeException thrown) {
+                throw composite(Violations.crashed(name + " " + argument, thrown));
             }
         }
 
@@ -305,30 +590,12 @@ public final class JsepSequenceSubject implements TraceSubject {
         /// Records the first violation of each check.
         private void record(TraceViolation violation) {
             context.note("violation " + violation.getMessage());
-            if (violations.stream().noneMatch(known -> known.check().equals(violation.check()))) {
-                violations.add(violation);
-            }
+            violations.record(violation);
         }
 
-        /// {@return one violation for every check the run broke, recorded ones and the fatal one: its check is the
-        /// sorted checks joined by `+`, so that shrinking keeps the same set and a new broken rule beside a known one
-        /// is a failure of its own; its message has the first message of each check}
+        /// {@return the failure of the run: see [Violations#composite(TraceViolation)]}
         private TraceViolation composite(TraceViolation fatal) {
-            var all = new ArrayList<>(violations);
-            if (fatal != null && all.stream().noneMatch(known -> known.check().equals(fatal.check()))) {
-                all.add(fatal);
-            }
-            all.sort(java.util.Comparator.comparing(TraceViolation::check));
-            if (all.size() == 1) {
-                return all.getFirst();
-            }
-            var check = String.join("+", all.stream().map(TraceViolation::check).toList());
-            var message = String.join("\n", all.stream().map(TraceViolation::getMessage).toList());
-            var violation = new TraceViolation(check, message);
-            if (fatal != null) {
-                violation.initCause(fatal.getCause() != null ? fatal.getCause() : fatal);
-            }
-            return violation;
+            return violations.composite(fatal);
         }
 
 
@@ -391,28 +658,40 @@ public final class JsepSequenceSubject implements TraceSubject {
             }
             var needed = needed(side);
             if (kind == Kind.DESCRIPTION) {
-                require(!needed.isPresent() || raised > 0, "jsep.negotiationneeded", () -> side.name
-                        + " " + what + " returned to stable without NegotiationNeeded while the W3C check is true: "
-                        + needed.orElse("") + " (W3C: \"Clear the negotiation-needed flag and update the "
-                        + "negotiation-needed flag\")");
-                side.flag = raised > 0;
+                // W3C "set a session description": on a return to stable the flag is updated, and the event fires
+                // again when it was set before and after; so one event exactly when the check is true
+                var expectedEvents = needed.isPresent() ? 1 : 0;
+                require(raised == expectedEvents, "jsep.negotiationneeded", () -> side.name + " " + what
+                        + " returned to stable and raised " + raised + " NegotiationNeeded events, expected "
+                        + expectedEvents + ": the W3C check is " + needed.map(reason -> "true: " + reason)
+                        .orElse("false") + " (W3C: \"update the negotiation-needed flag. If "
+                        + "connection.[[NegotiationNeeded]] was true both before and after this update, ... fire an "
+                        + "event named negotiationneeded\"; webrtc-pc 4.7.3)");
             } else {
-                var clear = !side.flag;
-                require(!needed.isPresent() || !clear || raised > 0, "jsep.negotiationneeded",
-                        () -> side.name + " " + what + " made a negotiation needed in stable, with the flag clear, "
-                                + "without NegotiationNeeded: " + needed.orElse("") + " (W3C 4.7.3)");
-                if (raised > 0) {
-                    side.flag = true;
-                }
+                // W3C 4.7.3 "update the negotiation-needed flag": a false check clears the flag and aborts, a set
+                // flag aborts, and only a true check with the flag clear sets it and fires the event
+                var expectedEvents = needed.isPresent() && !side.flag ? 1 : 0;
+                var flagged = side.flag;
+                require(raised == expectedEvents, "jsep.negotiationneeded", () -> side.name + " " + what
+                        + " raised " + raised + " NegotiationNeeded events in stable, expected " + expectedEvents
+                        + ": the W3C check is " + needed.map(reason -> "true: " + reason).orElse("false")
+                        + " and the flag was " + (flagged ? "set" : "clear") + " (webrtc-pc 4.7.3: \"If the result "
+                        + "of checking if negotiation is needed is false, clear the negotiation-needed flag ... and "
+                        + "abort these steps. If connection.[[NegotiationNeeded]] is already true, abort these "
+                        + "steps.\")");
             }
+            side.flag = needed.isPresent();
         }
 
         /// {@return why the W3C "check if negotiation is needed" (webrtc-pc 4.7.3) is true for a side in `stable`,
         /// empty when it is false}
         ///
-        /// It reads the API and the SDP of the current descriptions through [JsepSdp]. Where the algorithm can be
-        /// read two ways, the reading under which fewer negotiations are needed is taken, since an implementation
-        /// may need more (an implementation-specific negotiation).
+        /// It reads the API and the SDP of the current descriptions through [JsepSdp]. Two steps can be read two
+        /// ways, and each is read as the one under which fewer negotiations are needed: a stopped transceiver whose
+        /// section is "not yet rejected in [[CurrentLocalDescription]] or [[CurrentRemoteDescription]]" needs one
+        /// only while the section is rejected in neither, and a sending section that "doesn't contain a single
+        /// a=msid line" needs one only when it has none. An event raised under the other reading fails
+        /// `jsep.negotiationneeded`, a difference to judge against the W3C text, never one allowed here.
         private Optional<String> needed(Side side) {
             if (!side.restartCredentials.isEmpty()) {
                 return Optional.of("[[LocalIceCredentialsToReplace]] is not empty: restartIce() is not answered");
@@ -629,9 +908,10 @@ public final class JsepSequenceSubject implements TraceSubject {
 
         private void channel(Side side) {
             var label = "c" + (++side.counter);
-            call(side, "createDataChannel(" + label + ")", Kind.CHANGE, () -> side.pc().createDataChannel(label));
+            // the channel exists before W3C updates the negotiation-needed flag, so the model knows of it first
+            call(side, "createDataChannel(" + label + ")", Kind.CHANGE, () -> side.pc().createDataChannel(label),
+                    () -> side.dataCreated = true);
             reached("data-channel");
-            side.dataCreated = true;
         }
 
         private void restart(Side side) {
@@ -639,12 +919,14 @@ public final class JsepSequenceSubject implements TraceSubject {
             for (var description : List.of(side.pc().currentLocalDescription(), side.pc().pendingLocalDescription())) {
                 description.ifPresent(found -> credentials.addAll(ufrags(JsepSdp.parse(found.sdp()))));
             }
+            // W3C restartIce sets [[LocalIceCredentialsToReplace]] before it updates the negotiation-needed flag
             call(side, "restartIce()", Kind.CHANGE, () -> {
                 side.pc().restartIce();
                 return null;
+            }, () -> {
+                side.restartCredentials.clear();
+                side.restartCredentials.addAll(credentials);
             });
-            side.restartCredentials.clear();
-            side.restartCredentials.addAll(credentials);
         }
 
         private static Set<String> ufrags(JsepSdp sdp) {
@@ -691,6 +973,14 @@ public final class JsepSequenceSubject implements TraceSubject {
                 return;
             }
             var restart = (argument & 1) != 0;
+            JsepSdp first = null;
+            if ((argument & 4) != 0) {
+                var earlier = call(side, "createOffer(iceRestart " + restart + ")", Kind.QUIET,
+                        () -> side.pc().createOffer(new OfferOptions(restart)));
+                first = JsepSdp.parse(earlier.sdp());
+                side.created.add(Map.entry(true, first));
+                rule(() -> JsepRules.origin(side.name, side.created, side.applied));
+            }
             var offer = call(side, "createOffer(iceRestart " + restart + ")", Kind.QUIET,
                     () -> side.pc().createOffer(new OfferOptions(restart)));
             var sdp = JsepSdp.parse(offer.sdp());
@@ -699,6 +989,11 @@ public final class JsepSequenceSubject implements TraceSubject {
             var what = side.name + "'s offer";
             rule(() -> JsepRules.description(what, sdp));
             rule(() -> JsepRules.origin(side.name, side.created, side.applied));
+            if (first != null) {
+                reached("repeated-offer");
+                var earlier = first;
+                rule(() -> JsepRules.offerGrowth(what, earlier, sdp));
+            }
             checkOffer(side, what, sdp, restart || !side.restartCredentials.isEmpty(), state);
             if ((argument & 2) != 0) {
                 munge(side, offer);
@@ -793,33 +1088,88 @@ public final class JsepSequenceSubject implements TraceSubject {
             }
         }
 
-        /// Applies a copy of a created description with one security line changed, which must be refused.
+        /// An `a=crypto` line in the shape of RFC 4568 section 9.1's example, which a DTLS description never carries.
+        private static final String CRYPTO_LINE = "a=crypto:1 AES_CM_128_HMAC_SHA1_80 "
+                + "inline:PS1uQCVeeCFCanVmcjkpPywjNWhcYD0mXXtxaVBR|2^20|1:32";
+
+        /// Applies copies of a created description with its security lines munged, each of which must be refused
+        /// without a change: for each kind (`a=fingerprint`, `a=setup`, `a=ice-ufrag`, `a=ice-pwd`, `a=crypto`) the
+        /// first line changed and every line removed; then an `a=crypto` line added to the first media section, a
+        /// second `a=fingerprint` line added beside the first, and the hash function of the first `a=fingerprint`
+        /// swapped with its value kept.
         private void munge(Side side, JsepDescription description) {
-            var lines = new ArrayList<>(List.of(description.sdp().split("\r\n", -1)));
-            String changed = null;
-            String target = null;
-            var kinds = List.of("a=fingerprint:", "a=setup:", "a=ice-ufrag:", "a=ice-pwd:", "a=crypto:");
-            var start = side.counter++ % kinds.size();
-            for (var offset = 0; offset < kinds.size() && changed == null; offset++) {
-                var kind = kinds.get((start + offset) % kinds.size());
-                for (var index = 0; index < lines.size(); index++) {
-                    var line = lines.get(index);
-                    if (line.startsWith(kind)) {
-                        target = kind.substring(2, kind.length() - 1);
-                        changed = switch (target) {
-                            case "setup" -> line.endsWith("passive") ? "a=setup:active" : "a=setup:passive";
-                            default -> line.substring(0, line.length() - 1)
-                                    + (line.charAt(line.length() - 1) == 'A' ? 'B' : 'A');
-                        };
-                        lines.set(index, changed);
-                        break;
-                    }
+            var lines = List.of(description.sdp().split("\r\n", -1));
+            for (var kind : List.of("fingerprint", "setup", "ice-ufrag", "ice-pwd", "crypto")) {
+                var prefix = "a=" + kind + ":";
+                var index = first(lines, prefix);
+                if (index < 0) {
+                    continue;
+                }
+                var line = lines.get(index);
+                var edited = new ArrayList<>(lines);
+                edited.set(index, kind.equals("setup")
+                        ? line.endsWith("passive") ? "a=setup:active" : "a=setup:passive"
+                        : line.substring(0, line.length() - 1) + (line.charAt(line.length() - 1) == 'A' ? 'B' : 'A'));
+                refuseMunged(side, description, edited, "a changed a=" + kind + " line", "munged-edit/" + kind);
+                var removed = new ArrayList<>(lines);
+                removed.removeIf(candidate -> candidate.startsWith(prefix));
+                refuseMunged(side, description, removed, "every a=" + kind + " line removed",
+                        "munged-removal/" + kind);
+            }
+            var media = first(lines, "m=");
+            if (media >= 0) {
+                var added = new ArrayList<>(lines);
+                added.add(media + 1 + (media + 1 < lines.size() && lines.get(media + 1).startsWith("c=") ? 1 : 0),
+                        CRYPTO_LINE);
+                refuseMunged(side, description, added, "an a=crypto line added", "munged-add/crypto");
+            }
+            var fingerprint = first(lines, "a=fingerprint:");
+            var space = fingerprint < 0 ? -1 : lines.get(fingerprint).indexOf(' ');
+            if (space > 0) {
+                var line = lines.get(fingerprint);
+                var hash = line.substring("a=fingerprint:".length(), space);
+                var bytes = List.of(line.substring(space + 1).strip().split(":"));
+                var second = new ArrayList<>(lines);
+                second.add(fingerprint + 1, "a=fingerprint:" + hash + " " + fingerprintValue(bytes, bytes.size(), 1));
+                refuseMunged(side, description, second, "a second a=fingerprint line added",
+                        "munged-add/fingerprint");
+                var other = hash.equalsIgnoreCase("sha-384") ? "sha-512" : "sha-384";
+                var swapped = new ArrayList<>(lines);
+                swapped.set(fingerprint, "a=fingerprint:" + other + " "
+                        + fingerprintValue(bytes, other.equals("sha-384") ? 48 : 64, 0));
+                refuseMunged(side, description, swapped, "the a=fingerprint hash function swapped to " + other,
+                        "munged-hash/fingerprint");
+            }
+        }
+
+        /// {@return a well-formed fingerprint value of `length` bytes (RFC 8122 section 5: upper-case hexadecimal
+        /// pairs joined by colons) made of the bytes of `bytes` in turn, its last byte changed when `flip` is `1`}
+        private static String fingerprintValue(List<String> bytes, int length, int flip) {
+            var value = new ArrayList<String>();
+            for (var index = 0; index < length; index++) {
+                value.add(bytes.get(index % bytes.size()));
+            }
+            var last = Integer.parseInt(value.getLast(), 16) ^ flip;
+            value.set(length - 1, String.format(java.util.Locale.ROOT, "%02X", last));
+            return String.join(":", value);
+        }
+
+        /// {@return the index of the first line that starts with `prefix`, or `-1`}
+        private static int first(List<String> lines, String prefix) {
+            for (var index = 0; index < lines.size(); index++) {
+                if (lines.get(index).startsWith(prefix)) {
+                    return index;
                 }
             }
-            if (changed == null) {
-                return;
-            }
+            return -1;
+        }
+
+        /// Applies one munged copy of a created description, which must be refused with an
+        /// `InvalidModificationException` and change nothing.
+        private void refuseMunged(Side side, JsepDescription description, List<String> lines, String change,
+                                  String situation) {
             reached("munged-description");
+            reached(situation);
             var munged = new JsepDescription(description.type(), String.join("\r\n", lines));
             var before = side.state();
             var local = side.pc().localDescription().map(JsepDescription::sdp);
@@ -830,18 +1180,17 @@ public final class JsepSequenceSubject implements TraceSubject {
             } catch (RuntimeException exception) {
                 refusal = exception;
             }
-            var line = target;
             var thrown = refusal;
             require(thrown instanceof InvalidModificationException, "jsep.munging-refused", () -> side.name
-                    + " applied its " + description.type().value() + " with a changed a=" + line + " line: "
+                    + " applied its " + description.type().value() + " with " + change + ": "
                     + (thrown == null ? "accepted" : "refused with " + thrown) + " (RFC 9429 section 5.5, W3C "
                     + "InvalidModificationError)");
             var events = side.peer.drain();
             require(side.state() == before && side.pc().localDescription().map(JsepDescription::sdp)
                             .equals(local) && events.isEmpty(), "jsep.munging-refused", () -> side.name
-                    + " changed state on a refused description: " + before.value() + " -> " + side.state().value()
-                    + ", events " + events);
-            context.note(side.name + " refused a changed a=" + line + " line");
+                    + " changed state on a refused description with " + change + ": " + before.value() + " -> "
+                    + side.state().value() + ", events " + events);
+            context.note(side.name + " refused its " + description.type().value() + " with " + change);
         }
 
         private void deliver(Side side, int argument) {
@@ -928,7 +1277,6 @@ public final class JsepSequenceSubject implements TraceSubject {
                 }
             }
             events(side, "setRemoteDescription(" + message.type().value() + ")", Kind.DESCRIPTION, before);
-            usedMids.addAll(mids(sdp));
             if (message.type() != JsepType.OFFER) {
                 currentDirections(side, sdp, false);
             }
@@ -972,6 +1320,8 @@ public final class JsepSequenceSubject implements TraceSubject {
                 var currentAnswer = side.pc().currentLocalDescription().orElseThrow().type() == JsepType.ANSWER
                         ? local.get() : remote.get();
                 rule(() -> JsepRules.answerCredentials(what, offer, sdp, local.get(), remote.get(), currentAnswer));
+                var answeredBefore = side.pc().currentLocalDescription().orElseThrow().type() == JsepType.ANSWER;
+                rule(() -> JsepRules.dtlsRole(what, offer, sdp, local.get(), remote.get(), answeredBefore));
             }
             for (var index = 0; index < Math.min(offer.sections().size(), sdp.sections().size()); index++) {
                 var answered = sdp.sections().get(index);
@@ -1174,7 +1524,6 @@ public final class JsepSequenceSubject implements TraceSubject {
         private void appliedLocally(Side side, JsepSdp sdp) {
             side.applied.add(sdp);
             rule(() -> JsepRules.origin(side.name, side.created, side.applied));
-            usedMids.addAll(mids(sdp));
         }
 
         private static Set<String> mids(JsepSdp sdp) {
@@ -1210,6 +1559,10 @@ public final class JsepSequenceSubject implements TraceSubject {
             for (var description : List.of(side.currentLocal(), side.currentRemote())) {
                 description.ifPresent(found -> rule(() -> JsepRules.mappingStable(side.name + "'s current description", found,
                         payloadTypes, extensionIds)));
+                // a MID is used once a description that carries it is current: the MIDs of an offer replaced or
+                // rolled back before its answer were never negotiated, and a replacing offer keeps the MIDs its
+                // transceivers took from the offer it replaces (W3C createOffer reads transceiver.[[Mid]])
+                description.ifPresent(found -> usedMids.addAll(mids(found)));
             }
         }
 
@@ -1220,6 +1573,8 @@ public final class JsepSequenceSubject implements TraceSubject {
                 finish();
             } catch (TraceViolation fatal) {
                 throw composite(fatal);
+            } catch (RuntimeException thrown) {
+                throw composite(Violations.crashed("the end of the run", thrown));
             }
             if (!violations.isEmpty()) {
                 throw composite(null);
@@ -1300,19 +1655,16 @@ public final class JsepSequenceSubject implements TraceSubject {
                 if (section.rejected() || !section.rtp() || section.mid().isEmpty()) {
                     continue;
                 }
-                var atA = transceiver(a, section.mid());
-                var atB = transceiver(b, section.mid());
-                require(atA.isPresent() && atB.isPresent(), "jsep.sides-agree", () -> "the accepted "
-                        + "section " + section.mid().orElseThrow() + " has a transceiver on " + (atA.isPresent() ? "A"
-                        : "B") + " only (RFC 9429 section 5.10)");
-                var directionA = atA.get().currentDirection().map(TransceiverDirection::value);
-                var directionB = atB.get().currentDirection().map(TransceiverDirection::value);
-                require(directionA.isPresent() && directionB.isPresent()
-                                && directionA.get().equals(JsepSdp.reverse(directionB.get()))
-                                && atA.get().kind() == atB.get().kind(), "jsep.sides-agree",
-                        () -> "section " + section.mid().orElseThrow() + " is " + directionA + " on A and " + directionB
-                                + " on B, which are not each other's reverse (RFC 3264 section 6.1)");
+                var atA = transceiver(a, section.mid()).map(PairRun::endpoint);
+                var atB = transceiver(b, section.mid()).map(PairRun::endpoint);
+                rule(() -> JsepRules.sectionAgrees(section.mid().orElseThrow(), atA, atB));
             }
+        }
+
+        /// {@return a transceiver as `jsep.sides-agree` reads it}
+        private static JsepRules.Endpoint endpoint(RtpTransceiver transceiver) {
+            return new JsepRules.Endpoint(transceiver.kind() == MediaKind.AUDIO ? "audio" : "video",
+                    transceiver.currentDirection().map(TransceiverDirection::value));
         }
 
         @Override

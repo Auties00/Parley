@@ -33,22 +33,37 @@ final class JsepRules {
     /// Where the current thread counts what the rules judge: set by a run of [JsepSequenceSubject] for its thread.
     private static final ThreadLocal<Map<String, java.util.concurrent.atomic.LongAdder>> JUDGED = new ThreadLocal<>();
 
-    /// Counts every rule the current thread judges into `sink`, or stops counting when it is `null`.
+    /// What the current run judged so far, so that each check and situation counts once more under `runs:` the first
+    /// time a run judges it.
+    private static final ThreadLocal<Set<String>> JUDGED_IN_RUN = new ThreadLocal<>();
+
+    /// The prefix of the counts of runs: `runs:<check>` is the number of runs that judged the check at least once.
+    static final String RUNS = "runs:";
+
+    /// Counts every rule the current thread judges into `sink`, or stops counting when it is `null`; a run calls it
+    /// as it starts, which starts its own count of what it judged.
     ///
     /// @param sink the counts by check
     static void countInto(Map<String, java.util.concurrent.atomic.LongAdder> sink) {
         if (sink == null) {
             JUDGED.remove();
+            JUDGED_IN_RUN.remove();
         } else {
             JUDGED.set(sink);
+            JUDGED_IN_RUN.set(new HashSet<>());
         }
     }
 
-    /// Counts one judgement of `check` on the current thread, if it counts.
+    /// Counts one judgement of `check` on the current thread, if it counts, and the run under `runs:` the first time
+    /// it judges `check`.
     static void judged(String check) {
         var sink = JUDGED.get();
         if (sink != null) {
             sink.computeIfAbsent(check, _ -> new java.util.concurrent.atomic.LongAdder()).increment();
+            var run = JUDGED_IN_RUN.get();
+            if (run != null && run.add(check)) {
+                sink.computeIfAbsent(RUNS + check, _ -> new java.util.concurrent.atomic.LongAdder()).increment();
+            }
         }
     }
 
@@ -99,7 +114,7 @@ final class JsepRules {
     /// Checks the header extension identifiers of one description (`rtp.extmap-ids`): each id at most once per
     /// section (RFC 8285 section 5: "each ID in this range MUST be used only once for each media section"), and in
     /// a BUNDLE group, which is one identifier space, one id per extension and one extension per id (RFC 8285
-    /// section 6: "it MUST use the same ID in all of these m= lines").
+    /// section 7: "it MUST use the same ID in all of these m= lines").
     static void extmapIds(String what, JsepSdp sdp) {
         for (var index = 0; index < sdp.sections().size(); index++) {
             var section = sdp.sections().get(index);
@@ -125,11 +140,11 @@ final class JsepRules {
                     var id = idOf.putIfAbsent(extmap.extension(), extmap.id());
                     require(id == null || id == extmap.id(), "rtp.extmap-ids", () -> what + " gives "
                             + extmap.extension() + " the ids " + id + " and " + extmap.id() + " in one BUNDLE group "
-                            + "(RFC 8285 section 6)");
+                            + "(RFC 8285 section 7)");
                     var extension = extensionOf.putIfAbsent(extmap.id(), extmap.extension());
                     require(extension == null || extension.equals(extmap.extension()),
                             "rtp.extmap-ids", () -> what + " gives the id " + extmap.id() + " to " + extension
-                                    + " and " + extmap.extension() + " in one BUNDLE group (RFC 8285 section 6)");
+                                    + " and " + extmap.extension() + " in one BUNDLE group (RFC 8285 section 7)");
                 }
             }
         }
@@ -170,12 +185,86 @@ final class JsepRules {
         }
     }
 
+    /// Checks every `a=ice-ufrag` and `a=ice-pwd` line, at session and media level, against the grammar of RFC 8839
+    /// section 5.4 (`ice.credentials-grammar`): `ufrag = 4*256ice-char`, `password = 22*256ice-char`, with `ice-char =
+    /// ALPHA / DIGIT / "+" / "/"` (section 5.1).
+    static void iceCredentialsGrammar(String what, JsepSdp sdp) {
+        for (var line : sdp.lines()) {
+            var name = line.attributeName();
+            var minimum = switch (name) {
+                case "ice-ufrag" -> 4;
+                case "ice-pwd" -> 22;
+                default -> -1;
+            };
+            if (minimum < 0) {
+                continue;
+            }
+            var value = line.attributeValue().orElse("");
+            var valid = value.length() >= minimum && value.length() <= 256
+                    && value.chars().allMatch(JsepRules::iceChar);
+            require(valid, "ice.credentials-grammar", () -> what + " has a=" + name + ":" + value + ", "
+                    + value.length() + " characters, which is no " + (name.equals("ice-ufrag") ? "ufrag = 4*256ice-char"
+                    : "password = 22*256ice-char") + " (RFC 8839 sections 5.1 and 5.4)");
+        }
+    }
+
+    /// {@return whether a character is an `ice-char` of RFC 8839 section 5.1: `ALPHA / DIGIT / "+" / "/"`}
+    private static boolean iceChar(int character) {
+        return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
+                || (character >= '0' && character <= '9') || character == '+' || character == '/';
+    }
+
+    /// Checks that no attribute line appears twice, identically, at session level or in one media section
+    /// (`sdp.no-duplicate-lines`). This is an invariant rather than a clause: an identical second line says nothing
+    /// the first did not, every attribute JSEP writes (RFC 9429 sections 5.2.1 and 5.3.1: one `a=rtcp-fb` line "for
+    /// each RTCP feedback mechanism", one `a=extmap` line "for each RTP header extension") is written once for what it
+    /// describes, and a description that repeats lines can grow without bound.
+    static void noDuplicateLines(String what, JsepSdp sdp) {
+        var scopes = new ArrayList<List<JsepSdp.Line>>();
+        scopes.add(sdp.session());
+        for (var section : sdp.sections()) {
+            scopes.add(section.lines());
+        }
+        for (var index = 0; index < scopes.size(); index++) {
+            var seen = new HashSet<String>();
+            var where = index == 0 ? "at session level" : "in media section " + (index - 1);
+            for (var line : scopes.get(index)) {
+                if (line.type() != 'a') {
+                    continue;
+                }
+                require(seen.add(line.value()), "sdp.no-duplicate-lines", () -> what + " has the line " + line
+                        + " twice " + where);
+            }
+        }
+    }
+
     /// The rules of one description, whatever its type.
     static void description(String what, JsepSdp sdp) {
         grammar(what, sdp);
         midsUnique(what, sdp);
         extmapIds(what, sdp);
         bundleSingleSession(what, sdp);
+        iceCredentialsGrammar(what, sdp);
+        noDuplicateLines(what, sdp);
+    }
+
+    /// Checks two offers a side created one after the other with nothing changed in between (`sdp.offer-growth`):
+    /// the second has no more lines than the first, candidates and the `o=` line aside. This is an invariant: offers
+    /// of one unchanged state describe one session (RFC 9429 section 5.2.2 increments the version only "if the offer
+    /// might differ"), so the size of a description is bounded by what the API asked for, not by how often it was
+    /// created.
+    static void offerGrowth(String what, JsepSdp first, JsepSdp second) {
+        var before = significantLines(first);
+        var after = significantLines(second);
+        require(after <= before, "sdp.offer-growth", () -> what + " has " + after + " lines where the offer created "
+                + "just before it, with nothing changed in between, has " + before);
+    }
+
+    /// {@return the number of lines of a description other than its `o=` line and its candidates}
+    private static long significantLines(JsepSdp sdp) {
+        return sdp.lines().stream().filter(line -> line.type() != 'o'
+                && !line.attributeName().equals("candidate") && !line.attributeName().equals("end-of-candidates"))
+                .count();
     }
 
     /// Checks the shape of an answer against its offer (`jsep.answer-shape`): the same number of `m=` lines with the
@@ -289,6 +378,7 @@ final class JsepRules {
             if (answered.rejected() || offered.rejected()) {
                 continue;
             }
+            judged("situation:answer-direction/" + offer.direction(offered) + "/" + own);
             var expected = JsepSdp.intersect(own, JsepSdp.reverse(offer.direction(offered)));
             var actual = answer.direction(answered);
             require(expected.equals(actual), "jsep.answer-direction", () -> what + " section "
@@ -298,10 +388,13 @@ final class JsepRules {
         }
     }
 
-    /// Checks the header extensions of an answer against its offer (`rtp.extmap-answer`, RFC 8285 section 6): an
-    /// answered extension keeps the offered id ("the same identifier MUST be used for the same offered extension in
-    /// the answer"), one offered `sendonly` is answered `recvonly` or `inactive`, and one offered `recvonly` is
-    /// answered `sendonly` or `inactive` ("the extension MUST be marked as recvonly", "MUST be marked as sendonly").
+    /// Checks the header extensions of an answer against its offer (`rtp.extmap-answer`): every answered extension
+    /// is one the offer has in that section (RFC 9429 section 5.3.1: "For each RTP header extension supported by the
+    /// application and present in the offer, an "a=extmap" line"; RFC 8285 section 7 lets an answerer remove an
+    /// offered extension, never add one), an answered extension keeps the offered id (RFC 8285 section 7: "the same
+    /// identifier MUST be used for the same offered extension in the answer"), one offered `sendonly` is answered
+    /// `recvonly` or `inactive`, and one offered `recvonly` is answered `sendonly` or `inactive` ("the extension MUST
+    /// be marked as "recvonly"", "MUST be marked as "sendonly"").
     static void answerExtmaps(String what, JsepSdp offer, JsepSdp answer) {
         for (var index = 0; index < Math.min(offer.sections().size(), answer.sections().size()); index++) {
             var offered = offer.sections().get(index);
@@ -311,6 +404,10 @@ final class JsepRules {
             }
             var at = index;
             for (var extmap : answered.extmaps()) {
+                require(offered.extmaps().stream().anyMatch(candidate -> candidate.uri().equals(extmap.uri())),
+                        "rtp.extmap-answer", () -> what + " section " + at + " answers the extension " + extmap.uri()
+                                + " with id " + extmap.id() + ", which the offered section does not have (RFC 9429 "
+                                + "section 5.3.1, RFC 8285 section 7)");
                 var match = offered.extmaps().stream()
                         .filter(candidate -> candidate.extension().equals(extmap.extension())).findFirst();
                 if (match.isEmpty()) {
@@ -318,7 +415,7 @@ final class JsepRules {
                 }
                 require(match.get().id() == extmap.id(), "rtp.extmap-answer", () -> what + " section "
                         + at + " answers " + extmap.extension() + ", offered with id " + match.get().id()
-                        + ", with id " + extmap.id() + " (RFC 8285 section 6)");
+                        + ", with id " + extmap.id() + " (RFC 8285 section 7)");
                 var allowed = switch (match.get().direction()) {
                     case "sendonly" -> Set.of("recvonly", "inactive");
                     case "recvonly" -> Set.of("sendonly", "inactive");
@@ -326,7 +423,7 @@ final class JsepRules {
                 };
                 require(allowed.contains(extmap.direction()), "rtp.extmap-answer", () -> what
                         + " section " + at + " answers " + extmap.extension() + ", offered "
-                        + match.get().direction() + ", as " + extmap.direction() + " (RFC 8285 section 6)");
+                        + match.get().direction() + ", as " + extmap.direction() + " (RFC 8285 section 7)");
             }
         }
     }
@@ -417,13 +514,18 @@ final class JsepRules {
     /// lines (RFC 3264 section 8: "the new SDP MUST have at least N m= lines"); every section of the current
     /// descriptions keeps its place, media type and `a=mid` (RFC 9429 section 5.2.2: "Each a=mid line MUST stay the
     /// same") unless it was rejected and is recycled, which gives it a MID never used before (section 5.2.2:
-    /// "including a new MID value"); and no rejected slot is left unused while a new media section is appended
-    /// (section 5.2.2: "If any RtpTransceiver has been added and there exists an m= section with a zero port in the
-    /// current local description or the current remote description, that m= section MUST be recycled").
+    /// "including a new MID value"); a rejected section that keeps its MID is offered again as itself, rejected and
+    /// of its media type, since a section that carries media again is a recycled one and takes a new MID (section
+    /// 5.2.2: a stopped transceiver's section is generated "with the port set to zero", a recycled one "as if the m=
+    /// section were being added to the session description (including a new MID value)"); and no rejected slot is
+    /// left unused while a new media section is appended (section 5.2.2: "If any RtpTransceiver has been added and
+    /// there exists an m= section with a zero port in the current local description or the current remote
+    /// description, that m= section MUST be recycled").
     ///
     /// @param current  the current local description
     /// @param remote   the current remote description
-    /// @param usedMids every MID of the session's descriptions so far
+    /// @param usedMids every MID of a description that was current on either side so far: an offer replaced or
+    ///                 rolled back before its answer negotiated none of its MIDs
     static void offerSections(String what, JsepSdp offer, JsepSdp current, JsepSdp remote, Set<String> usedMids) {
         require(offer.sections().size() >= current.sections().size(), "jsep.offer-sections",
                 () -> what + " has " + offer.sections().size() + " m= lines after a session of "
@@ -444,8 +546,15 @@ final class JsepRules {
                 require(now.mid().isEmpty() || !usedMids.contains(now.mid().get()),
                         "jsep.offer-sections", () -> what + " recycles section " + at + " with the MID "
                                 + now.mid().orElse("") + ", used before in the session (RFC 9429 section 5.2.2)");
-            } else if (now.rejected()) {
-                unused.add(index);
+            } else {
+                require(now.rejected() && now.media().equals(before.media()), "jsep.offer-sections", () -> what
+                        + " section " + at + " keeps the MID " + before.mid().orElse("(none)") + " of a rejected "
+                        + before.media() + " section and offers it as " + (now.rejected() ? "a rejected " : "a live ")
+                        + now.media() + " section: a recycled section takes a new MID, and one not recycled stays "
+                        + "rejected (RFC 9429 section 5.2.2)");
+                if (now.rejected()) {
+                    unused.add(index);
+                }
             }
         }
         var appended = 0;
@@ -461,6 +570,37 @@ final class JsepRules {
         require(offer.sessionLine('s').equals(current.sessionLine('s'))
                 && offer.sessionLine('t').equals(current.sessionLine('t')), "jsep.offer-sections", () -> what
                 + " changes the s= or t= line (RFC 9429 section 5.2.2: \"The s= and t= lines MUST stay the same\")");
+    }
+
+    /// A transceiver as `jsep.sides-agree` reads it through the API: its kind and its current direction, empty when
+    /// it has none.
+    ///
+    /// @param kind             `audio` or `video`
+    /// @param currentDirection the current direction, such as `sendonly`
+    record Endpoint(String kind, Optional<String> currentDirection) {
+    }
+
+    /// Checks one accepted RTP section of the current answer once both sides are stable and the channel is empty
+    /// (`jsep.sides-agree`): each side has a transceiver associated with it (RFC 9429 section 5.10: applying an
+    /// answer associates every accepted section with a transceiver), both of its kind, with current directions that
+    /// are each other's reverse (RFC 3264 section 6.1). A section with a transceiver on one side only is judged on
+    /// that alone, since the other side has nothing to compare.
+    ///
+    /// @param mid the section's MID
+    /// @param atA the transceiver of side A associated with it, empty for none
+    /// @param atB the transceiver of side B associated with it, empty for none
+    static void sectionAgrees(String mid, Optional<Endpoint> atA, Optional<Endpoint> atB) {
+        require(atA.isPresent() && atB.isPresent(), "jsep.sides-agree", () -> "the accepted section " + mid
+                + " has a transceiver on " + (atA.isPresent() ? "A only" : atB.isPresent() ? "B only" : "neither side")
+                + " (RFC 9429 section 5.10)");
+        var directionA = atA.get().currentDirection();
+        var directionB = atB.get().currentDirection();
+        require(directionA.isPresent() && directionB.isPresent()
+                        && directionA.get().equals(JsepSdp.reverse(directionB.get()))
+                        && atA.get().kind().equals(atB.get().kind()), "jsep.sides-agree",
+                () -> "section " + mid + " is " + atA.get().kind() + " " + directionA.orElse("(no direction)")
+                        + " on A and " + atB.get().kind() + " " + directionB.orElse("(no direction)")
+                        + " on B, which are not each other's reverse (RFC 3264 section 6.1)");
     }
 
     /// Checks the section of a stopped transceiver in a subsequent offer (`jsep.offer-stopped`, RFC 9429 section
@@ -585,6 +725,82 @@ final class JsepRules {
         }
     }
 
+    /// {@return the identification-tag of the transport a section uses in a description: the first tag of the BUNDLE
+    /// group that holds it in `answer`, which decides what is bundled (RFC 9143 section 7.3.1: the answerer-tagged
+    /// section), else its own}
+    private static String transportTag(JsepSdp answer, String mid) {
+        return answer.groupOf(mid).map(List::getFirst).orElse(mid);
+    }
+
+    /// Checks the DTLS association of a subsequent answer against the current descriptions (`jsep.dtls-role`, RFC
+    /// 8842 sections 5.3 and 5.5). An offer requires a new association when its `a=tls-id` or its `a=fingerprint` set
+    /// differs from the offerer's in the current descriptions (sections 3.1 and 5.5). For an offer that does not, an
+    /// answer that keeps its `a=tls-id`, and so the association, keeps the role and the fingerprints (section 5.3:
+    /// "the answerer MUST insert an SDP "setup" attribute with an attribute value that does not change the previously
+    /// negotiated DTLS roles, as well as one or more SDP "fingerprint" attributes values that do not change the
+    /// previously sent fingerprint set"); an accepted section of an offer with a new `a=tls-id` gets a new one in the
+    /// answer too (section 5.3: "the answerer MUST insert in the associated answer an SDP "tls-id" attribute with a
+    /// new unique attribute value"). A section whose transport changed (moved into or out of a BUNDLE group, or
+    /// under another tag) is another association and is not judged, nor one without an `a=tls-id` in the current
+    /// descriptions.
+    ///
+    /// @param created        the answer
+    /// @param currentLocal   the answerer's current local description
+    /// @param currentRemote  the answerer's current remote description
+    /// @param answeredBefore whether the current local description is an answer, so the answerer answered before
+    static void dtlsRole(String what, JsepSdp offer, JsepSdp created, JsepSdp currentLocal, JsepSdp currentRemote,
+                         boolean answeredBefore) {
+        var previousAnswer = answeredBefore ? currentLocal : currentRemote;
+        for (var index = 0; index < Math.min(offer.sections().size(), created.sections().size()); index++) {
+            var answered = created.sections().get(index);
+            var offered = offer.sections().get(index);
+            var mid = answered.mid();
+            if (mid.isEmpty() || answered.rejected() || offered.rejected()) {
+                continue;
+            }
+            var tag = transportTag(created, mid.get());
+            if (!tag.equals(transportTag(previousAnswer, mid.get()))) {
+                continue;
+            }
+            var own = currentLocal.section(tag);
+            var peer = currentRemote.section(tag);
+            var offeredTransport = offer.section(tag);
+            var answeredTransport = created.section(tag);
+            if (own.isEmpty() || peer.isEmpty() || offeredTransport.isEmpty() || answeredTransport.isEmpty()
+                    || own.get().rejected() || peer.get().rejected()) {
+                continue;
+            }
+            var ownTls = currentLocal.inherited(own.get(), "tls-id");
+            var peerTls = currentRemote.inherited(peer.get(), "tls-id");
+            var negotiatedSetup = previousAnswer.inherited(answeredBefore ? own.get() : peer.get(), "setup");
+            if (ownTls.isEmpty() || peerTls.isEmpty()
+                    || !(negotiatedSetup.equals("active") || negotiatedSetup.equals("passive"))) {
+                continue;
+            }
+            var role = answeredBefore ? negotiatedSetup : negotiatedSetup.equals("active") ? "passive" : "active";
+            var offerTls = offer.inherited(offeredTransport.get(), "tls-id");
+            var newTls = !offerTls.equals(peerTls);
+            var newFingerprints = !Set.copyOf(offer.inheritedAll(offeredTransport.get(), "fingerprint"))
+                    .equals(Set.copyOf(currentRemote.inheritedAll(peer.get(), "fingerprint")));
+            var answerTls = created.inherited(answeredTransport.get(), "tls-id");
+            var answerSetup = created.inherited(answeredTransport.get(), "setup");
+            var ownFingerprints = Set.copyOf(currentLocal.inheritedAll(own.get(), "fingerprint"));
+            var answerFingerprints = Set.copyOf(created.inheritedAll(answeredTransport.get(), "fingerprint"));
+            if (newTls) {
+                require(!answerTls.equals(ownTls), "jsep.dtls-role", () -> what + " section " + mid.get()
+                        + " accepts an offer with the new a=tls-id:" + offerTls + " and keeps its a=tls-id:" + ownTls
+                        + " (RFC 8842 section 5.3)");
+            } else if (!newFingerprints && answerTls.equals(ownTls)) {
+                require(answerSetup.equals(role) && answerFingerprints.equals(ownFingerprints), "jsep.dtls-role",
+                        () -> what + " section " + mid.get() + " keeps a=tls-id:" + ownTls + " for an offer that keeps "
+                                + "the association, and answers a=setup:" + answerSetup + (answerSetup.equals(role)
+                                ? "" : " where its negotiated role is " + role)
+                                + (answerFingerprints.equals(ownFingerprints) ? "" : " with the fingerprints "
+                                + answerFingerprints + " where it sent " + ownFingerprints) + " (RFC 8842 section 5.3)");
+            }
+        }
+    }
+
     /// Checks the `o=` line of the descriptions one side created, in order (`jsep.origin`): every field but
     /// `<sess-version>` stays the same (RFC 9429 sections 5.2.2 and 5.3.2: "The fields of the o= line MUST stay the
     /// same except for the <session-version> field"); two calls of `createOffer` in a row give the same version only
@@ -649,7 +865,7 @@ final class JsepRules {
     /// Records the payload types and header extension ids of a current description, failing when one changes
     /// meaning within a media stream (`jsep.mapping-stable`): RFC 3264 section 8.3.2 ("the mapping from a
     /// particular dynamic payload type number to a particular codec within that media stream MUST NOT change for
-    /// the duration of a session ... in any offers or answers") and RFC 8285 section 6 ("Identifier values in the
+    /// the duration of a session ... in any offers or answers") and RFC 8285 section 7 ("Identifier values in the
     /// valid range MUST NOT be altered (remapped)").
     ///
     /// @param payloadTypes the session's payload type mappings, by MID, updated
@@ -674,12 +890,12 @@ final class JsepRules {
                 var before = ids.putIfAbsent(extmap.extension(), extmap.id());
                 require(before == null || before == extmap.id(), "jsep.mapping-stable",
                         () -> what + " gives " + extmap.extension() + " the id " + extmap.id() + " in section "
-                                + mid.get() + ", which the session gave the id " + before + " (RFC 8285 section 6)");
+                                + mid.get() + ", which the session gave the id " + before + " (RFC 8285 section 7)");
                 for (var other : ids.entrySet()) {
                     require(other.getKey().equals(extmap.extension()) || other.getValue() != extmap.id(),
                             "jsep.mapping-stable", () -> what + " gives the id " + extmap.id() + " of "
                                     + other.getKey() + " to " + extmap.extension() + " in section " + mid.get()
-                                    + " (RFC 8285 section 6)");
+                                    + " (RFC 8285 section 7)");
                 }
             }
         }

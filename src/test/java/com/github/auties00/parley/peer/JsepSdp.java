@@ -351,22 +351,31 @@ record JsepSdp(String text, List<Line> lines, boolean crlf, List<Line> session, 
     /// else that of the first section of its BUNDLE group that has one (RFC 8839 section 5.4, RFC 9143 section
     /// 7.1.3), or an empty string}
     String ufrag(Section section) {
-        return credential(section, "ice-ufrag");
+        return inherited(section, "ice-ufrag");
     }
 
     /// {@return the ICE password that applies to a section, read as [#ufrag(Section)] reads the fragment}
     String pwd(Section section) {
-        return credential(section, "ice-pwd");
+        return inherited(section, "ice-pwd");
     }
 
-    private String credential(Section section, String name) {
-        var own = section.attribute(name);
-        if (own.isPresent()) {
-            return own.get();
+    /// {@return the value of the first `a=<name>` line that applies to a section, read as [#ufrag(Section)] reads the
+    /// fragment, or an empty string}
+    String inherited(Section section, String name) {
+        var all = inheritedAll(section, name);
+        return all.isEmpty() ? "" : all.getFirst();
+    }
+
+    /// {@return the values of the `a=<name>` lines that apply to a section: its own, else the session's, else those
+    /// of the first section of its BUNDLE group that has any (RFC 8866 section 5.13, RFC 9143 section 7.1.3)}
+    List<String> inheritedAll(Section section, String name) {
+        var own = section.attributes(name);
+        if (!own.isEmpty()) {
+            return own;
         }
         var shared = sessionAttributes(name);
         if (!shared.isEmpty()) {
-            return shared.getFirst();
+            return shared;
         }
         var mid = section.mid();
         if (mid.isPresent()) {
@@ -375,13 +384,13 @@ record JsepSdp(String text, List<Line> lines, boolean crlf, List<Line> session, 
                     for (var tag : group) {
                         var other = section(tag);
                         if (other.isPresent() && other.get().has(name)) {
-                            return other.get().attribute(name).orElseThrow();
+                            return other.get().attributes(name);
                         }
                     }
                 }
             }
         }
-        return "";
+        return List.of();
     }
 
     /// {@return the stream ids of a section's `a=msid` lines, without the `-` of a track in no stream (RFC 8830

@@ -1,0 +1,16 @@
+# fails jsep.ice-credentials (NEW-jsep-3 of the known failures): A offers an ICE restart, then, with that offer still
+# pending, creates and applies another offer without the IceRestart option; the second offer keeps the credentials of
+# the pending restart offer, not those of the current local description that RFC 9429 section 5.2.2 says it keeps
+# ("Each a=ice-ufrag and a=ice-pwd line MUST stay the same, unless ... the IceRestart option ... was specified").
+# Whether a restart still pending counts is a reading for the owner to settle
+# found by JsepSequenceTraceTest, scenario 367591444 of campaign 0, shrunk
+trace jsep-pair
+seed 0x595918614b4cd8f0
+delivery SCHEDULED
+forward none
+backward none
+step add-b 41 0
+step offer-b 0 0
+step deliver-a 0 0
+step offer-a 1 0
+step offer-a 0 0
