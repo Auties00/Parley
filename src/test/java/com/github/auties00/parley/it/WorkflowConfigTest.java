@@ -141,7 +141,7 @@ class WorkflowConfigTest {
             assertTrue(!classes.isEmpty(), "no test class " + name);
             var draws = false;
             for (var source : classes) {
-                draws |= FUZZ_CALL.matcher(Files.readString(source)).find();
+                draws |= CAMPAIGN_CALL.matcher(Files.readString(source)).find();
             }
             assertTrue(draws, name + " draws from FuzzInputs");
         }
@@ -430,14 +430,18 @@ class WorkflowConfigTest {
     /// a string.
     private static final Pattern FUZZ_CALL = Pattern.compile("(?<!\")(FuzzInputs\\.random|TraceCampaign\\.cases)\\(");
 
-    /// {@return the test classes that draw from `FuzzInputs`, directly or through the trace campaign, except the
-    /// harness's own test}
+    /// A [#FUZZ_CALL], or the creation of a model check (`harness.model.ModelCheck`), whose families draw their seeds
+    /// from `FuzzInputs`: what makes a test class one of the fuzz campaign's.
+    private static final Pattern CAMPAIGN_CALL = Pattern.compile("(?<!\")(FuzzInputs\\.random|TraceCampaign\\.cases|new ModelCheck)\\(");
+
+    /// {@return the test classes that draw from `FuzzInputs`, directly, through the trace campaign or through a model
+    /// check, except the harness's own test}
     private static Set<String> fuzzTests() throws IOException {
         var names = new TreeSet<String>();
         try (var sources = Files.walk(Path.of("src", "test", "java"))) {
             for (var source : sources.filter(path -> path.toString().endsWith("Test.java")).toList()) {
                 var name = source.getFileName().toString().replace(".java", "");
-                if (!name.equals("FuzzInputsTest") && FUZZ_CALL.matcher(Files.readString(source)).find()) {
+                if (!name.equals("FuzzInputsTest") && CAMPAIGN_CALL.matcher(Files.readString(source)).find()) {
                     names.add(name);
                 }
             }
