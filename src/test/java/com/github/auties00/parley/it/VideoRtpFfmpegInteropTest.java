@@ -1,5 +1,6 @@
 package com.github.auties00.parley.it;
 
+import com.github.auties00.parley.accounting.InTestReruns;
 import com.github.auties00.parley.media.Codec;
 import com.github.auties00.parley.media.EncodedFrame;
 import com.github.auties00.parley.media.MediaKind;
@@ -11,6 +12,7 @@ import com.github.auties00.parley.rtp.rtcp.Bye;
 import com.github.auties00.parley.rtp.rtcp.ReceiverReport;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -55,7 +57,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /// case skips, or fails a required run), to the pictures FFmpeg decodes from the file. Parley to FFmpeg: Parley's
 /// packetizer sends the file's frames to FFmpeg's RTP demuxer, described by an SDP file, which must decode them to the
 /// same pictures. In H.264 packetization mode 0 both sides must send single NAL unit packets only (RFC 6184 section
-/// 6.2).
+/// 6.2). Parley's packets of each frame must be the fewest the payload size allows (see [PacketCounts]), only the last
+/// of them may carry the marker bit, and its VP8 descriptors must leave `N` clear, since the application named no frame
+/// non-reference (RFC 7741 section 4.2).
+///
+/// A stream FFmpeg's socket dropped datagrams of is sent again, at most three times; every repeat is recorded through
+/// [InTestReruns], so the build lists it by name and fails on it like any rerun.
 ///
 /// The tests run only in the `interop` Maven profile. FFmpeg is `parley.test.ffmpeg` or `PARLEY_TEST_FFMPEG`, else
 /// `ffmpeg` on the `PATH`; a case skips when FFmpeg is missing or lacks the encoder or the payload format (AV1 needs
@@ -66,6 +73,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class VideoRtpFfmpegInteropTest {
     /// The largest datagram either side sends: FFmpeg's `pkt_size`, and Parley's payload size plus the RTP header.
     private static final int PACKET_SIZE = 1200;
+
+    /// The length of an RTP header without CSRCs or extensions (RFC 3550 section 5.1), which Parley's packets carry.
+    private static final int RTP_HEADER_LENGTH = 12;
 
     /// The payload type, the first dynamic one, which FFmpeg's muxer picks too.
     private static final int PAYLOAD_TYPE = 96;
@@ -258,22 +268,21 @@ class VideoRtpFfmpegInteropTest {
         for (var index = 0; index < datagrams.size(); index++) {
             var datagram = datagrams.get(index);
             assertTrue(datagram.length <= PACKET_SIZE, "datagram of " + datagram.length + " bytes");
-            var packet = RtpPacket.parseOwned(datagram);
             if (source.format() == Format.H264_SINGLE_NAL) {
-                assertSingleNalUnitPacket(packet.payload(), "FFmpeg's packet " + index);
+                assertSingleNalUnitPacket(RtpHeaders.payload(datagram), "FFmpeg's packet " + index);
             }
             if (index > 0) {
-                assertEquals((packets.getLast().sequence() + 1) & 0xFFFF, packet.sequence(),
-                        "no datagram lost or reordered on the loopback interface");
+                assertEquals((RtpHeaders.sequence(datagrams.get(index - 1)) + 1) & 0xFFFF,
+                        RtpHeaders.sequence(datagram), "no datagram lost or reordered on the loopback interface");
             }
-            packets.add(packet);
+            packets.add(RtpPacket.parseOwned(datagram.clone()));
         }
         var receivePath = new ManualReceivePath(source.format().payloadFormat(), true);
         var rebuilt = receivePath.receive(packets);
         assertEquals(expected.size(), rebuilt.size(), "every frame rebuilt");
         assertEquals(0, receivePath.keyFrameRequests(), "no key frame requested on a complete stream");
         assertEquals(0, receivePath.retransmissionRequests(), "no retransmission requested on a complete stream");
-        var firstTimestamp = rebuilt.getFirst().rtpTimestamp();
+        var firstTimestamp = RtpHeaders.timestamp(datagrams.getFirst());
         for (var index = 0; index < expected.size(); index++) {
             var frame = expected.get(index);
             var picture = rebuilt.get(index);
@@ -305,7 +314,7 @@ class VideoRtpFfmpegInteropTest {
     @ParameterizedTest(name = "{0}")
     @MethodSource("sources")
     @DisplayName("sends frames FFmpeg's RTP demuxer rebuilds and decodes to the pictures of the original stream")
-    void parleyToFfmpeg(Source source) throws Exception {
+    void parleyToFfmpeg(Source source, TestInfo info) throws Exception {
         requireSupport(source);
         var file = directory.resolve("source." + source.format().fileMuxer());
         var arguments = encodeArguments(source);
@@ -319,7 +328,12 @@ class VideoRtpFfmpegInteropTest {
         var started = System.nanoTime();
         List<String> received = null;
         for (var attempt = 0; attempt < 3 && received == null; attempt++) {
-            received = sendToFfmpeg(source, packets, frames.size(), attempt);
+            var sent = sendToFfmpeg(source, packets, attempt);
+            received = sent.pictures();
+            if (received == null && attempt < 2) {
+                InTestReruns.record(VideoRtpFfmpegInteropTest.class, "parleyToFfmpeg", info.getDisplayName(),
+                        "attempt " + (attempt + 1) + " sent again: " + sent.failure());
+            }
         }
         assertNotNull(received, () -> "FFmpeg never received the whole stream in 3 attempts (it could not bind its"
                 + " port, or its socket dropped datagrams on the loopback interface): " + lastLog());
@@ -450,7 +464,7 @@ class VideoRtpFfmpegInteropTest {
     /// {@return the RTP packets of the frames, from Parley's packetizer, numbered across the 16-bit sequence wrap and
     /// timestamped across the 32-bit timestamp wrap}
     private static List<byte[]> packetize(Format format, List<SourceFrame> frames) {
-        var config = PacketizerConfig.defaults().withMaxPayloadSize(PACKET_SIZE - RtpPacket.FIXED_HEADER_LENGTH);
+        var config = PacketizerConfig.defaults().withMaxPayloadSize(PACKET_SIZE - RTP_HEADER_LENGTH);
         var packetizer = format.payloadFormat().packetizer(config);
         var packets = new ArrayList<byte[]>();
         var sequence = 65_400;
@@ -462,13 +476,29 @@ class VideoRtpFfmpegInteropTest {
                 encoded = encoded.withMetadata(nonFlexibleVp9(frame.keyFrame()));
             }
             var payloads = packetizer.packetize(encoded);
-            for (var payload : payloads) {
+            var what = "Parley's packets of frame " + frame.pts();
+            for (var index = 0; index < payloads.size(); index++) {
+                var payload = payloads.get(index);
+                assertEquals(index == payloads.size() - 1, payload.marker(), what + ", packet " + index + ": the marker"
+                        + " bit is set on the last packet of the frame and on no other (RFC 6184 5.1, RFC 7741 4.1,"
+                        + " RFC 9628 4.1, AV1 RTP 4.1)");
                 if (format == Format.H264_SINGLE_NAL) {
                     assertSingleNalUnitPacket(payload.payload(), "Parley's packet of frame " + frame.pts());
                 }
+                if (format == Format.VP8) {
+                    assertEquals(0, payload.payload().get(0) & 0x20, what + ": the application named no frame"
+                            + " non-reference, so N is clear (RFC 7741 4.2)");
+                }
                 packets.add(ManualReceivePath.write(payload, PAYLOAD_TYPE, sequence++, timestamp, SSRC));
             }
-            assertTrue(payloads.getLast().marker(), "the last packet of a frame carries the marker bit");
+            var bytes = payloads.stream().map(PacketCounts::bytes).toList();
+            switch (format) {
+                case VP8 -> PacketCounts.checkVp8(bytes, frame.data().length, config.maxPayloadSize(), what);
+                case AV1 -> PacketCounts.checkAv1(bytes, VideoBitstreams.av1Elements(frame.data()),
+                        config.maxPayloadSize(), what);
+                case H264, H264_SINGLE_NAL -> PacketCounts.checkH264(bytes, config.maxPayloadSize(), what);
+                case VP9 -> PacketCounts.checkVp9(bytes, frame.data().length, config.maxPayloadSize(), what);
+            }
         }
         for (var packet : packets) {
             assertTrue(packet.length <= PACKET_SIZE, "packet of " + packet.length + " bytes");
@@ -500,14 +530,21 @@ class VideoRtpFfmpegInteropTest {
                 Optional.empty(), OptionalLong.empty(), List.of());
     }
 
+    /// One attempt to send a stream to FFmpeg.
+    ///
+    /// @param pictures the MD5s of the pictures FFmpeg decoded, or `null` when the attempt failed
+    /// @param failure  why it failed, or `null` when it did not
+    record Attempt(List<String> pictures, String failure) {
+    }
+
     /// Starts FFmpeg on an SDP description, waits until it listens, sends the packets and an RTCP BYE, and returns
-    /// the MD5s of the pictures it decoded, or `null` when FFmpeg could not bind the port or its socket dropped
-    /// datagrams.
+    /// the MD5s of the pictures it decoded, or the failure when FFmpeg exited before it bound the port or its socket
+    /// dropped datagrams.
     ///
     /// A datagram the loopback interface drops when FFmpeg's receive buffer is full is no fault of Parley's packets;
-    /// FFmpeg's RTP demuxer reports the sequence gap it leaves (`RTP: missed N packets`), and the stream is sent again,
-    /// so a gap never reaches the comparison of the pictures.
-    private List<String> sendToFfmpeg(Source source, List<byte[]> packets, int frames, int attempt)
+    /// FFmpeg's RTP demuxer reports the sequence gap it leaves (`RTP: missed N packets`), and the caller sends the
+    /// stream again, so a gap never reaches the comparison of the pictures.
+    private Attempt sendToFfmpeg(Source source, List<byte[]> packets, int attempt)
             throws IOException, InterruptedException {
         var port = freePortPair();
         var sdp = directory.resolve("stream-" + attempt + ".sdp");
@@ -531,7 +568,8 @@ class VideoRtpFfmpegInteropTest {
             var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
             while (!listening(port + 1)) {
                 if (!process.isAlive()) {
-                    return null;
+                    return new Attempt(null, "FFmpeg exited with status " + process.exitValue() + " before it bound"
+                            + " port " + port + ": " + Files.readString(log, StandardCharsets.UTF_8).strip());
                 }
                 assertTrue(System.nanoTime() < deadline, "FFmpeg never bound the RTP port");
                 Thread.sleep(50);
@@ -574,11 +612,12 @@ class VideoRtpFfmpegInteropTest {
         }
         var output = ExternalTool.FFMPEG.finish(process, log);
         if (output.contains("RTP: missed ")) {
-            System.out.printf("parley -> ffmpeg %s: attempt %d lost datagrams on the loopback interface, sent again:"
-                    + " %s%n", source, attempt + 1, output.strip());
-            return null;
+            System.out.printf("parley -> ffmpeg %s: attempt %d lost datagrams on the loopback interface: %s%n", source,
+                    attempt + 1, output.strip());
+            return new Attempt(null, "FFmpeg's socket dropped datagrams on the loopback interface: "
+                    + output.lines().filter(line -> line.contains("RTP: missed ")).findFirst().orElseThrow().strip());
         }
-        return ExternalTool.pictureHashes(raw, source.width(), source.height());
+        return new Attempt(ExternalTool.pictureHashes(raw, source.width(), source.height()), null);
     }
 
     /// {@return the output of the last FFmpeg run on an SDP description}

@@ -160,6 +160,150 @@ final class VideoBitstreams {
         return (frame[0] & 0x01) == 0;
     }
 
+    /// Which reference buffers decoding a VP8 frame writes, read from its frame header (RFC 6386 sections 9.7, 9.8 and
+    /// 19.2). A key frame writes all three. The probability updates a frame keeps for the frames after it
+    /// (`refresh_entropy_probs`) are not judged: telling whether a frame carries any needs the token probability
+    /// updates that follow the header.
+    ///
+    /// @param keyFrame         whether the frame is a key frame
+    /// @param refreshGolden    `refresh_golden_frame`
+    /// @param refreshAlternate `refresh_alternate_frame`
+    /// @param copyToGolden     `copy_buffer_to_golden`, `0` for no copy
+    /// @param copyToAlternate  `copy_buffer_to_alternate`, `0` for no copy
+    /// @param refreshLast      `refresh_last`
+    record Vp8References(boolean keyFrame, boolean refreshGolden, boolean refreshAlternate, int copyToGolden,
+                         int copyToAlternate, boolean refreshLast) {
+        /// {@return whether decoding the frame leaves every reference buffer as it was, so no later frame can depend on
+        /// it through one}
+        boolean writesNoBuffer() {
+            return !keyFrame && !refreshGolden && !refreshAlternate && copyToGolden == 0 && copyToAlternate == 0
+                    && !refreshLast;
+        }
+    }
+
+    /// {@return the reference buffers a VP8 frame writes, read from the frame header in its first partition through
+    /// the boolean decoder of RFC 6386 section 7}
+    ///
+    /// @spec https://www.rfc-editor.org/rfc/rfc6386.html#section-19.2 RFC 6386 section 19.2: Frame Header
+    static Vp8References vp8References(byte[] frame) {
+        var keyFrame = vp8KeyFrame(frame);
+        var header = new BoolDecoder(frame, keyFrame ? 10 : 3);
+        if (keyFrame) {
+            header.literal(1);
+            header.literal(1);
+        }
+        if (header.flag()) {
+            var updateMap = header.flag();
+            if (header.flag()) {
+                header.literal(1);
+                for (var segment = 0; segment < 4; segment++) {
+                    header.optionalSigned(7);
+                }
+                for (var segment = 0; segment < 4; segment++) {
+                    header.optionalSigned(6);
+                }
+            }
+            if (updateMap) {
+                for (var probability = 0; probability < 3; probability++) {
+                    if (header.flag()) {
+                        header.literal(8);
+                    }
+                }
+            }
+        }
+        header.literal(1);
+        header.literal(6);
+        header.literal(3);
+        if (header.flag() && header.flag()) {
+            for (var delta = 0; delta < 8; delta++) {
+                header.optionalSigned(6);
+            }
+        }
+        header.literal(2);
+        header.literal(7);
+        for (var delta = 0; delta < 5; delta++) {
+            header.optionalSigned(4);
+        }
+        if (keyFrame) {
+            return new Vp8References(true, true, true, 0, 0, true);
+        }
+        var refreshGolden = header.flag();
+        var refreshAlternate = header.flag();
+        var copyToGolden = refreshGolden ? 0 : header.literal(2);
+        var copyToAlternate = refreshAlternate ? 0 : header.literal(2);
+        header.literal(1);
+        header.literal(1);
+        header.literal(1);
+        return new Vp8References(false, refreshGolden, refreshAlternate, copyToGolden, copyToAlternate,
+                header.flag());
+    }
+
+    /// The boolean entropy decoder of VP8 (RFC 6386 section 7.3), reading zeros past the end.
+    ///
+    /// @spec https://www.rfc-editor.org/rfc/rfc6386.html#section-7.3 RFC 6386 section 7.3: Actual Implementation
+    private static final class BoolDecoder {
+        private final byte[] data;
+        private int position;
+        private int value;
+        private int range = 255;
+        private int bitCount;
+
+        BoolDecoder(byte[] data, int offset) {
+            this.data = data;
+            this.value = next(offset) << 8 | next(offset + 1);
+            this.position = offset + 2;
+        }
+
+        private int next(int index) {
+            return index < data.length ? data[index] & 0xFF : 0;
+        }
+
+        boolean bool(int probability) {
+            var split = 1 + (((range - 1) * probability) >> 8);
+            var bigSplit = split << 8;
+            boolean bit;
+            if (value >= bigSplit) {
+                bit = true;
+                range -= split;
+                value -= bigSplit;
+            } else {
+                bit = false;
+                range = split;
+            }
+            while (range < 128) {
+                value = (value << 1) & 0xFFFF;
+                range <<= 1;
+                if (++bitCount == 8) {
+                    bitCount = 0;
+                    value |= next(position++);
+                }
+            }
+            return bit;
+        }
+
+        /// {@return `L(1)`, a one-bit flag at probability one half}
+        boolean flag() {
+            return bool(128);
+        }
+
+        /// {@return `L(n)`, an unsigned number of `bits` bits at probability one half, most significant bit first}
+        int literal(int bits) {
+            var result = 0;
+            for (var bit = 0; bit < bits; bit++) {
+                result = result << 1 | (flag() ? 1 : 0);
+            }
+            return result;
+        }
+
+        /// Reads a flag and, when it is set, a magnitude of `bits` bits and a sign.
+        void optionalSigned(int bits) {
+            if (flag()) {
+                literal(bits);
+                literal(1);
+            }
+        }
+    }
+
     /// {@return whether a VP9 frame, or the first frame of a superframe, is a key frame, from its uncompressed header
     /// (VP9 bitstream section 6.2)}
     static boolean vp9KeyFrame(byte[] frame) {

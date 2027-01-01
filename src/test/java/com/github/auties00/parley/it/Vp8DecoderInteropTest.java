@@ -3,6 +3,7 @@ package com.github.auties00.parley.it;
 import com.github.auties00.parley.media.Codec;
 import com.github.auties00.parley.media.EncodedFrame;
 import com.github.auties00.parley.media.MediaKind;
+import com.github.auties00.parley.media.Vp8FrameMetadata;
 import com.github.auties00.parley.payload.PacketizedPayload;
 import com.github.auties00.parley.payload.PacketizerConfig;
 import com.github.auties00.parley.payload.Vp8Format;
@@ -22,6 +23,9 @@ import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.TreeSet;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -35,12 +39,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /// of Parley and of each other, to exactly the pictures of the stream the encoder wrote.
 ///
 /// FFmpeg's libvpx encodes the test pattern the way a real-time sender does: periodic key frames and a key frame
-/// forced mid-stream as the answer to a key frame request (a PLI). Each frame goes through Parley's packetizer at the
-/// default payload size and is reassembled twice: by Parley's receive path (the
-/// [com.github.auties00.parley.jitter.VideoFrameAssembler] over the VP8 depacketizer) and by an RFC 7741 depacketizer
-/// written here, which also checks every payload descriptor against the RFC's rules. Both must rebuild every frame
-/// byte for byte, and both streams must decode, in FFmpeg's own VP8 decoder and in libvpx, to the pictures FFmpeg
-/// decodes from the encoder's file.
+/// forced mid-stream as the answer to a key frame request (a PLI), and in one stream two temporal layers, whose upper
+/// layer frames write no reference buffer. Each frame goes through Parley's packetizer at the default payload size and
+/// is reassembled twice: by Parley's receive path (the [com.github.auties00.parley.jitter.VideoFrameAssembler] over
+/// the VP8 depacketizer) and by an RFC 7741 depacketizer written here, which also checks every payload descriptor
+/// against the RFC's rules. Both must rebuild every frame byte for byte, and both streams must decode, in FFmpeg's own
+/// VP8 decoder and in libvpx, to the pictures FFmpeg decodes from the encoder's file. The packets of a frame must be
+/// the fewest the payload size allows (see [PacketCounts]).
+///
+/// The descriptor's `N` bit is judged against the frame header (RFC 6386 sections 9.7 and 9.8, read by
+/// [VideoBitstreams#vp8References(byte\[\])]): a packet may mark a frame droppable only when decoding it writes no
+/// reference buffer, and a frame whose application said nothing about it is not marked (RFC 7741 section 4.2: a sender
+/// that does not know sets `N` to zero). The upper layer frames of the layered stream are handed to the packetizer as
+/// non-reference frames, which must then carry `N`. The picture id of the main cases starts at `0x7FF0`, through the
+/// first frame's metadata, so the packetizer's own numbering of the later frames crosses the 15-bit wrap in every run;
+/// the key frame request cases keep the packetizer's random start.
 ///
 /// The tests run only in the `interop` Maven profile, with FFmpeg found as [ExternalTool#FFMPEG] says; a case skips
 /// when FFmpeg, libvpx's encoder or a decoder is missing, unless `parley.interop.required` is set.
@@ -86,20 +99,30 @@ class Vp8DecoderInteropTest {
         }
     }
 
+    /// The picture id of the first frame of the main cases, sixteen frames before the 15-bit wrap.
+    private static final int FIRST_PICTURE_ID = 0x7FF0;
+
     /// One encoded stream.
     ///
     /// @param width   the picture width
     /// @param height  the picture height
     /// @param bitrate the target bitrate, in kbit/s
-    record Source(int width, int height, int bitrate) {
+    /// @param layered whether libvpx encodes two temporal layers, the upper one writing no reference buffer
+    record Source(int width, int height, int bitrate, boolean layered) {
+        /// Creates a stream of one layer.
+        Source(int width, int height, int bitrate) {
+            this(width, height, bitrate, false);
+        }
+
         @Override
         public String toString() {
-            return width + "x" + height + " at " + bitrate + " kbit/s";
+            return width + "x" + height + " at " + bitrate + " kbit/s" + (layered ? " in two temporal layers" : "");
         }
     }
 
     static Stream<Arguments> cases() {
-        var sources = List.of(new Source(352, 288, 500), new Source(640, 480, 1200), new Source(1280, 720, 2500));
+        var sources = List.of(new Source(352, 288, 500), new Source(640, 480, 1200), new Source(1280, 720, 2500),
+                new Source(352, 288, 500, true));
         var cases = new ArrayList<Arguments>();
         for (var decoder : Decoder.values()) {
             for (var source : sources) {
@@ -122,33 +145,29 @@ class Vp8DecoderInteropTest {
                     decoder + " and FFmpeg agree on the encoder's stream");
         }
 
-        var payloads = packetize(frames);
+        var nonReference = nonReference(source, frames);
+        var payloads = packetize(frames, nonReference, true);
         var multiPacket = payloads.stream().filter(frame -> frame.size() > 1).count();
         assertTrue(multiPacket > 0, "some frames span several packets");
 
         var parley = new ManualReceivePath(new Vp8Format(Codec.vp8()), true).receive(packets(payloads, -1));
         assertEquals(FRAMES, parley.size(), "Parley rebuilt every frame");
-        var independent = new ArrayList<byte[]>();
-        Integer previousPictureId = null;
-        for (var index = 0; index < FRAMES; index++) {
-            var depacketized = independentDepacketize(payloads.get(index), "frame " + index);
-            if (previousPictureId != null) {
-                assertEquals(depacketized.pictureIdMask() & (previousPictureId + 1), depacketized.pictureId(),
-                        "frame " + index + ": the picture id increases by one for each frame (RFC 7741 4.2)");
-            }
-            previousPictureId = depacketized.pictureId();
-            independent.add(depacketized.frame());
-        }
+        var independent = independentDepacketize(frames, nonReference, payloads);
+        assertEquals(FIRST_PICTURE_ID, independent.getFirst().pictureId(), "the first frame carries the picture id"
+                + " its metadata names");
+        assertTrue(independent.stream().anyMatch(frame -> frame.pictureId() == 0), "the picture ids cross the 15-bit"
+                + " wrap");
         for (var index = 0; index < FRAMES; index++) {
             assertArrayEquals(frames.get(index), parley.get(index).toByteArray(), "Parley, frame " + index);
-            assertArrayEquals(frames.get(index), independent.get(index), "independent, frame " + index);
+            assertArrayEquals(frames.get(index), independent.get(index).frame(), "independent, frame " + index);
             assertEquals(timestamp(index), parley.get(index).rtpTimestamp(), "Parley, frame " + index + " timestamp");
             assertEquals(VideoBitstreams.vp8KeyFrame(frames.get(index)), parley.get(index).keyFrame(),
                     "Parley, frame " + index + " key frame flag");
         }
 
         var parleyFile = write("parley.ivf", source, parley.stream().map(EncodedFrame::toByteArray).toList());
-        var independentFile = write("independent.ivf", source, independent);
+        var independentFile = write("independent.ivf", source, independent.stream().map(Depacketized::frame)
+                .toList());
         assertEquals(reference, decoder.decode(parleyFile, source.width(), source.height()),
                 decoder + " decodes Parley's reassembly to the encoder's pictures");
         assertEquals(reference, decoder.decode(independentFile, source.width(), source.height()),
@@ -165,7 +184,8 @@ class Vp8DecoderInteropTest {
         var frames = encode(source);
         var reference = ExternalTool.ffmpegDecode(directory.resolve("source.ivf"), null, "vp8", source.width(),
                 source.height());
-        var payloads = packetize(frames);
+        var payloads = packetize(frames, new boolean[FRAMES], false);
+        independentDepacketize(frames, new boolean[FRAMES], payloads);
         // Lost early enough for the key frame request to go out before the key frame answering it arrives: the
         // frames after it complete once the lost numbers are given up, after three 100 ms round trips
         var lost = PLI_FRAME - 22;
@@ -206,35 +226,82 @@ class Vp8DecoderInteropTest {
         ExternalTool.FFMPEG.require();
         ExternalTool.requireEncoder("libvpx");
         var file = directory.resolve("source.ivf");
-        ExternalTool.FFMPEG.run(List.of("-f", "lavfi", "-i", "testsrc2=size=" + source.width() + "x" + source.height()
-                        + ":rate=30", "-frames:v", String.valueOf(FRAMES), "-pix_fmt", "yuv420p", "-c:v", "libvpx",
-                "-deadline", "realtime", "-cpu-used", "8", "-threads", "1", "-lag-in-frames", "0", "-b:v",
-                source.bitrate() + "k", "-g", "30", "-keyint_min", "30", "-force_key_frames",
-                "expr:eq(n," + PLI_FRAME + ")", "-f", "ivf", file.toString()), directory.resolve("encode.log"));
+        var arguments = new ArrayList<>(List.of("-f", "lavfi", "-i", "testsrc2=size=" + source.width() + "x"
+                        + source.height() + ":rate=30", "-frames:v", String.valueOf(FRAMES), "-pix_fmt", "yuv420p",
+                "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-threads", "1", "-lag-in-frames", "0",
+                "-b:v", source.bitrate() + "k", "-g", "30", "-keyint_min", "30", "-force_key_frames",
+                "expr:eq(n," + PLI_FRAME + ")"));
+        if (source.layered()) {
+            // libvpx's two-layer pattern: the upper layer frames neither update nor reference the golden and
+            // alternate frames, and do not update the last frame
+            arguments.addAll(List.of("-ts-parameters", "ts_number_layers=2:ts_target_bitrate="
+                    + source.bitrate() / 2 + "," + source.bitrate() + ":ts_rate_decimator=2,1:ts_periodicity=2"
+                    + ":ts_layer_id=0,1:ts_layering_mode=2"));
+        }
+        arguments.addAll(List.of("-f", "ivf", file.toString()));
+        ExternalTool.FFMPEG.run(arguments, directory.resolve("encode.log"));
         var frames = VideoBitstreams.readIvf(file).stream().map(VideoBitstreams.IvfFrame::data).toList();
         assertEquals(FRAMES, frames.size(), "libvpx wrote one frame per picture");
         var keyFrames = IntStream.range(0, FRAMES).filter(index -> VideoBitstreams.vp8KeyFrame(frames.get(index)))
                 .boxed().toList();
         assertTrue(keyFrames.size() >= 3 && keyFrames.getFirst() == 0 && keyFrames.contains(PLI_FRAME),
                 "the stream carries the first, the requested and a periodic key frame: " + keyFrames);
+        // A misread frame header would read the refresh flags at random: one layer updates the last frame on every
+        // frame, and two layers leave every reference buffer alone on some
+        var writingNothing = frames.stream().filter(frame -> VideoBitstreams.vp8References(frame).writesNoBuffer())
+                .count();
+        if (source.layered()) {
+            assertTrue(writingNothing >= FRAMES / 3, "the upper layer frames write no reference buffer: "
+                    + writingNothing + " of " + FRAMES + " do");
+        } else {
+            assertTrue(frames.stream().allMatch(frame -> VideoBitstreams.vp8References(frame).refreshLast()),
+                    "every frame of one layer updates the last frame");
+        }
         return frames;
     }
 
+    /// {@return for each frame whether the application tells the packetizer it is a non-reference frame: the frames
+    /// of the layered stream that write no reference buffer, and no frame of a stream of one layer}
+    private static boolean[] nonReference(Source source, List<byte[]> frames) {
+        var nonReference = new boolean[frames.size()];
+        if (source.layered()) {
+            for (var index = 0; index < frames.size(); index++) {
+                nonReference[index] = VideoBitstreams.vp8References(frames.get(index)).writesNoBuffer();
+            }
+        }
+        return nonReference;
+    }
+
     /// {@return the payloads of each frame, from Parley's packetizer at the default payload size}
-    private static List<List<PacketizedPayload>> packetize(List<byte[]> frames) {
-        var packetizer = new Vp8Format(Codec.vp8()).packetizer(PacketizerConfig.defaults());
+    ///
+    /// A frame goes out as the application hands it over: with metadata that marks it non-reference when
+    /// `nonReference` says so, and, when `seeded`, the first one with the picture id [#FIRST_PICTURE_ID], which the
+    /// packetizer numbers on from; every other frame without metadata of its own.
+    private static List<List<PacketizedPayload>> packetize(List<byte[]> frames, boolean[] nonReference,
+                                                            boolean seeded) {
+        var config = PacketizerConfig.defaults();
+        var packetizer = new Vp8Format(Codec.vp8()).packetizer(config);
         var payloads = new ArrayList<List<PacketizedPayload>>();
         for (var index = 0; index < frames.size(); index++) {
             var frame = frames.get(index);
-            var framePayloads = packetizer.packetize(EncodedFrame.of(MediaKind.VIDEO, ByteBuffer.wrap(frame),
-                    timestamp(index), VideoBitstreams.vp8KeyFrame(frame)));
+            var encoded = EncodedFrame.of(MediaKind.VIDEO, ByteBuffer.wrap(frame), timestamp(index),
+                    VideoBitstreams.vp8KeyFrame(frame));
+            if (nonReference[index] || (seeded && index == 0)) {
+                var metadata = new Vp8FrameMetadata(OptionalInt.empty(), 15, OptionalInt.empty(), OptionalInt.empty(),
+                        false, OptionalInt.empty(), nonReference[index], Optional.empty(), OptionalLong.empty(),
+                        List.of());
+                encoded = encoded.withMetadata(seeded && index == 0 ? metadata.withPictureId(FIRST_PICTURE_ID)
+                        : metadata);
+            }
+            var framePayloads = packetizer.packetize(encoded);
             for (var payload = 0; payload < framePayloads.size(); payload++) {
-                assertTrue(framePayloads.get(payload).length() <= PacketizerConfig.DEFAULT_PAYLOAD_SIZE,
-                        "payload over the size");
+                assertTrue(framePayloads.get(payload).length() <= config.maxPayloadSize(), "payload over the size");
                 assertEquals(payload == framePayloads.size() - 1, framePayloads.get(payload).marker(),
                         "frame " + index + ": the marker bit is set on the last packet of the frame, and only there"
                                 + " (RFC 7741 4.1)");
             }
+            PacketCounts.checkVp8(framePayloads.stream().map(PacketCounts::bytes).toList(), frame.length,
+                    config.maxPayloadSize(), "frame " + index);
             payloads.add(framePayloads);
         }
         return payloads;
@@ -267,17 +334,49 @@ class Vp8DecoderInteropTest {
     /// @param frame         the frame's bytes
     /// @param pictureId     the picture id its packets carry
     /// @param pictureIdMask the largest picture id of the field's width, `0x7F` or `0x7FFF`
-    record Depacketized(byte[] frame, int pictureId, int pictureIdMask) {
+    /// @param nonReference  the `N` bit its packets carry
+    record Depacketized(byte[] frame, int pictureId, int pictureIdMask, boolean nonReference) {
+    }
+
+    /// Reassembles every frame of a stream as an RFC 7741 receiver does (see
+    /// [#independentDepacketize(List, String)]) and checks what the descriptors say about the stream: the picture id
+    /// increases by one from frame to frame, modulo its width, and the `N` bit marks exactly the frames the
+    /// application named non-reference, none of which writes a reference buffer.
+    ///
+    /// @spec https://www.rfc-editor.org/rfc/rfc7741.html#section-4.2 RFC 7741 section 4.2: VP8 Payload Descriptor
+    /// @spec https://www.rfc-editor.org/rfc/rfc6386.html#section-9.7 RFC 6386 section 9.7: Refresh Golden Frame and Altref Frame
+    private static List<Depacketized> independentDepacketize(List<byte[]> frames, boolean[] nonReference,
+                                                             List<List<PacketizedPayload>> payloads) {
+        var result = new ArrayList<Depacketized>();
+        for (var index = 0; index < payloads.size(); index++) {
+            var depacketized = independentDepacketize(payloads.get(index), "frame " + index);
+            if (!result.isEmpty()) {
+                var previous = result.getLast().pictureId();
+                assertEquals(depacketized.pictureIdMask() & (previous + 1), depacketized.pictureId(),
+                        "frame " + index + ": the picture id increases by one for each frame (RFC 7741 4.2)");
+            }
+            assertEquals(nonReference[index], depacketized.nonReference(), "frame " + index + ": the N bit is set"
+                    + " exactly on the frames the application named non-reference; a sender that does not know"
+                    + " leaves it clear (RFC 7741 4.2)");
+            if (depacketized.nonReference()) {
+                assertTrue(VideoBitstreams.vp8References(frames.get(index)).writesNoBuffer(), "frame " + index
+                        + " is marked droppable but writes a reference buffer (RFC 6386 9.7, 9.8)");
+            }
+            result.add(depacketized);
+        }
+        return result;
     }
 
     /// Reassembles the payloads of one frame as an RFC 7741 receiver does, independently of Parley, and checks each
     /// payload descriptor: the reserved bits clear, the first packet starting partition 0 with `S` set, no later
-    /// packet claiming to start the frame again, and one picture id, present in every packet, for the whole frame.
+    /// packet claiming to start the frame again, and one picture id, present in every packet, and one `N` bit for the
+    /// whole frame.
     ///
     /// @spec https://www.rfc-editor.org/rfc/rfc7741.html#section-4.2 RFC 7741 section 4.2: VP8 Payload Descriptor
     private static Depacketized independentDepacketize(List<PacketizedPayload> payloads, String what) {
         var out = new ByteArrayOutputStream();
         Integer pictureId = null;
+        Boolean nonReference = null;
         var mask = 0;
         for (var index = 0; index < payloads.size(); index++) {
             var payload = payloads.get(index);
@@ -291,6 +390,12 @@ class Vp8DecoderInteropTest {
             assertEquals(0, first & 0x08, where + ": the second R bit is clear");
             var start = (first & 0x10) != 0;
             var partition = first & 0x07;
+            var droppable = (first & 0x20) != 0;
+            if (nonReference == null) {
+                nonReference = droppable;
+            } else {
+                assertEquals(nonReference, droppable, where + ": every packet of a frame carries its N bit");
+            }
             if (index == 0) {
                 assertTrue(start && partition == 0, where + ": the first packet starts partition 0 with S set");
             } else {
@@ -327,7 +432,7 @@ class Vp8DecoderInteropTest {
             assertTrue(offset < packet.length, where + ": the packet carries VP8 payload after its descriptor");
             out.write(packet, offset, packet.length - offset);
         }
-        return new Depacketized(out.toByteArray(), pictureId, mask);
+        return new Depacketized(out.toByteArray(), pictureId, mask, nonReference);
     }
 
     /// {@return an IVF file in the test's directory holding frames}

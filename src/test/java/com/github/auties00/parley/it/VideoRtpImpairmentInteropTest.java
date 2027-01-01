@@ -4,7 +4,6 @@ import com.github.auties00.parley.it.VideoRtpFfmpegInteropTest.Format;
 import com.github.auties00.parley.it.VideoRtpFfmpegInteropTest.Source;
 import com.github.auties00.parley.it.VideoRtpFfmpegInteropTest.SourceFrame;
 import com.github.auties00.parley.media.EncodedFrame;
-import com.github.auties00.parley.rtp.RtpFormatException;
 import com.github.auties00.parley.rtp.RtpPacket;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -37,7 +36,8 @@ import static org.junit.jupiter.api.Assertions.fail;
 /// impairment drops it, delays it past later packets or delivers it twice. Nobody answers a retransmission or key frame
 /// request, so a lost packet stays lost and the stream recovers only at its next periodic key frame.
 ///
-/// The judges are the encoder's file and FFmpeg's decoders, never Parley:
+/// The judges are the encoder's file and FFmpeg's decoders, never Parley; each datagram is placed in the file by its
+/// sequence number and timestamp read from its bytes (RFC 3550 section 5.1), not by Parley's parser:
 /// - every frame Parley hands out is a frame of the file, byte for byte (OBU for OBU, NAL unit for NAL unit), each
 ///   at most once, in the file's order;
 /// - every frame whose packets all arrived, and whose predecessors back to the last key frame all arrived too, is
@@ -77,6 +77,10 @@ class VideoRtpImpairmentInteropTest {
 
     /// One millisecond, in nanoseconds.
     private static final long MILLIS = 1_000_000L;
+
+    /// How long after the last packet of its frame a frame is replayed whole: past the next four frames, as a late
+    /// copy over a slower path arrives long after the frame was handed out.
+    private static final long REPLAY_NANOS = 150 * MILLIS;
 
     @TempDir
     Path directory;
@@ -125,6 +129,8 @@ class VideoRtpImpairmentInteropTest {
                         "-usage realtime -cpu-used 8 -b:v 1200k -g 30 -keyint_min 30 -threads 1"));
         var impairments = List.of(
                 new Impairment("reordered and duplicated, nothing lost", VideoRtpImpairmentInteropTest::shuffled),
+                new Impairment("every packet again after its frame and 150 ms later, its marker once more after the"
+                        + " next key frame", VideoRtpImpairmentInteropTest::duplicated),
                 new Impairment("a packet inside a delta frame lost",
                         sent -> losing(sent, packetOf(sent, deltaFrame(sent, 10, 3), Packet.MIDDLE))),
                 new Impairment("the first packet of a delta frame lost",
@@ -218,7 +224,7 @@ class VideoRtpImpairmentInteropTest {
         }
 
         var released = new ManualReceivePath(source.format().payloadFormat(), true).receiveAt(arrivals);
-        var firstTimestamp = RtpPacket.parseOwned(sent.getFirst().datagram().clone()).timestamp();
+        var firstTimestamp = RtpHeaders.timestamp(sent.getFirst().datagram());
         var releasedIndices = new ArrayList<Integer>();
         for (var frame : released) {
             var ticks = (frame.rtpTimestamp() - firstTimestamp) & 0xFFFF_FFFFL;
@@ -263,24 +269,23 @@ class VideoRtpImpairmentInteropTest {
 
     /// {@return the datagrams FFmpeg sent, each with its frame and the time the modelled sender sends it: a frame's
     /// packets in a burst at its frame time}
-    private static List<Sent> schedule(Format format, List<SourceFrame> frames, List<byte[]> datagrams)
-            throws RtpFormatException {
+    private static List<Sent> schedule(Format format, List<SourceFrame> frames, List<byte[]> datagrams) {
         assertTrue(!datagrams.isEmpty(), "FFmpeg sent the stream");
-        var firstTimestamp = RtpPacket.parseOwned(datagrams.getFirst().clone()).timestamp();
+        var firstTimestamp = RtpHeaders.timestamp(datagrams.getFirst());
         var indices = new int[datagrams.size()];
         var counts = new int[FRAMES];
         for (var index = 0; index < datagrams.size(); index++) {
             var datagram = datagrams.get(index);
             assertTrue(datagram.length <= PACKET_SIZE, "datagram of " + datagram.length + " bytes");
-            var packet = RtpPacket.parseOwned(datagram.clone());
             if (index > 0) {
-                assertEquals((RtpPacket.parseOwned(datagrams.get(index - 1).clone()).sequence() + 1) & 0xFFFF,
-                        packet.sequence(), "no datagram lost or reordered on the loopback interface");
+                assertEquals((RtpHeaders.sequence(datagrams.get(index - 1)) + 1) & 0xFFFF,
+                        RtpHeaders.sequence(datagram), "no datagram lost or reordered on the loopback interface");
             }
             if (format == Format.H264_SINGLE_NAL) {
-                VideoRtpFfmpegInteropTest.assertSingleNalUnitPacket(packet.payload(), "FFmpeg's packet " + index);
+                VideoRtpFfmpegInteropTest.assertSingleNalUnitPacket(RtpHeaders.payload(datagram),
+                        "FFmpeg's packet " + index);
             }
-            var ticks = (packet.timestamp() - firstTimestamp) & 0xFFFF_FFFFL;
+            var ticks = (RtpHeaders.timestamp(datagram) - firstTimestamp) & 0xFFFF_FFFFL;
             assertEquals(0, ticks % FRAME_TICKS, "FFmpeg timestamps whole frames");
             var frame = (int) (ticks / FRAME_TICKS);
             assertTrue(frame < FRAMES, "FFmpeg sent a packet after the file's last frame");
@@ -365,6 +370,43 @@ class VideoRtpImpairmentInteropTest {
             }
             if (index % 13 == 7) {
                 deliveries.add(new Delivery(index, time + 80 * MILLIS));
+            }
+        }
+        return deliveries;
+    }
+
+    /// {@return every datagram delivered at its sending time, again 1 ms after the last packet of its frame (before the
+    /// next frame is sent), a third time [#REPLAY_NANOS] after that last packet, when its frame was handed out and the
+    /// frames of the next 100 ms arrived, and its frame's marker packet once more 2 ms after the last packet of the next
+    /// key frame}
+    ///
+    /// Nothing is lost, so every frame must be handed out exactly once: a copy that arrives after its frame is
+    /// complete, a replay of every packet of a frame already handed out, or a copy that arrives after the key frame that
+    /// follows it, must neither complete the frame again nor start a new one (RFC 3550 section 5.1: the sequence number
+    /// lets a receiver detect duplicates).
+    private static List<Delivery> duplicated(List<Sent> sent) {
+        var frameEnds = new long[FRAMES];
+        var markers = new int[FRAMES];
+        for (var index = 0; index < sent.size(); index++) {
+            var datagram = sent.get(index);
+            frameEnds[datagram.frame()] = Math.max(frameEnds[datagram.frame()], datagram.sentNanos());
+            if (datagram.position() == datagram.count() - 1) {
+                markers[datagram.frame()] = index;
+            }
+        }
+        var deliveries = new ArrayList<Delivery>();
+        for (var index = 0; index < sent.size(); index++) {
+            var datagram = sent.get(index);
+            deliveries.add(new Delivery(index, datagram.sentNanos()));
+            var again = frameEnds[datagram.frame()] + MILLIS;
+            assertTrue(again < (datagram.frame() + 1) * FRAME_NANOS, "a frame's copies arrive before the next frame");
+            deliveries.add(new Delivery(index, again));
+            deliveries.add(new Delivery(index, frameEnds[datagram.frame()] + REPLAY_NANOS));
+        }
+        for (var frame = 0; frame < FRAMES; frame++) {
+            var nextKeyFrame = (frame / KEY_FRAME_INTERVAL + 1) * KEY_FRAME_INTERVAL;
+            if (nextKeyFrame < FRAMES) {
+                deliveries.add(new Delivery(markers[frame], frameEnds[nextKeyFrame] + 2 * MILLIS));
             }
         }
         return deliveries;
