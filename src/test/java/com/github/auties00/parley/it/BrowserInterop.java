@@ -585,21 +585,22 @@ abstract class BrowserInterop {
                 var failures = new java.util.ArrayList<AssertionError>();
                 var counters = countersOnceQuiet(page, parley, tap);
                 var sentAudio = BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('out.audio');"));
-                // An audio frame may be missing only where the wire shows its packet arriving late, which no
-                // playout needs to wait for, or not at all; a video frame never
+                // An audio frame may be missing only where the wire shows its packet arriving after Parley's
+                // playout had delivered a later frame, or not at all; a video frame never
                 var audioSsrc = Long.parseLong(browserStream(browserCounters, "out", "audio").get("ssrc"));
                 var packets = tap.packets();
-                var late = BrowserChecks.lateTimestamps(packets, audioSsrc, 48000, frameDuration(sentAudio, 48000));
+                var passed = BrowserChecks.passedTimestamps(packets, audioSsrc, audio.deliveries());
                 var arrived = BrowserChecks.arrivedTimestamps(packets, audioSsrc);
                 var discarded = parley.pc.getStats().all(InboundRtpStreamStats.class).stream()
                         .filter(stats -> stats.kind() == MediaKind.AUDIO)
                         .mapToLong(InboundRtpStreamStats::packetsDiscarded).sum();
                 collect(failures, () -> BrowserChecks.assertSameFrames(browser(), opusWhat, sentAudio,
-                        audio.frames(), 150, timestamp -> late.contains(timestamp) || !arrived.contains(timestamp)));
+                        audio.frames(), 150, timestamp -> passed.contains(timestamp) || !arrived.contains(timestamp)));
                 collect(failures, () -> BrowserChecks.assertSameFrames(browser(), vp8What,
                         BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('out.video');")),
                         video.frames(), 90, _ -> false));
-                collect(failures, () -> BrowserChecks.assertDiscards(opusWhat, discarded, late.size()));
+                collect(failures, () -> BrowserChecks.assertDiscards(opusWhat, discarded, passed.size(),
+                        BrowserChecks.duplicatePackets(packets, audioSsrc)));
                 counters.ifPresent(failures::add);
                 throwAll(failures);
             }
@@ -651,25 +652,6 @@ abstract class BrowserInterop {
         });
         fields.put("ssrc", ssrcs.getFirst());
         return fields;
-    }
-
-    /// {@return the duration of one frame of `frames`: the most frequent step between the RTP timestamps of
-    /// consecutive frames, over `clockRate`}
-    static Duration frameDuration(List<BrowserChecks.FrameEntry> frames, int clockRate) {
-        var steps = new java.util.HashMap<Long, Integer>();
-        for (var index = 1; index < frames.size(); index++) {
-            var previous = frames.get(index - 1).timestamp();
-            var next = frames.get(index).timestamp();
-            if (previous.isPresent() && next.isPresent()) {
-                var step = (next.getAsLong() - previous.getAsLong()) & 0xFFFFFFFFL;
-                if (step > 0) {
-                    steps.merge(step, 1, Integer::sum);
-                }
-            }
-        }
-        var step = steps.entrySet().stream().max(Map.Entry.comparingByValue()).map(Map.Entry::getKey)
-                .orElseThrow(() -> new AssertionError("no two frames with RTP timestamps: " + frames));
-        return Duration.ofNanos(step * 1_000_000_000L / clockRate);
     }
 
     /// Runs [BrowserChecks#assertQuiescedCounters] and returns its failure instead of throwing it, so the frame

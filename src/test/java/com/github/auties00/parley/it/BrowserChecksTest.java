@@ -622,41 +622,46 @@ class BrowserChecksTest {
         }
 
         @Test
-        @DisplayName("take packets as late only when reordered or later than one frame after the earliest transit")
-        void late() {
-            var slack = Duration.ofMillis(20);
+        @DisplayName("take a packet as too late only when a later frame was delivered before its first copy arrived")
+        void passed() {
             var packets = new ArrayList<WireTapStack.Packet>();
-            // 20 ms frames at 48 kHz arriving on time, give or take 5 ms
+            // 20 ms frames at 48 kHz, each delivered 5 ms after its packet arrived
+            var deliveries = new ArrayList<long[]>();
             for (var index = 0; index < 10; index++) {
-                packets.add(new WireTapStack.Packet(WireTapStack.Direction.RECEIVED,
-                        index * 20_000_000L + (index % 2) * 5_000_000L, 9, 111, index, index * 960L, false, false, 60,
-                        12));
+                packets.add(new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, index * 20_000_000L, 9, 111,
+                        index, index * 960L, false, false, 60, 12));
+                deliveries.add(new long[]{index * 960L, index * 20_000_000L + 5_000_000L});
             }
-            assertEquals(Set.of(), BrowserChecks.lateTimestamps(packets, 9, 48000, slack));
-            // One packet 30 ms late, and one arriving after its successor
-            packets.set(4, new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 4 * 20_000_000L + 30_000_000L,
-                    9, 111, 4, 4 * 960L, false, false, 60, 12));
-            packets.add(new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 200_000_000L, 9, 111, 3, 3 * 960L,
+            assertEquals(Set.of(), BrowserChecks.passedTimestamps(packets, 9, deliveries));
+            // Packet 4 arrives after frame 5 was delivered and is skipped; packet 6 arrives 10 ms late, before
+            // frame 7 was delivered, and its frame is skipped all the same
+            packets.set(4, new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 110_000_000L, 9, 111, 4,
+                    4 * 960L, false, false, 60, 12));
+            packets.set(6, new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 130_000_000L, 9, 111, 6,
+                    6 * 960L, false, false, 60, 12));
+            deliveries.remove(6);
+            deliveries.remove(4);
+            assertEquals(Set.of(4 * 960L), BrowserChecks.passedTimestamps(packets, 9, deliveries));
+            // A copy that came in time excuses nothing, and another SSRC has nothing passed
+            packets.add(new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 80_000_000L, 9, 111, 4, 4 * 960L,
                     false, false, 60, 12));
-            assertEquals(Set.of(4 * 960L, 3 * 960L), BrowserChecks.lateTimestamps(packets, 9, 48000, slack));
-            assertEquals(Set.of(), BrowserChecks.lateTimestamps(packets, 10, 48000, slack));
+            assertEquals(Set.of(), BrowserChecks.passedTimestamps(packets, 9, deliveries));
+            assertEquals(1, BrowserChecks.duplicatePackets(packets, 9));
+            assertEquals(Set.of(), BrowserChecks.passedTimestamps(packets, 10, deliveries));
             assertEquals(Set.of(0L, 960L, 1920L, 2880L, 3840L), BrowserChecks.arrivedTimestamps(packets.subList(0, 5),
                     9));
         }
 
         @Test
-        @DisplayName("follow a sender clock that drifts from the receiver's when it takes packets as late")
-        void drift() {
-            // 20 ms frames whose RTP clock runs 1 percent fast: over 4 seconds the transit falls by 40 ms
-            var packets = new ArrayList<WireTapStack.Packet>();
-            for (var index = 0; index < 200; index++) {
-                packets.add(new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, index * 19_800_000L, 9, 111,
-                        index, index * 960L, false, false, 60, 12));
-            }
-            assertEquals(Set.of(), BrowserChecks.lateTimestamps(packets, 9, 48000, Duration.ofMillis(20)));
-            packets.set(150, new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 150 * 19_800_000L + 25_000_000L,
-                    9, 111, 150, 150 * 960L, false, false, 60, 12));
-            assertEquals(Set.of(150 * 960L), BrowserChecks.lateTimestamps(packets, 9, 48000, Duration.ofMillis(20)));
+        @DisplayName("compare RTP timestamps across their wrap")
+        void passedAcrossWrap() {
+            var last = 0xFFFFFFFFL - 959;
+            var packets = List.of(new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 50, 9, 111, 1, last,
+                    false, false, 60, 12));
+            // The frame after the wrap, RTP timestamp 0, was delivered before the packet arrived
+            assertEquals(Set.of(last), BrowserChecks.passedTimestamps(packets, 9, List.of(new long[]{last - 960, 10},
+                    new long[]{0, 40})));
+            assertEquals(Set.of(), BrowserChecks.passedTimestamps(packets, 9, List.of(new long[]{0, 60})));
         }
 
         @Test

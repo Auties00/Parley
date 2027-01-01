@@ -145,10 +145,16 @@ final class WireTapStack implements NetworkStack {
 
     /// {@return what [#offeredVersions(Direction)] finds among `records`}
     static List<Set<Integer>> offeredVersions(List<DtlsRecord> records, Direction direction) {
+        return clientHellos(records, direction).stream().map(body -> clientHelloVersions(ByteBuffer.wrap(body)))
+                .toList();
+    }
+
+    /// {@return the body of each whole ClientHello of `direction` among `records`, in order}
+    static List<byte[]> clientHellos(List<DtlsRecord> records, Direction direction) {
         // A handshake message may come in fragments (RFC 6347 section 4.2.3), reassembled by message_seq
         var bodies = new java.util.LinkedHashMap<Integer, byte[]>();
         var covered = new java.util.HashMap<Integer, java.util.BitSet>();
-        var offers = new java.util.ArrayList<Set<Integer>>();
+        var offers = new java.util.ArrayList<byte[]>();
         var done = new java.util.HashSet<Integer>();
         for (var record : records) {
             if (record.direction() != direction || record.contentType() != 22 || record.epoch() != 0) {
@@ -178,7 +184,7 @@ final class WireTapStack implements NetworkStack {
                 bits.set(offset, offset + size);
                 if (bits.cardinality() == length) {
                     done.add(sequence);
-                    offers.add(clientHelloVersions(ByteBuffer.wrap(body)));
+                    offers.add(body);
                 }
             }
         }

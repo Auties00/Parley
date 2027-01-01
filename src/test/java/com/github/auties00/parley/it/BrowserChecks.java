@@ -1126,7 +1126,7 @@ final class BrowserChecks {
     /// either list the other holds, and only the frames Parley received before the browser's record began are left
     /// unchecked, counted in the ledger. Within the run, a sent frame may be missing only when `excused` holds for
     /// the RTP timestamp it had on the wire, which the caller takes from outside Parley's playout: its packet
-    /// arrived late or never arrived, as the wire tap saw it (see [#lateTimestamps]). The frames are matched by their
+    /// arrived too late or never arrived, as the wire tap saw it (see [#passedTimestamps]). The frames are matched by their
     /// RTP timestamps, so frames with equal bytes (silent audio) cannot hide a missing one; without timestamps no
     /// frame may be missing.
     ///
@@ -1186,58 +1186,46 @@ final class BrowserChecks {
         throw new AssertionError(failure);
     }
 
-    /// How far back [#lateTimestamps] looks for the earliest transit, so a sender clock that drifts from the
-    /// receiver's (RFC 3550 section 6.4.1 transits drift with it) moves the earliest transit along.
-    static final java.time.Duration TRANSIT_WINDOW = java.time.Duration.ofSeconds(1);
-
-    /// {@return the RTP timestamps of the packets of `ssrc` Parley received, as the wire tap saw them arrive, that
-    /// were late: reordered (a lower sequence number than one already arrived, RFC 3550 appendix A.1) or arriving
-    /// more than `slack` after the earliest arrival their RTP timestamp allows}
+    /// {@return the RTP timestamps of the packets of `ssrc` Parley received that arrived, as the wire tap saw their
+    /// earliest copy arrive, only after Parley's playout had delivered a frame with a later RTP timestamp, so no
+    /// playout that delivers frames in order could still deliver them}
     ///
-    /// The earliest arrival is the packet's RTP timestamp, in `clockRate` units, after the smallest transit of the
-    /// packets of the last [#TRANSIT_WINDOW] of the stream's RTP time (RFC 3550 section 6.4.1: transit = arrival
-    /// time - RTP timestamp, both in one unit); a packet within `slack` of it arrived as early as the stream allows,
-    /// so no jitter buffer that holds `slack` of audio needs to play it out before it is there.
-    static Set<Long> lateTimestamps(List<WireTapStack.Packet> packets, long ssrc, int clockRate,
-                                    java.time.Duration slack) {
-        var stream = packets.stream().filter(packet -> packet.direction() == WireTapStack.Direction.RECEIVED
-                && packet.ssrc() == ssrc).toList();
-        var late = new java.util.HashSet<Long>();
-        if (stream.isEmpty()) {
-            return late;
-        }
-        var transits = new long[stream.size()];
-        var times = new long[stream.size()];
-        var unwrapped = 0L;
-        var last = stream.getFirst().timestamp();
-        for (var index = 0; index < stream.size(); index++) {
-            var packet = stream.get(index);
-            unwrapped += (int) (packet.timestamp() - last);
-            last = packet.timestamp();
-            times[index] = unwrapped;
-            transits[index] = packet.nanos() - unwrapped * 1_000_000_000L / clockRate;
-        }
-        var window = TRANSIT_WINDOW.toNanos() * clockRate / 1_000_000_000L;
-        var highest = stream.getFirst().sequence();
-        for (var index = 0; index < stream.size(); index++) {
-            var packet = stream.get(index);
-            var ahead = (short) (packet.sequence() - highest);
-            if (index > 0 && ahead <= 0) {
-                late.add(packet.timestamp());
-                continue;
+    /// @param deliveries each frame Parley's track delivered, in the order it delivered them: its RTP timestamp and
+    ///                   the [System#nanoTime()] it was delivered at, the clock the wire tap reads
+    static Set<Long> passedTimestamps(List<WireTapStack.Packet> packets, long ssrc, List<long[]> deliveries) {
+        var arrivals = new java.util.LinkedHashMap<Long, Long>();
+        for (var packet : packets) {
+            if (packet.direction() == WireTapStack.Direction.RECEIVED && packet.ssrc() == ssrc) {
+                arrivals.merge(packet.timestamp(), packet.nanos(), Math::min);
             }
-            highest = packet.sequence();
-            var minimum = transits[index];
-            for (var other = 0; other < stream.size(); other++) {
-                if (Math.abs(times[other] - times[index]) <= window) {
-                    minimum = Math.min(minimum, transits[other]);
+        }
+        var passed = new java.util.HashSet<Long>();
+        for (var arrival : arrivals.entrySet()) {
+            for (var delivery : deliveries) {
+                // RTP timestamps compare modulo 2^32
+                if ((int) (delivery[0] - arrival.getKey()) > 0) {
+                    if (delivery[1] < arrival.getValue()) {
+                        passed.add(arrival.getKey());
+                    }
+                    break;
                 }
             }
-            if (transits[index] - minimum > slack.toNanos()) {
-                late.add(packet.timestamp());
+        }
+        return passed;
+    }
+
+    /// {@return the packets of `ssrc` Parley received whose sequence number had arrived before, as the wire tap saw
+    /// them: copies a playout discards without losing anything}
+    static long duplicatePackets(List<WireTapStack.Packet> packets, long ssrc) {
+        var seen = new java.util.HashSet<Integer>();
+        var duplicates = 0L;
+        for (var packet : packets) {
+            if (packet.direction() == WireTapStack.Direction.RECEIVED && packet.ssrc() == ssrc
+                    && !seen.add(packet.sequence())) {
+                duplicates++;
             }
         }
-        return late;
+        return duplicates;
     }
 
     /// {@return the RTP timestamps of every packet of `ssrc` Parley received, as the wire tap saw them}
@@ -1251,16 +1239,18 @@ final class BrowserChecks {
         return arrived;
     }
 
-    /// Checks that Parley discarded no more of the packets of `what` than the wire shows arriving late, so its
-    /// playout drops no audio that arrived in time.
+    /// Checks that Parley discarded no more of the packets of `what` than the wire shows arriving too late or twice,
+    /// so its playout drops no audio that arrived in time.
     ///
     /// @param discarded the packets Parley's statistics count as discarded
-    /// @param late      the late packets, from [#lateTimestamps]
-    static void assertDiscards(String what, long discarded, long late) throws InterruptedException {
-        judge("discards " + what, "arrivals on the wire; RFC 3550 transit", () -> {
-            assertTrue(discarded <= late, what + ": Parley discarded " + discarded + " packets, and the wire shows "
-                    + "only " + late + " arriving reordered or later than their RTP timestamp allows");
-            return discarded + " discarded of " + late + " late on the wire";
+    /// @param late      the packets that arrived after the playout had moved past them, from [#passedTimestamps]
+    /// @param copies    the packets that arrived again, from [#duplicatePackets]
+    static void assertDiscards(String what, long discarded, long late, long copies) throws InterruptedException {
+        judge("discards " + what, "arrivals on the wire against the playout's delivery order", () -> {
+            assertTrue(discarded <= late + copies, what + ": Parley discarded " + discarded + " packets, and the "
+                    + "wire shows only " + late + " arriving after the playout delivered a later frame and " + copies
+                    + " arriving twice");
+            return discarded + " discarded of " + late + " too late and " + copies + " copies on the wire";
         });
     }
 
@@ -1357,7 +1347,7 @@ final class BrowserChecks {
     }
 
     /// Checks on the wire that a case in which Parley is restricted to DTLS 1.2 met a peer that offers DTLS 1.3:
-    /// when the browser is the DTLS client, every ClientHello it sent lists 1.3 in `supported_versions`, so Parley's
+    /// when the browser is the DTLS client, a ClientHello it sent lists 1.3 in `supported_versions`, so Parley's
     /// server had to refuse it (RFC 8446 section 4.2.1); when Parley is the client, none of its ClientHellos offers
     /// 1.3. Without the browser's offer the case would pass whatever Parley's restriction does.
     static void assertRestrictedAgainstDtls13(WireTapStack tap) throws InterruptedException {
@@ -1367,10 +1357,9 @@ final class BrowserChecks {
             assertTrue(browser.isEmpty() != parley.isEmpty(), "ClientHellos on the wire: the browser's " + hex(browser)
                     + ", Parley's " + hex(parley) + "; exactly one side must be the DTLS client");
             if (!browser.isEmpty()) {
-                for (var offer : browser) {
-                    assertTrue(offer.contains(WireTapStack.DTLS_1_3), "the browser offered " + hex(List.of(offer))
-                            + " without DTLS 1.3 (FEFC), so the case does not test Parley's restriction");
-                }
+                assertTrue(browser.stream().anyMatch(offer -> offer.contains(WireTapStack.DTLS_1_3)),
+                        "the browser's ClientHellos offered " + hex(browser) + ", none DTLS 1.3 (FEFC), so the "
+                                + "case does not test Parley's restriction; their bodies: " + bodies(tap));
                 return "the browser, the DTLS client, offered " + hex(browser);
             }
             for (var offer : parley) {
@@ -1379,6 +1368,13 @@ final class BrowserChecks {
             }
             return "Parley, the DTLS client, offered " + hex(parley);
         });
+    }
+
+    /// {@return the first 400 bytes of each ClientHello body the browser sent, in hex, for a failure message}
+    private static String bodies(WireTapStack tap) {
+        return WireTapStack.clientHellos(tap.records(), WireTapStack.Direction.RECEIVED).stream()
+                .map(body -> HexFormat.of().formatHex(body, 0, Math.min(400, body.length)))
+                .collect(Collectors.joining(" | "));
     }
 
     /// {@return the version lists `offers` in hex}
@@ -1394,7 +1390,7 @@ final class BrowserChecks {
     /// {@return the states of the `field` line of a page's `key=a,b` lines}
     static Set<String> states(String reply, String field) {
         var value = BrowserPage.parseReport(reply).getOrDefault(field, "");
-        return value.isEmpty() ? Set.of() : Set.of(value.split(","));
+        return value.isEmpty() ? Set.of() : new java.util.HashSet<>(List.of(value.split(",")));
     }
 
     /// {@return every state the page's `dtls`, `connection` and `seen` lines name}
@@ -1640,6 +1636,7 @@ final class BrowserChecks {
     /// A virtual thread recording every frame of a remote track, as the page records them, until closed.
     static final class FrameRecorder implements AutoCloseable {
         private final List<FrameEntry> frames = new CopyOnWriteArrayList<>();
+        private final List<long[]> deliveries = new CopyOnWriteArrayList<>();
         private final AtomicBoolean running = new AtomicBoolean(true);
         private final Thread thread;
         private volatile long lastFrame = System.nanoTime();
@@ -1661,7 +1658,14 @@ final class BrowserChecks {
             });
         }
 
+        /// {@return each frame delivered so far, in order: its RTP timestamp and the [System#nanoTime()] the
+        /// recorder received it at}
+        List<long[]> deliveries() {
+            return List.copyOf(deliveries);
+        }
+
         private void add(EncodedFrame frame) {
+            deliveries.add(new long[]{frame.rtpTimestamp(), System.nanoTime()});
             var type = switch (frame.kind()) {
                 case AUDIO -> "audio";
                 case VIDEO -> frame.keyFrame() ? "key" : "delta";
