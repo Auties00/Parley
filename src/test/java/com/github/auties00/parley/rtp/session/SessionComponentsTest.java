@@ -257,7 +257,8 @@ class SessionComponentsTest {
         void hugeGap() {
             var tracker = new NackTracker(NackPolicy.DEFAULT.withMaxRetries(10));
             tracker.onPacket(0, false, 0L);
-            tracker.onPacket(NackTracker.MAX_MISSING + 5, false, 0L);
+            // NackPolicy: the default list holds 1,000 missing packets
+            tracker.onPacket(1000 + 5, false, 0L);
             assertEquals(0, tracker.missingCount());
             assertTrue(tracker.takeKeyFrameNeeded());
         }
@@ -287,7 +288,8 @@ class SessionComponentsTest {
             for (var sequence = 2; sequence < 5_000; sequence++) {
                 tracker.onPacket(sequence, true, 0L);
             }
-            tracker.onPacket(NackTracker.MAX_MISSING, false, 0L);
+            // NackPolicy's default list size, 1,000
+            tracker.onPacket(1000, false, 0L);
             assertEquals(List.of(1L), due(tracker, 0, 50_000_000L));
         }
 
@@ -362,16 +364,16 @@ class SessionComponentsTest {
             var tracker = new NackTracker(NackPolicy.DEFAULT.withMaxRetries(10));
             tracker.onPacket(0, false, 0L);
             tracker.onPacket(5, false, 0L);
-            for (var sequence = 6L; sequence < 2 + NackTracker.MAX_PACKET_AGE; sequence++) {
+            for (var sequence = 6L; sequence < 2 + 10_000L; sequence++) {
                 tracker.onPacket(sequence, false, 0L);
             }
             assertEquals(4, tracker.missingCount(), "packet 1 is 10,000 behind");
-            tracker.onPacket(2 + NackTracker.MAX_PACKET_AGE, false, 0L);
+            tracker.onPacket(2 + 10_000L, false, 0L);
             assertEquals(3, tracker.missingCount(), "packet 1 is 10,001 behind");
-            tracker.onPacket(10 + NackTracker.MAX_PACKET_AGE, false, 0L);
+            tracker.onPacket(10 + 10_000L, false, 0L);
             var expected = new ArrayList<Long>();
             for (var sequence = 3L; sequence < 10; sequence++) {
-                expected.add(sequence + NackTracker.MAX_PACKET_AGE);
+                expected.add(sequence + 10_000L);
             }
             assertEquals(expected, due(tracker, 0, 50_000_000L), "the new gap is tracked, the old packets dropped");
             assertFalse(tracker.takeKeyFrameNeeded());
@@ -714,8 +716,22 @@ class SessionComponentsTest {
     }
 
     private static final class NackModel {
+        /// NackPolicy: the default policy tracks "1,000" missing packets; a larger gap clears the list.
+        private static final int MAX_MISSING = 1000;
+        /// RFC 3550 appendix A.1: `MAX_MISORDER = 100`.
+        private static final long MAX_MISORDER = 100;
+        /// NackPolicy: no longer asked for once it "falls 10,000 sequence numbers behind the newest one".
+        private static final long MAX_PACKET_AGE = 10_000;
+        /// NackPolicy: "100 ms times it while no round trip is known".
+        private static final long DEFAULT_RTT_NANOS = 100_000_000L;
+        /// NackPolicy: "never shorter than 10 ms".
+        private static final long MIN_RETRY_NANOS = 10_000_000L;
         private final int maxRetries;
         private final java.util.TreeMap<Long, long[]> missing = new java.util.TreeMap<>();
+        /// Packets recovered above the newest media packet, at most the list size above it when recovered (the
+        /// tracker's documented window, a thousand packets for the default policy), which the gap the media stream
+        /// then shows leaves out.
+        private final java.util.TreeSet<Long> recoveredAhead = new java.util.TreeSet<>();
         private long highest = Long.MIN_VALUE;
         private long lowest = Long.MIN_VALUE;
         private boolean keyFrameNeeded;
@@ -727,12 +743,15 @@ class SessionComponentsTest {
         boolean onPacket(long sequence, boolean recovered) {
             var entry = missing.remove(sequence);
             var nacked = entry != null && entry[0] != Long.MIN_VALUE;
+            if (recovered && highest != Long.MIN_VALUE && sequence > highest && sequence - highest <= MAX_MISSING) {
+                recoveredAhead.add(sequence);
+            }
             if (recovered || highest == Long.MIN_VALUE || sequence <= highest) {
                 if (!recovered && highest == Long.MIN_VALUE) {
                     highest = sequence;
                     lowest = sequence;
-                } else if (!recovered && sequence < lowest && highest - sequence <= NackTracker.MAX_MISORDER) {
-                    if (missing.size() + lowest - sequence - 1 > NackTracker.MAX_MISSING) {
+                } else if (!recovered && sequence < lowest && highest - sequence <= MAX_MISORDER) {
+                    if (missing.size() + lowest - sequence - 1 > MAX_MISSING) {
                         missing.clear();
                         keyFrameNeeded = true;
                         lowest = Long.MIN_VALUE;
@@ -745,23 +764,31 @@ class SessionComponentsTest {
                 }
                 return nacked;
             }
-            var gap = sequence - highest - 1;
-            if (missing.size() + gap > NackTracker.MAX_MISSING) {
+            // The packets recovered ahead inside the gap are not missing, so they do not count toward the list size,
+            // the rule NackTrackerModelTest checks too
+            var added = new ArrayList<Long>();
+            for (var s = highest + 1; s < sequence; s++) {
+                if (!recoveredAhead.contains(s)) {
+                    added.add(s);
+                }
+            }
+            if (missing.size() + added.size() > MAX_MISSING) {
                 missing.clear();
                 keyFrameNeeded = true;
                 lowest = Long.MIN_VALUE;
             } else {
-                for (var s = highest + 1; s < sequence; s++) {
+                for (var s : added) {
                     missing.put(s, new long[]{Long.MIN_VALUE, 0});
                 }
             }
+            recoveredAhead.headSet(sequence, true).clear();
             highest = sequence;
-            clearUpTo(sequence - NackTracker.MAX_PACKET_AGE);
+            clearUpTo(sequence - MAX_PACKET_AGE);
             return nacked;
         }
 
         List<Long> due(long nowNanos, long rttNanos) {
-            var interval = Math.max(NackTracker.MIN_RETRY_NANOS, rttNanos < 0 ? NackTracker.DEFAULT_RTT_NANOS : rttNanos);
+            var interval = Math.max(MIN_RETRY_NANOS, rttNanos < 0 ? DEFAULT_RTT_NANOS : rttNanos);
             var out = new ArrayList<Long>();
             for (var iterator = missing.entrySet().iterator(); iterator.hasNext(); ) {
                 var entry = iterator.next();

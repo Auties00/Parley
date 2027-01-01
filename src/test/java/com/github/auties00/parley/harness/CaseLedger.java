@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /// The account of one harness check: every case it planned, and what became of each one.
@@ -53,6 +54,10 @@ public final class CaseLedger {
 
         /// Whether a run of the case failed.
         private boolean failedOnce;
+
+        /// What the check reports about the case besides its verdict, such as the legitimate differences it relied
+        /// on; empty when nothing.
+        private String note = "";
     }
 
     /// The name of the check.
@@ -60,6 +65,10 @@ public final class CaseLedger {
 
     /// The cases, in planning order; guarded by this ledger.
     private final Map<String, Entry> entries = new LinkedHashMap<>();
+
+    /// The lines written at the top of the report, after the column names: how the run was configured; guarded by
+    /// this ledger.
+    private final List<String> header = new ArrayList<>();
 
     /// Creates the ledger of a check.
     ///
@@ -87,6 +96,27 @@ public final class CaseLedger {
         var entry = entries.get(id);
         entry.verdict = Verdict.REJECTED;
         entry.detail = clean(reason);
+    }
+
+    /// Adds a line to the top of the report, such as the seeds a run planned per family, so a run that tested less
+    /// than it should shows it in its account.
+    ///
+    /// @param line the line, without the leading `# `
+    public synchronized void header(String line) {
+        header.add(clean(line));
+    }
+
+    /// Records what the check reports about a planned case besides its verdict; it is written after the case's
+    /// detail.
+    ///
+    /// @param id   the case identifier
+    /// @param note the note
+    public synchronized void annotate(String id, String note) {
+        var entry = entries.get(id);
+        if (entry == null) {
+            throw new IllegalStateException(check + ": case " + id + " was never planned");
+        }
+        entry.note = clean(note);
     }
 
     /// Plans a case; planning it again, as a rerun does, keeps what is on record.
@@ -190,9 +220,15 @@ public final class CaseLedger {
     /// Writes the report.
     private void write(String totals) {
         var report = new StringBuilder("case\tverdict\tdetail\n");
+        for (var line : header) {
+            report.append("# ").append(line).append('\n');
+        }
         for (var entry : entries.entrySet()) {
-            report.append(entry.getKey()).append('\t').append(entry.getValue().verdict).append('\t')
-                    .append(entry.getValue().detail).append('\n');
+            var value = entry.getValue();
+            var detail = value.note.isEmpty() ? value.detail
+                    : value.detail.isEmpty() ? value.note : value.detail + "; " + value.note;
+            report.append(entry.getKey()).append('\t').append(value.verdict).append('\t').append(detail)
+                    .append('\n');
         }
         report.append("# ").append(check).append(' ').append(totals).append('\n');
         var directory = Path.of(System.getProperty("parley.harness.dir", "target/harness"));
