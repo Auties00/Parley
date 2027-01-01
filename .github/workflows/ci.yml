@@ -1,14 +1,15 @@
 # Pushes and pull requests: the test suite on each system, x64 and Linux aarch64 (unit tests, RFC vectors, the fuzz
 # tests on their fixed seeds, and the loopback end-to-end tests of two peer connections over ICE, TURN, DTLS, SRTP and
 # SCTP), once more on the scalar byte kernels on each Linux architecture, the browser interop scenarios against the
-# headless Chrome for Testing and Firefox versions the suite is validated with (Chrome on Linux and Windows) and,
-# without gating the change, Safari and the codec interop tests against FFmpeg and OpenH264, the DTLS and SRTP matrix against OpenSSL, GnuTLS and FFmpeg built from pinned sources, the JMH smoke benchmarks, then a release dry run that builds the sources and
-# javadoc jars, so a comment doclint rejects fails the change. No test is run again after a failure (pom.xml), so a
-# flaky test fails the change; every job that runs tests accounts for them (.github/scripts/test-accounting.py: what
-# was planned, run, skipped and blocked, the reports against the accounting and the Maven log, every skip by name),
-# uploads its reports whatever the result, and the skips job fails a test that every job skipped. The contention job
-# runs the tests that depend on timers under CPU contention. nightly.yml runs the fuzz campaigns on new seeds and
-# the interop scenarios against the current browser releases.
+# headless Chrome for Testing and Firefox versions the suite is validated with (Chrome on Linux and Windows), the
+# DTLS and SRTP matrix against OpenSSL, GnuTLS and FFmpeg built from pinned sources, the JMH smoke benchmarks and a
+# release dry run that builds the sources and javadoc jars, so a comment doclint rejects fails the change, and,
+# without gating the change, Safari and the codec interop tests against FFmpeg and OpenH264. No test is run again
+# after a failure (pom.xml), so a flaky test fails the change; every job that runs tests accounts for them
+# (.github/scripts/test-accounting.py: what was planned, run, skipped and blocked, the reports against the accounting
+# and the Maven log, every skip by name), uploads its reports whatever the result, and the skips job fails a test
+# that every job skipped. The contention job runs the tests that depend on timers under CPU contention. nightly.yml
+# runs the fuzz campaigns on new seeds and the interop scenarios against the current browser releases.
 name: CI
 
 on:

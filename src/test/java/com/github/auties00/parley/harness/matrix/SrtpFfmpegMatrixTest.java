@@ -56,6 +56,15 @@ class SrtpFfmpegMatrixTest {
     private static final Path LOGS = Path.of("target", "matrix-logs");
     private static final HexFormat HEX = HexFormat.of();
 
+    /// The pause before Parley's BYE, in milliseconds: longer than FFmpeg's RTP demuxer holds a packet behind a gap
+    /// in its reorder queue (its `max_delay`, a fraction of a second by default), so every packet sent before the
+    /// BYE has been written or reported missing when the BYE ends the input.
+    private static final long BYE_PAUSE = 1000;
+
+    /// The lines of FFmpeg's debug output about RTP packets it missed or dropped.
+    private static final java.util.regex.Pattern RECEPTION = java.util.regex.Pattern.compile(
+            "(?i)RTP: (missed|dropping)|jitter buffer|received too late|HMAC mismatch");
+
     /// The suites FFmpeg's `libavformat/srtp.c` implements.
     private static final List<String> SUITES = List.of("AES_CM_128_HMAC_SHA1_80", "AES_CM_128_HMAC_SHA1_32");
 
@@ -256,6 +265,10 @@ class SrtpFfmpegMatrixTest {
                     }
                     Thread.sleep(5);
                 }
+                // FFmpeg ends on the BYE, and what is then still on its way over the loopback interface or held in
+                // its RTP reorder queue (which holds a packet behind a gap for up to its max_delay) is never
+                // written; the pause lets every RTP packet arrive and leave the queue before the BYE does
+                Thread.sleep(BYE_PAUSE);
                 var bye = ReferenceSrtp.concat(MatrixPackets.senderReport(ssrc, random),
                         new byte[]{(byte) 0x81, (byte) 203, 0, 1}, ReferenceSrtp.bigEndian(ssrc, 4));
                 transport.sendRtcp(ByteBuffer.wrap(bye.clone()));
@@ -270,8 +283,27 @@ class SrtpFfmpegMatrixTest {
             assertTrue(text.contains("Exiting with exit code 0"), "FFmpeg failed\n" + text);
         }
         var written = Files.readAllBytes(output);
+        var ffmpegOutput = Files.readString(log, StandardCharsets.UTF_8);
         assertArrayEquals(sent.toByteArray(), written, () -> "the payloads FFmpeg wrote; Parley's packets it did not "
-                + "write, by sequence number: " + unwritten(sent.toByteArray(), written, firstSequence));
+                + "write, by sequence number: " + unwritten(sent.toByteArray(), written, firstSequence)
+                + receptionCause(ffmpegOutput));
+    }
+
+    /// {@return what FFmpeg's debug output says about packets it did not receive or dropped, as the cause of a
+    /// payload it did not write, or an empty string when it says nothing}
+    ///
+    /// FFmpeg's RTP demuxer reports a gap in the sequence numbers it received (`RTP: missed N packets`) and a packet
+    /// it dropped for arriving after its reorder queue moved past it (`RTP: dropping old packet received too
+    /// late`). Every datagram Parley sent equals the reference's protection of it, checked as it was sent, so such a
+    /// line names the path or FFmpeg's queue, not Parley, as the cause.
+    static String receptionCause(String log) {
+        var lines = log.lines().filter(line -> RECEPTION.matcher(line).find()).toList();
+        if (lines.isEmpty()) {
+            return "";
+        }
+        return "; FFmpeg reports packets it did not receive or dropped, so the cause is the loopback path or "
+                + "FFmpeg's reorder queue, not Parley's protection, which matched the reference packet by packet:\n"
+                + String.join("\n", lines);
     }
 
     /// {@return the sequence numbers of the 160-octet payloads of `sent` that `written` lacks, matched in order}

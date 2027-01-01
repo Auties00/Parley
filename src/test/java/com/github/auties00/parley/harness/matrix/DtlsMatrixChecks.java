@@ -47,6 +47,70 @@ final class DtlsMatrixChecks {
                 "the salt Parley receives with");
     }
 
+    /// Fails unless the `ClientHello` and the `ServerHello` on the wire both carry `extended_master_secret`: RFC 7627
+    /// section 5.1 negotiates the extension when the client offers it and the server echoes it, and section 5.2 has a
+    /// client that implements it offer it and a server that receives it echo it, so a hello without it is the fault
+    /// of its sender when the other side implements it.
+    ///
+    /// @param client the handshake messages the client sent
+    /// @param server the handshake messages the server sent
+    static void extendedMasterSecret(DtlsFlights.Messages client, DtlsFlights.Messages server) {
+        helloOffers(client, DtlsFlights.CLIENT_HELLO, "ClientHello");
+        helloOffers(server, DtlsFlights.SERVER_HELLO, "ServerHello");
+    }
+
+    /// Fails unless the last whole hello of `type` among `messages` carries `extended_master_secret`.
+    private static void helloOffers(DtlsFlights.Messages messages, int type, String name) {
+        var body = messages.last(type);
+        if (body.isEmpty()) {
+            fail("no whole " + name + " was sent");
+        }
+        var extensions = DtlsFlights.helloExtensions(type, body.get());
+        if (extensions.isEmpty()) {
+            fail("the " + name + " on the wire does not parse as RFC 5246 section 7.4.1 writes it: "
+                    + HEX.formatHex(body.get()));
+        }
+        if (!extensions.get().contains(DtlsFlights.EXTENDED_MASTER_SECRET)) {
+            fail("the " + name + " carries no extended_master_secret (RFC 7627 sections 5.1 and 5.2), only the "
+                    + "extensions " + extensions.get());
+        }
+    }
+
+    /// Fails unless no two records of an epoch that Parley sent carry the same `nonce_explicit`: RFC 5288 section 3
+    /// requires each value of it to be distinct for each invocation of the GCM encrypt function under a key, and each
+    /// epoch of DTLS 1.2 has its own keys (RFC 6347 section 4.1). Only the records of an AES-GCM suite carry the
+    /// field, the 8 octets that open the fragment of every record of an epoch above 0 (RFC 5288 section 3).
+    ///
+    /// @param datagrams every DTLS datagram Parley sent, in order
+    static void explicitNonces(List<byte[]> datagrams) {
+        var seen = new java.util.HashMap<String, String>();
+        var datagramNumber = 0;
+        for (var datagram : datagrams) {
+            var records = DtlsFlights.records(datagram);
+            if (records.isEmpty()) {
+                fail("Parley sent a DTLS datagram that is not a sequence of whole records: " + HEX.formatHex(datagram));
+            }
+            for (var record : records.get()) {
+                if (record.epoch() == 0) {
+                    continue;
+                }
+                var bytes = record.bytes();
+                var where = "datagram " + datagramNumber + ", " + DtlsFlights.describe(bytes);
+                if (bytes.length < DtlsFlights.RECORD_HEADER + 8) {
+                    fail("Parley sent an AES-GCM record with no room for its nonce_explicit: " + where);
+                }
+                var nonce = HEX.formatHex(bytes, DtlsFlights.RECORD_HEADER, DtlsFlights.RECORD_HEADER + 8);
+                var previous = seen.putIfAbsent(record.epoch() + "/" + nonce, where);
+                if (previous != null) {
+                    fail("Parley sent the nonce_explicit " + nonce + " twice in epoch " + record.epoch() + " (" + previous
+                            + ", then " + where + "); RFC 5288 section 3 requires it distinct for every record "
+                            + "sealed under a key");
+                }
+            }
+            datagramNumber++;
+        }
+    }
+
     /// The packets of one exchange: a stream that crosses `2^16` with every header shape, compound RTCP and a
     /// reduced-size RTCP packet.
     static List<SrtpMatrixTest.Packet> packets(long ssrc, long seed) {
@@ -69,7 +133,7 @@ final class DtlsMatrixChecks {
 
     /// Sends the packets of [#packets] both ways: each one Parley protects must be the reference's protection
     /// under the key Parley's role writes with, and each one the reference protects under the peer's key must come
-    /// out of Parley plain.
+    /// out of Parley plain, once, even over a path that delivers it twice (RFC 3711 section 3.3.2).
     static void media(SrtpTransport srtp, PeerMedia peer, DtlsRole parleyRole, DtlsMatrixVocabulary.Profile profile,
                       byte[] peerExported, long seed) throws Exception {
         var material = DtlsMatrixVocabulary.SrtpMaterial.of(profile, peerExported);
@@ -121,6 +185,8 @@ final class DtlsMatrixChecks {
                 && System.nanoTime() < deadline) {
             Thread.sleep(5);
         }
+        // a path that duplicates delivers a copy of the last packet after it: the copy must not be delivered either
+        Thread.sleep(100);
         same("RTP", expectedRtp, rtp.packets);
         same("RTCP", expectedRtcp, rtcp.packets);
     }
@@ -138,5 +204,14 @@ final class DtlsMatrixChecks {
     /// {@return the bytes as hexadecimal characters, so a mismatch prints readably}
     static char[] hex(byte[] bytes) {
         return HEX.formatHex(bytes).toCharArray();
+    }
+
+    /// {@return the first 8 octets of the SHA-256 of `bytes` in hexadecimal, a short name for a payload}
+    static String digest(byte[] bytes) {
+        try {
+            return HEX.formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes), 0, 8);
+        } catch (java.security.NoSuchAlgorithmException exception) {
+            throw new AssertionError("every JDK implements SHA-256", exception);
+        }
     }
 }

@@ -53,7 +53,9 @@ import static org.junit.jupiter.api.Assertions.fail;
 ///   reaches Parley;
 /// - `agreement`: the suite, group and profile the program reports are the ones under test, the SRTP keys Parley
 ///   returns are the program's `EXTRACTOR-dtls_srtp` export cut by RFC 5764 section 4.2, and the certificate the
-///   program saw is Parley's.
+///   program saw is Parley's; the handshake negotiated the extended master secret (RFC 7627), in both hellos on the
+///   wire and as `s_client` and GnuTLS report it; and under an AES-GCM suite no two records of an epoch Parley sent
+///   carry the same explicit nonce (RFC 5288 section 3).
 ///
 /// Some programs cannot report a part on some systems; such a case skips with the reason (and fails in a run that
 /// requires every oracle), never passes: `s_server` reads a piped standard input with a blocking read on Windows
@@ -120,8 +122,12 @@ class DtlsToolMatrixTest {
     /// @param toPeer         the line Parley sent
     /// @param fromPeerLine   the line the program sent
     /// @param parleyEncoded  Parley's certificate
+    /// @param parleySent     every DTLS datagram Parley sent
+    /// @param parleyMessages the handshake messages Parley sent
+    /// @param peerMessages   the handshake messages the program sent
     record Outcome(Throwable failure, DtlsSrtpKeys keys, DtlsState state, String output, List<String> fromPeer,
-                   String toPeer, String fromPeerLine, byte[] parleyEncoded) {
+                   String toPeer, String fromPeerLine, byte[] parleyEncoded, List<byte[]> parleySent,
+                   DtlsFlights.Messages parleyMessages, DtlsFlights.Messages peerMessages) {
     }
 
     /// {@return the scenarios of a program}
@@ -265,6 +271,10 @@ class DtlsToolMatrixTest {
                 assertTrue(output.contains("SRTP Extension negotiated, profile=" + scenario.profile().openssl()),
                         () -> "OpenSSL did not report " + scenario.profile().openssl() + "\n" + output);
                 if (scenario.parleyRole() == DtlsRole.SERVER) {
+                    // s_client prints its session, with the extended master secret (RFC 7627); s_server does not,
+                    // so that role rests on the hellos on the wire, checked below for every program
+                    assertTrue(output.contains("Extended master secret: yes"),
+                            () -> "OpenSSL did not report the extended master secret\n" + output);
                     var temp = switch (scenario.group().name()) {
                         case "X25519" -> "Peer Temp Key: X25519,";
                         case "SECP256R1" -> "Peer Temp Key: ECDH, prime256v1,";
@@ -286,10 +296,19 @@ class DtlsToolMatrixTest {
                         + scenario.group().name() + " and " + scenario.suite().gnutls() + "\n" + output);
                 assertTrue(output.contains("SRTP profile: " + scenario.profile().gnutls()),
                         () -> "GnuTLS did not report " + scenario.profile().gnutls() + "\n" + output);
+                // print_info of GnuTLS's src/common.c lists the session's options after "- Options:"
+                assertTrue(Pattern.compile("- Options:[^\n]* extended master secret,").matcher(output).find(),
+                        () -> "GnuTLS did not report the extended master secret (RFC 7627)\n" + output);
                 yield hexAfter(output, "Key material: ");
             }
         };
         assertTrue(exported.isPresent(), () -> scenario.oracle().name + " printed no exported key\n" + output);
+        var parleyClient = scenario.parleyRole() == DtlsRole.CLIENT;
+        DtlsMatrixChecks.extendedMasterSecret(parleyClient ? outcome.parleyMessages() : outcome.peerMessages(),
+                parleyClient ? outcome.peerMessages() : outcome.parleyMessages());
+        if (scenario.suite().name().contains("_GCM_")) {
+            DtlsMatrixChecks.explicitNonces(outcome.parleySent());
+        }
         DtlsMatrixChecks.keys(outcome.keys(), scenario.parleyRole(), scenario.profile(), exported.get());
     }
 
@@ -412,7 +431,8 @@ class DtlsToolMatrixTest {
                 }
                 var output = tool.output();
                 return new Outcome(failure, keys, dtls.state(), output, List.copyOf(received), toPeer,
-                        scenario.oracle() == Oracle.GNUTLS_SERV ? toPeer : fromPeerLine, parleyIdentity.encoded());
+                        scenario.oracle() == Oracle.GNUTLS_SERV ? toPeer : fromPeerLine, parleyIdentity.encoded(),
+                        udp.sentDtls(), udp.sentMessages(), udp.receivedMessages());
             } finally {
                 dtls.close();
             }

@@ -19,7 +19,9 @@ import java.util.List;
 /// peer that does not multiplex them.
 ///
 /// The peer's address is set, or learned from the first datagram that arrives (a server whose client is a program
-/// that picks its own port). Datagrams are delivered on a reader thread per socket, never on the sender's thread.
+/// that picks its own port). Datagrams are delivered on a reader thread per socket, never on the sender's thread. The
+/// path keeps the DTLS datagrams Parley sends and the handshake messages of both sides, for the checks that read the
+/// wire.
 final class UdpPath implements DatagramTransport {
     private static final InetAddress LOOPBACK = InetAddress.getLoopbackAddress();
 
@@ -30,6 +32,15 @@ final class UdpPath implements DatagramTransport {
     private volatile InetSocketAddress remoteRtcp;
     private volatile PacketReceiver receiver;
     private volatile boolean closed;
+
+    /// The epoch-0 handshake messages Parley sent over the path.
+    private final DtlsFlights.Messages sentMessages = new DtlsFlights.Messages();
+
+    /// The epoch-0 handshake messages the peer sent over the path.
+    private final DtlsFlights.Messages receivedMessages = new DtlsFlights.Messages();
+
+    /// Every DTLS datagram Parley sent, in order.
+    private final List<byte[]> sentDtls = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     private UdpPath(DatagramSocket socket, DatagramSocket rtcpSocket) {
         this.socket = socket;
@@ -92,10 +103,13 @@ final class UdpPath implements DatagramTransport {
             if (remote == null && !rtcp) {
                 remote = (InetSocketAddress) packet.getSocketAddress();
             }
+            var copy = new byte[packet.getLength()];
+            System.arraycopy(buffer, packet.getOffset(), copy, 0, copy.length);
+            if (MatrixLink.isDtls(copy)) {
+                receivedMessages.observe(copy);
+            }
             var current = receiver;
             if (current != null) {
-                var copy = new byte[packet.getLength()];
-                System.arraycopy(buffer, packet.getOffset(), copy, 0, copy.length);
                 current.receive(ByteBuffer.wrap(copy), System.nanoTime());
             }
         }
@@ -111,6 +125,10 @@ final class UdpPath implements DatagramTransport {
             throw new IOException("the peer's address is not known yet");
         }
         var bytes = MatrixPackets.bytes(datagram);
+        if (MatrixLink.isDtls(bytes)) {
+            sentMessages.observe(bytes);
+            sentDtls.add(bytes.clone());
+        }
         // RFC 5761 section 4: a second octet of 192 to 223 is RTCP
         var rtcp = rtcpSocket != null && bytes.length > 1 && (bytes[1] & 0xFF) >= 192 && (bytes[1] & 0xFF) <= 223;
         if (rtcp) {
@@ -118,6 +136,21 @@ final class UdpPath implements DatagramTransport {
         } else {
             socket.send(new DatagramPacket(bytes, bytes.length, target));
         }
+    }
+
+    /// {@return the epoch-0 handshake messages Parley sent over the path}
+    DtlsFlights.Messages sentMessages() {
+        return sentMessages;
+    }
+
+    /// {@return the epoch-0 handshake messages the peer sent over the path}
+    DtlsFlights.Messages receivedMessages() {
+        return receivedMessages;
+    }
+
+    /// {@return every DTLS datagram Parley sent, in order}
+    List<byte[]> sentDtls() {
+        return List.copyOf(sentDtls);
     }
 
     @Override
