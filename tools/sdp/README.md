@@ -16,7 +16,14 @@ python3 tools/sdp/extract-abnf.py <directory of rfcNNNN.txt> <errata.json>
 `errata.json` is the RFC Editor's `https://www.rfc-editor.org/errata.json`. Each module records the SHA-256 of the RFC
 text it came from. `SdpAbnfSourceTest` checks every rule, erratum and RFC example against those texts again when the
 directory of RFC copies (with `errata.json`) is passed as `-Dparley.harness.sources=<dir>`; without it those cases are
-skipped by name.
+skipped by name locally and fail in CI. The `test` and `scalar` jobs fetch the copies first
+(`.github/scripts/fetch-rfc-sources.sh <dir>`), checking each RFC text against the SHA-256 its module records; the same
+script fills a local directory:
+
+```
+bash .github/scripts/fetch-rfc-sources.sh target/rfc-sources
+mvn test -Dparley.harness.sources=target/rfc-sources
+```
 
 ## The browser captures
 

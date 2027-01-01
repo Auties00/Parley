@@ -8,11 +8,12 @@ import org.junit.jupiter.api.extension.ExtensionContext;
 
 /// The SDP grammar post-check of the whole suite, registered for every test class through the JUnit service file:
 /// it installs [SdpTapAgent] before the first class, and when a top-level class ends it checks every description,
-/// candidate and attribute line Parley wrote while it ran, for the first time in this JVM, against the RFC grammar,
-/// failing the class with the rules they broke.
+/// candidate and attribute line Parley wrote while it ran against the RFC grammar, failing the class with the rules
+/// they broke.
 ///
 /// A rejected line covered by an approved row of `sdp-differences.tsv` (kind `EMITTED`) passes; one covered only by
-/// an unapproved row is named in the account and fails only in CI. The classes of `harness.sdp`, which judge the lines
+/// an unapproved row fails the class in CI and, locally, skips its case of the account by name, with the rows, as
+/// [com.github.auties00.parley.harness.sdp.SdpDifferences#judge(String, java.util.List)] does. The classes of `harness.sdp`, which judge the lines
 /// they write themselves, are not judged twice. Each top-level class is a case of the account
 /// `target/harness/sdp-tap-<pid>.tsv` ([CaseLedger]), so a class that wrote nothing is still on record.
 public final class SdpTapExtension implements BeforeAllCallback, AfterAllCallback {
@@ -66,9 +67,13 @@ public final class SdpTapExtension implements BeforeAllCallback, AfterAllCallbac
                     throw new AssertionError("the SDP tap found lines Parley wrote that the RFC grammar rejects, by "
                             + "rule and writer: " + result.rejected() + "; for example " + result.examples());
                 }
-                if (!result.unapproved().isEmpty() && System.getenv("CI") != null) {
-                    throw new AssertionError("the SDP tap found lines covered only by rows the owner has not "
-                            + "approved: " + result.unapproved());
+                if (!result.unapproved().isEmpty()) {
+                    var message = "the SDP tap found lines covered only by rows the owner has not approved: "
+                            + result.unapproved();
+                    if (System.getenv("CI") != null) {
+                        throw new AssertionError(message);
+                    }
+                    throw new org.opentest4j.TestAbortedException("difference:unapproved " + message);
                 }
             });
         } finally {

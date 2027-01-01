@@ -23,7 +23,8 @@ import java.util.Set;
 /// lower case, a fingerprint in upper case, a key in hexadecimal, a list joined by the separator its key names. Field
 /// names are the harness's own, shared with [ParleySdpReading], which reads the same fields from Parley's records.
 public final class SecondSdpReader {
-    /// The property attributes: no value, so an empty reading.
+    /// The property attributes: no value, so their reading is the attribute name alone (`name`), which tells a
+    /// direction attribute from another.
     static final Set<String> FLAGS = Set.of("extmap-allow-mixed", "ice-lite", "end-of-candidates", "rtcp-mux",
             "rtcp-mux-only", "rtcp-rsize", "cryptex", "bundle-only", "sendrecv", "sendonly", "recvonly", "inactive");
 
@@ -57,7 +58,7 @@ public final class SecondSdpReader {
     }
 
     /// {@return the reading of an `a=` line, given without its line end; for an attribute outside [#TYPED], an
-    /// accepted reading has no fields}
+    /// accepted reading has no fields, and for a property attribute ([#FLAGS]) it has its name}
     ///
     /// @param line the line, such as `a=rtpmap:111 opus/48000/2`
     public Reading readAttribute(String line) {
@@ -136,7 +137,11 @@ public final class SecondSdpReader {
     /// {@return the fields of an attribute the grammar accepts}
     private Map<String, String> fields(String name, String text, String value, String line) {
         var fields = new LinkedHashMap<String, String>();
-        if (!TYPED.contains(name) || FLAGS.contains(name)) {
+        if (!TYPED.contains(name)) {
+            return fields;
+        }
+        if (FLAGS.contains(name)) {
+            fields.put("name", name);
             return fields;
         }
         switch (name) {

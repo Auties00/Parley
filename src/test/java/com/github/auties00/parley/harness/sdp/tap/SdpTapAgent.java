@@ -40,6 +40,11 @@ import java.util.jar.Manifest;
 /// - `IceCandidate.toSdp`: every candidate, trickled or written into a description;
 /// - `SdpAttribute.toLine`, `Origin.toLine` and `Bandwidth.toLine`: every line a typed record writes.
 ///
+/// After installing, it loads every target class and checks that exactly the methods of [#EXPECTED] were rewritten,
+/// so a target renamed, given another return type or joined by an overload the tap does not know makes the
+/// installation fail (in CI the class fails; locally it is a rejected case of the tap's account), never a tap that
+/// silently checks nothing.
+///
 /// `-Dparley.sdptap=false` leaves the classes as they are.
 public final class SdpTapAgent {
     /// The rewritten methods: class, method name, and the source name the tap records.
@@ -51,6 +56,18 @@ public final class SdpTapAgent {
             "com/github/auties00/parley/sdp/Origin", Map.of("toLine", "Origin.toLine"),
             "com/github/auties00/parley/sdp/Bandwidth", Map.of("toLine", "Bandwidth.toLine"));
 
+    /// The methods the tap must rewrite, as class, name and descriptor: every method of [#TARGETS] that returns what
+    /// the tap checks. Written out, not derived from the classes, so a change of the classes shows as a difference.
+    static final Set<String> EXPECTED = Set.of(
+            "com/github/auties00/parley/peer/PeerConnection.createOffer()Lcom/github/auties00/parley/peer/JsepDescription;",
+            "com/github/auties00/parley/peer/PeerConnection.createOffer(Lcom/github/auties00/parley/peer/OfferOptions;)"
+                    + "Lcom/github/auties00/parley/peer/JsepDescription;",
+            "com/github/auties00/parley/peer/PeerConnection.createAnswer()Lcom/github/auties00/parley/peer/JsepDescription;",
+            "com/github/auties00/parley/ice/IceCandidate.toSdp()Ljava/lang/String;",
+            "com/github/auties00/parley/sdp/SdpAttribute.toLine()Lcom/github/auties00/parley/sdp/SdpLine;",
+            "com/github/auties00/parley/sdp/Origin.toLine()Lcom/github/auties00/parley/sdp/SdpLine;",
+            "com/github/auties00/parley/sdp/Bandwidth.toLine()Lcom/github/auties00/parley/sdp/SdpLine;");
+
     private static final ClassDesc TAP = ClassDesc.of(SdpTap.class.getName());
     private static final MethodTypeDesc EMITTED = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object,
             ConstantDescs.CD_Object, ConstantDescs.CD_String);
@@ -58,6 +75,8 @@ public final class SdpTapAgent {
     private static volatile Instrumentation instrumentation;
     private static String status;
     private static final AtomicInteger METHODS = new AtomicInteger();
+    /// The methods rewritten so far, in the form of [#EXPECTED].
+    private static final Set<String> REWRITTEN = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final List<String> FAILURES = new CopyOnWriteArrayList<>();
 
     private SdpTapAgent() {
@@ -101,7 +120,11 @@ public final class SdpTapAgent {
             for (var type : loaded) {
                 current.retransformClasses(type);
             }
-            status = FAILURES.isEmpty() ? "" : "methods not rewritten: " + FAILURES;
+            // a target not loaded yet is rewritten as it loads; load them all, so the check below sees every one
+            for (var name : TARGETS.keySet()) {
+                Class.forName(name.replace('/', '.'), false, SdpTapAgent.class.getClassLoader());
+            }
+            status = FAILURES.isEmpty() ? verifyRewritten(REWRITTEN) : "methods not rewritten: " + FAILURES;
             return status.isEmpty() ? null : status;
         } catch (Exception | LinkageError exception) {
             return status = "the SDP tap could not be installed: " + exception;
@@ -111,6 +134,24 @@ public final class SdpTapAgent {
     /// {@return the methods rewritten so far}
     public static int methodsRewritten() {
         return METHODS.get();
+    }
+
+    /// {@return the methods rewritten so far, in the form of [#EXPECTED]}
+    static Set<String> rewritten() {
+        return Set.copyOf(REWRITTEN);
+    }
+
+    /// {@return an empty text when `rewritten` is exactly [#EXPECTED], else which methods are missing or unexpected}
+    static String verifyRewritten(Set<String> rewritten) {
+        if (rewritten.equals(EXPECTED)) {
+            return "";
+        }
+        var missing = new java.util.TreeSet<>(EXPECTED);
+        missing.removeAll(rewritten);
+        var unexpected = new java.util.TreeSet<>(rewritten);
+        unexpected.removeAll(EXPECTED);
+        return "the SDP tap rewrote " + rewritten.size() + " methods, not the " + EXPECTED.size() + " it targets; "
+                + "missing " + missing + ", unexpected " + unexpected;
     }
 
     /// {@return `bytes` rewritten as the tap rewrites the class `internalName`, or `null` if it is not a target}
@@ -127,6 +168,8 @@ public final class SdpTapAgent {
                     && method.methodType().stringValue().endsWith(")" + returnType(method))
                     && method.code().isPresent()) {
                 METHODS.incrementAndGet();
+                REWRITTEN.add(internalName + "." + method.methodName().stringValue()
+                        + method.methodType().stringValue());
                 var source = methods.get(method.methodName().stringValue());
                 var instance = !method.flags().has(AccessFlag.STATIC);
                 builder.transformMethod(method, MethodTransform.transformingCode(new Returns(source, instance)));

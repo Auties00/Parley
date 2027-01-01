@@ -13,14 +13,17 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
-/// What the SDP tap saw: every distinct text Parley's SDP writers returned in this JVM ([SdpTapAgent] puts the calls
-/// in), queued until the test class that was running when it was written ends, then checked against the RFC grammar
-/// ([SdpGrammar]) once. A text seen again is not checked again.
+/// What the SDP tap saw: every distinct text Parley's SDP writers returned while a test class ran ([SdpTapAgent] puts
+/// the calls in), queued until that class ends, then checked against the RFC grammar ([SdpGrammar]) and against the
+/// names a writer may use ([SdpGrammar#checkEmittedLine(String)]). A text the same class writes again is not checked
+/// again; one another class wrote too is checked again for this class (the grammar caches its verdicts), so what a
+/// class is charged with depends on that class alone, never on which classes ran before it in the same JVM.
 ///
 /// The tap never throws into the code it is called from: a failure of its own is kept and reported when the class
 /// ends.
 public final class SdpTap {
-    /// The texts seen so far, each with the first writer and class that wrote it.
+    /// The texts the running class wrote so far, each with the first writer that wrote it; cleared when a class
+    /// begins.
     private static final Map<String, String> SEEN = new ConcurrentHashMap<>();
 
     /// The texts written since the last check, in order: the kind (`description` or `line`) and the text.
@@ -76,9 +79,15 @@ public final class SdpTap {
         }
     }
 
-    /// Starts the account of a class.
+    /// Starts the account of a class: what earlier classes wrote is forgotten.
     static void begin(String testClass) {
         current = testClass;
+        SEEN.clear();
+    }
+
+    /// {@return the writer and class that first wrote `text` since the running class began, if one did}
+    static java.util.Optional<String> writerOf(String text) {
+        return java.util.Optional.ofNullable(SEEN.get(text));
     }
 
     /// The result of a check.
@@ -106,8 +115,8 @@ public final class SdpTap {
                 continue;
             }
             checked++;
-            var findings = entry[0].equals("description") ? SdpGrammar.load().checkDescriptionCached(entry[1])
-                    : SdpGrammar.load().checkLineCached(entry[1]);
+            var findings = entry[0].equals("description") ? SdpGrammar.load().checkEmittedDescriptionCached(entry[1])
+                    : SdpGrammar.load().checkEmittedLineCached(entry[1]);
             for (var finding : findings) {
                 var line = finding.line() == 0 && entry[0].equals("description") ? "<description>" : finding.text();
                 var subject = line.startsWith("a=") ? subjectOf(line) : line.equals("<description>") ? "description"
@@ -139,7 +148,7 @@ public final class SdpTap {
         return colon < 0 ? text : text.substring(0, colon);
     }
 
-    /// {@return how many distinct texts the tap has seen}
+    /// {@return how many distinct texts the running class wrote}
     static int seen() {
         return SEEN.size();
     }

@@ -30,7 +30,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /// breaks of the RFC text format are dropped.
 ///
 /// The RFC texts (`rfcNNNN.txt` of rfc-editor.org) and the RFC Editor's `errata.json` are read from the directory
-/// named by `parley.harness.sources`, as the literal table's quotes are; without it every case is skipped by name.
+/// named by `parley.harness.sources`, as the literal table's quotes are; without it every case is skipped by name
+/// locally and fails in CI, whose workflow fetches them and checks each RFC text against the SHA-256 its module records.
 @DisplayName("the SDP grammar sources")
 class SdpAbnfSourceTest {
     private static final Pattern SOURCE = Pattern.compile("^;@source (rfc\\d+\\.txt) sha256 ([0-9a-f]{64})$",
@@ -41,15 +42,28 @@ class SdpAbnfSourceTest {
 
     private static Path sources() {
         var property = System.getProperty("parley.harness.sources");
-        Assumptions.assumeTrue(property != null && !property.isBlank(),
-                "parley.harness.sources is not set, so the RFC texts cannot be read");
+        missing(property != null && !property.isBlank(), "parley.harness.sources is not set, so the RFC texts cannot "
+                + "be read");
         return Path.of(property);
     }
 
     private static Path document(String name) {
         var path = sources().resolve(name);
-        Assumptions.assumeTrue(Files.isRegularFile(path), name + " is not in parley.harness.sources");
+        missing(Files.isRegularFile(path), name + " is not in parley.harness.sources");
         return path;
+    }
+
+    /// Skips the calling case by name when a source is missing, locally; fails it in CI (the `CI` environment
+    /// variable), where the workflow fetches the RFC texts and `errata.json` (`.github/scripts/fetch-rfc-sources.sh`),
+    /// so a grammar that is no longer the RFCs' own text can never pass there by a skip.
+    private static void missing(boolean present, String message) {
+        if (present) {
+            return;
+        }
+        if (System.getenv("CI") != null) {
+            throw new AssertionError(message + "; CI must provide the RFC sources");
+        }
+        Assumptions.abort(message);
     }
 
     /// {@return the text with page breaks dropped and every run of whitespace one space}

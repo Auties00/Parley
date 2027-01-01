@@ -37,7 +37,7 @@ final class ParleySdpReading {
         }
     }
 
-    /// {@return Parley's reading of an `a=` line}
+    /// {@return Parley's reading of an `a=` line on its own, through `SdpAttribute.parse`}
     static Reading attribute(String line) {
         SdpAttribute attribute;
         try {
@@ -45,6 +45,15 @@ final class ParleySdpReading {
         } catch (IllegalArgumentException exception) {
             return new Reading.Refused("SdpAttribute.parse threw " + exception.getMessage());
         }
+        return attribute(attribute);
+    }
+
+    /// {@return the reading of a typed attribute record, as a parsed description or `SdpAttribute.parse` holds it}
+    ///
+    /// The keywords of an enum (a direction, a setup role, a candidate type) are the RFC's keyword for the meaning the
+    /// constant documents, written here from the constant itself rather than through the enum's own SDP name, so an
+    /// enum whose reading and writing agree with each other but not with the RFC is still seen.
+    static Reading attribute(SdpAttribute attribute) {
         var fields = new LinkedHashMap<String, String>();
         switch (attribute) {
             case SdpAttribute.Invalid invalid -> {
@@ -72,7 +81,7 @@ final class ParleySdpReading {
             }
             case SdpAttribute.Extmap extmap -> {
                 fields.put("id", Integer.toString(extmap.id()));
-                fields.put("direction", extmap.direction().map(direction -> direction.sdpName()).orElse(""));
+                fields.put("direction", extmap.direction().map(ParleySdpReading::keyword).orElse(""));
                 fields.put("uri", extmap.uri().toString());
                 fields.put("attributes", extmap.attributes().orElse(""));
             }
@@ -96,7 +105,10 @@ final class ParleySdpReading {
             }
             case SdpAttribute.Rid rid -> {
                 fields.put("id", rid.id());
-                fields.put("direction", rid.direction().sdpName());
+                fields.put("direction", switch (rid.direction()) {
+                    case SEND -> "send";
+                    case RECV -> "recv";
+                });
                 fields.put("pts", rid.payloadTypes().stream().map(String::valueOf).collect(Collectors.joining(",")));
                 fields.put("restrictions", rid.restrictions().entrySet().stream()
                         .map(entry -> entry.getKey() + "=" + entry.getValue()).collect(Collectors.joining(";")));
@@ -123,7 +135,12 @@ final class ParleySdpReading {
                 fields.put("hash", fingerprint.hashFunction().toLowerCase(Locale.ROOT));
                 fields.put("fingerprint", fingerprint.fingerprint().toUpperCase(Locale.ROOT));
             }
-            case SdpAttribute.Setup setup -> fields.put("role", setup.role().sdpName().toLowerCase(Locale.ROOT));
+            case SdpAttribute.Setup setup -> fields.put("role", switch (setup.role()) {
+                case ACTIVE -> "active";
+                case PASSIVE -> "passive";
+                case ACTPASS -> "actpass";
+                case HOLDCONN -> "holdconn";
+            });
             case SdpAttribute.TlsId id -> fields.put("id", id.id());
             case SdpAttribute.Rtcp rtcp -> {
                 fields.put("port", Integer.toString(rtcp.port()));
@@ -144,10 +161,15 @@ final class ParleySdpReading {
             }
             case SdpAttribute.Ptime ptime -> fields.put("milliseconds", Integer.toString(ptime.milliseconds()));
             case SdpAttribute.MaxPtime ptime -> fields.put("milliseconds", Integer.toString(ptime.milliseconds()));
-            case SdpAttribute.ExtmapAllowMixed _, SdpAttribute.IceLite _, SdpAttribute.EndOfCandidates _,
-                 SdpAttribute.RtcpMux _, SdpAttribute.RtcpMuxOnly _, SdpAttribute.RtcpRsize _,
-                 SdpAttribute.Cryptex _, SdpAttribute.BundleOnly _, SdpAttribute.Direction _ -> {
-            }
+            case SdpAttribute.ExtmapAllowMixed _ -> fields.put("name", "extmap-allow-mixed");
+            case SdpAttribute.IceLite _ -> fields.put("name", "ice-lite");
+            case SdpAttribute.EndOfCandidates _ -> fields.put("name", "end-of-candidates");
+            case SdpAttribute.RtcpMux _ -> fields.put("name", "rtcp-mux");
+            case SdpAttribute.RtcpMuxOnly _ -> fields.put("name", "rtcp-mux-only");
+            case SdpAttribute.RtcpRsize _ -> fields.put("name", "rtcp-rsize");
+            case SdpAttribute.Cryptex _ -> fields.put("name", "cryptex");
+            case SdpAttribute.BundleOnly _ -> fields.put("name", "bundle-only");
+            case SdpAttribute.Direction direction -> fields.put("name", keyword(direction.direction()));
         }
         return new Reading.Typed(fields);
     }
@@ -160,17 +182,45 @@ final class ParleySdpReading {
         var fields = new LinkedHashMap<String, String>();
         fields.put("foundation", candidate.foundation());
         fields.put("component", Integer.toString(candidate.component()));
-        fields.put("transport", candidate.protocol().value().toLowerCase(Locale.ROOT));
+        fields.put("transport", switch (candidate.protocol()) {
+            case UDP -> "udp";
+            case TCP -> "tcp";
+            case TLS -> "tls";
+        });
         fields.put("priority", Long.toString(candidate.priority()));
         fields.put("address", candidate.address());
         fields.put("port", Integer.toString(candidate.port()));
-        fields.put("type", candidate.type().value().toLowerCase(Locale.ROOT));
+        fields.put("type", switch (candidate.type()) {
+            case HOST -> "host";
+            case SERVER_REFLEXIVE -> "srflx";
+            case PEER_REFLEXIVE -> "prflx";
+            case RELAY -> "relay";
+        });
         fields.put("raddr", candidate.relatedAddress().map(ParleySdpReading::host).orElse(""));
         fields.put("rport", candidate.relatedAddress().map(address -> Integer.toString(address.getPort()))
                 .orElse(""));
-        fields.put("tcptype", candidate.tcpType().map(type -> type.value().toLowerCase(Locale.ROOT)).orElse(""));
+        fields.put("tcptype", candidate.tcpType().map(type -> switch (type) {
+            case ACTIVE -> "active";
+            case PASSIVE -> "passive";
+            case SO -> "so";
+        }).orElse(""));
         fields.put("ufrag", candidate.usernameFragment().orElse(""));
         return fields;
+    }
+
+    /// {@return the reading of the origin a parsed description holds, in the fields of an `o=` line}
+    static Reading origin(java.util.Optional<Origin> origin) {
+        if (origin.isEmpty()) {
+            return new Reading.Refused("the description holds no origin");
+        }
+        var fields = new LinkedHashMap<String, String>();
+        fields.put("username", origin.get().username());
+        fields.put("sessionId", origin.get().sessionId());
+        fields.put("sessionVersion", origin.get().sessionVersion());
+        fields.put("networkType", origin.get().networkType());
+        fields.put("addressType", origin.get().addressType());
+        fields.put("address", origin.get().address());
+        return new Reading.Typed(fields);
     }
 
     /// {@return Parley's reading of an `o=`, `b=`, `c=` or `m=` line, or a typed reading without fields for another}
@@ -213,6 +263,16 @@ final class ParleySdpReading {
             }
         }
         return new Reading.Typed(fields);
+    }
+
+    /// {@return the RFC 8866 section 6.7 keyword of a direction}
+    static String keyword(com.github.auties00.parley.sdp.MediaDirection direction) {
+        return switch (direction) {
+            case SENDRECV -> "sendrecv";
+            case SENDONLY -> "sendonly";
+            case RECVONLY -> "recvonly";
+            case INACTIVE -> "inactive";
+        };
     }
 
     private static String streams(List<List<SdpAttribute.Simulcast.Stream>> streams) {

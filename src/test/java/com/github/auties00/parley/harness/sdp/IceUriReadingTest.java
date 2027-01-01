@@ -3,6 +3,7 @@ package com.github.auties00.parley.harness.sdp;
 import com.github.auties00.parley.harness.CaseLedger;
 import com.github.auties00.parley.harness.sdp.abnf.AbnfNode;
 import com.github.auties00.parley.ice.IceServer;
+import com.github.auties00.parley.turn.TurnTransport;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DynamicTest;
@@ -10,6 +11,7 @@ import org.junit.jupiter.api.TestFactory;
 
 import java.net.InetAddress;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -22,7 +24,7 @@ import java.util.stream.Stream;
 /// (RFC 7064 section 3.2, RFC 7065 section 3.2), and the transport, UDP for `turn:` and TLS over TCP for `turns:`
 /// (RFC 7065 section 3.2, after RFC 5928). The URIs are built from hosts, ports and transports at and around what the
 /// grammar allows. Accounted by [CaseLedger] (`target/harness/sdp-ice-uri.tsv`); a difference fails unless a row of
-/// `sdp-differences.tsv` of kind `URI` covers it.
+/// `sdp-differences.tsv` of subject `URI` and the difference's outcome as its kind covers it.
 @DisplayName("Parley's reading of STUN and TURN URIs")
 class IceUriReadingTest {
     private static final CaseLedger LEDGER = new CaseLedger("sdp-ice-uri");
@@ -71,12 +73,13 @@ class IceUriReadingTest {
             }
             var kind = rfc.containsKey("refused") ? "PARLEY_ACCEPTS_INVALID"
                     : parley.containsKey("refused") ? "PARLEY_REJECTS_VALID" : "VALUE";
-            SdpDifferences.judge(uri, List.of(new SdpDifferences.Difference("URI", kind, uri,
+            SdpDifferences.judge(uri, List.of(new SdpDifferences.Difference(kind, "URI", uri,
                     kind + ": rfc=" + rfc + " parley=" + parley)));
         }));
     }
 
-    /// {@return the URI as the RFCs read it: host, port, secure and transport, or `refused` with the reason}
+    /// {@return the URI as the RFCs read it: host, port, secure and transport, in that order (a failure message prints
+    /// the map, so its order is part of the message the known failures match), or `refused` with the reason}
     static Map<String, String> rfcReading(String uri) {
         var grammar = SdpGrammar.load();
         var findings = grammar.checkIceUri(uri);
@@ -109,7 +112,7 @@ class IceUriReadingTest {
                 default -> "unsupported";
             });
         }
-        return Map.copyOf(reading);
+        return Collections.unmodifiableMap(reading);
     }
 
     /// {@return the URI as Parley reads it, in the fields of [#rfcReading(String)]}
@@ -121,7 +124,8 @@ class IceUriReadingTest {
                 var server = IceServer.of(uri, "user", "password").turnServers().getFirst();
                 reading.put("host", canonicalHost(server.host()));
                 reading.put("port", Integer.toString(server.port()));
-                reading.put("secure", Boolean.toString(scheme.equals("turns")));
+                // a TURN server is reached securely exactly when its transport is TLS (RFC 7065 section 3.2)
+                reading.put("secure", Boolean.toString(server.transport() == TurnTransport.TLS));
                 reading.put("transport", server.transport().name());
             } else {
                 var server = IceServer.of(uri).stunServers().getFirst();
@@ -129,7 +133,7 @@ class IceUriReadingTest {
                 reading.put("port", Integer.toString(server.port()));
                 reading.put("secure", Boolean.toString(server.secure()));
             }
-            return Map.copyOf(reading);
+            return Collections.unmodifiableMap(reading);
         } catch (IllegalArgumentException | IndexOutOfBoundsException exception) {
             return Map.of("refused", "IceServer: " + exception.getClass().getSimpleName());
         }

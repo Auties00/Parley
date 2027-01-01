@@ -254,6 +254,88 @@ public final class SdpGrammar {
         return findings;
     }
 
+    /// The attributes Parley writes that no row of `sdp-attributes.tsv` gives a rule, each with the document that
+    /// defines it: names a peer reads as text, which only their presence in this list lets a writer check pass.
+    static final Map<String, String> UNTYPED_EMITTED = Map.of(
+            "msid-semantic", "draft-ietf-mmusic-msid-16 section 4 (WMS, dropped by RFC 8830; written for peers that "
+                    + "still read it)",
+            "sctpmap", "draft-ietf-mmusic-sctp-sdp-05 section 6 (the SCTP port of the older data channel offers)");
+
+    /// The rule a written attribute name breaks when it is neither in the table nor in [#UNTYPED_EMITTED].
+    public static final String UNLISTED_RULE = "harness:sdp-attributes.tsv";
+
+    /// {@return the findings of [#checkLine(String)] for a line Parley wrote, with one more: an attribute whose name
+    /// the table holds no rule for and [#UNTYPED_EMITTED] does not list, which the generic RFC 8866 attribute rule
+    /// would pass, so a misspelt name would go unseen}
+    ///
+    /// @param line the line, such as `a=mid:0`
+    public List<Finding> checkEmittedLine(String line) {
+        var findings = checkLine(line);
+        unlisted(line).ifPresent(findings::add);
+        return findings;
+    }
+
+    /// {@return the findings of [#checkEmittedLine(String)], the grammar's part cached by line}
+    ///
+    /// @param line the line, such as `a=mid:0`
+    public List<Finding> checkEmittedLineCached(String line) {
+        var unlisted = unlisted(line);
+        if (unlisted.isEmpty()) {
+            return checkLineCached(line);
+        }
+        var findings = new ArrayList<>(checkLineCached(line));
+        findings.add(unlisted.get());
+        return findings;
+    }
+
+    /// {@return the findings of [#checkEmittedDescription(String)], computed as [#checkDescriptionCached(String)]
+    /// computes the grammar's}
+    ///
+    /// @param sdp the description as it would be sent
+    public List<Finding> checkEmittedDescriptionCached(String sdp) {
+        var findings = new ArrayList<>(checkDescriptionCached(sdp));
+        addUnlisted(sdp, findings);
+        return findings;
+    }
+
+    /// {@return the finding of an attribute line whose name the table holds no rule for and [#UNTYPED_EMITTED] does
+    /// not list, if the line is one}
+    private Optional<Finding> unlisted(String line) {
+        if (!line.startsWith("a=")) {
+            return Optional.empty();
+        }
+        var text = line.substring(2);
+        var colon = text.indexOf(':');
+        var name = colon < 0 ? text : text.substring(0, colon);
+        if (attributes.containsKey(name) || UNTYPED_EMITTED.containsKey(name)) {
+            return Optional.empty();
+        }
+        return Optional.of(new Finding(0, line, UNLISTED_RULE, Kind.REJECTED, "the attribute " + name
+                + " is neither one the table holds a rule for nor one listed as written untyped"));
+    }
+
+    /// Adds the finding of every attribute line of `sdp` that [#unlisted(String)] reports, with its line number.
+    private void addUnlisted(String sdp, List<Finding> findings) {
+        var number = 0;
+        for (var line : sdp.split("\r?\n", -1)) {
+            number++;
+            var finding = unlisted(line);
+            if (finding.isPresent()) {
+                findings.add(new Finding(number, line, UNLISTED_RULE, Kind.REJECTED, finding.get().reason()));
+            }
+        }
+    }
+
+    /// {@return the findings of [#checkDescription(String)] for a description Parley wrote, each line judged by
+    /// [#checkEmittedLine(String)]}
+    ///
+    /// @param sdp the description as it would be sent
+    public List<Finding> checkEmittedDescription(String sdp) {
+        var findings = new ArrayList<>(checkDescription(sdp));
+        addUnlisted(sdp, findings);
+        return findings;
+    }
+
     /// {@return the findings of a candidate in the W3C form, `candidate:...`, as the `a=` line it becomes}
     ///
     /// @param candidate the candidate, with or without `a=`
