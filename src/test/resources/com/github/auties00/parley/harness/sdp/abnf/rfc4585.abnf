@@ -1,0 +1,34 @@
+;@module rfc4585
+;@uses rfc8866
+;@uses rfc5234
+;@source rfc4585.txt sha256 5889ac58b83680fe9cc4c602840f336e352d711d663dbf349f06257b8992bdd5
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 4585 section 4.2, lines 1351-1378
+rtcp-fb-syntax = "a=rtcp-fb:" rtcp-fb-pt SP rtcp-fb-val CRLF
+
+rtcp-fb-pt         = "*"   ; wildcard: applies to all formats
+                   / fmt   ; as defined in SDP spec
+
+rtcp-fb-val        = "ack" rtcp-fb-ack-param
+                   / "nack" rtcp-fb-nack-param
+                   / "trr-int" SP 1*DIGIT
+                   / rtcp-fb-id rtcp-fb-param
+
+rtcp-fb-id         = 1*(alpha-numeric / "-" / "_")
+
+rtcp-fb-param      = SP "app" [SP byte-string]
+                   / SP token [SP byte-string]
+                   / ; empty
+
+rtcp-fb-ack-param  = SP "rpsi"
+                   / SP "app" [SP byte-string]
+                   / SP token [SP byte-string]
+                   / ; empty
+
+rtcp-fb-nack-param = SP "pli"
+                   / SP "sli"
+                   / SP "rpsi"
+                   / SP "app" [SP byte-string]
+                   / SP token [SP byte-string]
+                   / ; empty

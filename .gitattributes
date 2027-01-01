@@ -7,3 +7,7 @@
 src/test/resources/**/*Inputs/** binary
 src/test/resources/fuzz-regressions/** binary
 *.der binary
+# Captured session descriptions end their lines with CRLF, as RFC 8866 writes them, and their index records the
+# SHA-256 of those bytes: no line ending conversion. The ABNF copied from the RFCs keeps LF on every system.
+src/test/resources/com/github/auties00/parley/harness/sdp/captured/**/*.sdp -text
+src/test/resources/com/github/auties00/parley/harness/sdp/abnf/*.abnf text eol=lf

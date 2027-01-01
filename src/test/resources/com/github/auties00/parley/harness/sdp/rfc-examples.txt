@@ -1,0 +1,64 @@
+# Examples the RFCs give, which their own grammar must accept: the ABNF engine's test of itself. Each block starts with
+# "=== <id> <module> <rule> <form> <source>", where form is "description" (the lines joined with CRLF and a final CRLF),
+# "line" (one a= line with a final CRLF) or "text" (as is). A line the RFC folds for its page width is joined with one
+# space, or with none inside a value that holds no space (after the ";" of RFC 4568's two keys); the RFC's own
+# folding continuation ("\" in RFC 8122) is dropped. SdpAbnfSourceTest checks each example
+# against the RFC text, whitespace collapsed, where the RFC copies are present.
+=== rfc8866-sendrecv rfc8866 session-description description RFC 8866 section 6.7, lines 1407-1417
+v=0
+o=jdoe 3724395000 3724395001 IN IP6 2001:db8::1
+s=-
+c=IN IP6 2001:db8::1
+t=0 0
+a=inactive
+m=audio 49170 RTP/AVP 0
+a=sendrecv
+m=audio 49180 RTP/AVP 0
+m=video 51372 RTP/AVP 99
+a=rtpmap:99 h263-1998/90000
+=== rfc8839-candidate-host rfc8839 candidate-attribute text RFC 8839 section 4.2.6, line 363
+candidate:1 1 UDP 2130706431 203.0.113.141 8998 typ host
+=== rfc8839-candidate-srflx rfc8839 candidate-attribute text RFC 8839 section 4.2.6, lines 364-365
+candidate:2 1 UDP 1694498815 192.0.2.3 45664 typ srflx raddr 203.0.113.141 rport 8998
+=== rfc8839-candidate-ipv6 rfc8839 candidate-attribute text RFC 8839 section 12.2, lines 1805-1806
+candidate:2 1 UDP 1694498815 2001:db8:8101:3a55:4858:a2a9:22ff:99b9 45664 typ srflx raddr fe80::6676:baff:fe9c:ee4a rport 8998
+=== rfc8839-ice-pwd rfc8839 ice-pwd-att text RFC 8839 section 4.2.6, line 357
+ice-pwd:asd88fgpdd777uzjYhagZg
+=== rfc8839-ice-ufrag rfc8839 ice-ufrag-att text RFC 8839 section 4.2.6, line 358
+ice-ufrag:8hhY
+=== rfc8839-ice-pacing rfc8839 ice-pacing-att text RFC 8839 section 4.2.6, line 356
+ice-pacing:50
+=== rfc8839-ice-options rfc8839 ice-options text RFC 8839 section 4.2.6, line 355
+ice-options:ice2
+=== rfc4568-crypto-80 rfc4568srtp crypto-attribute text RFC 4568 section 4.5, lines 433-434
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj|2^20|1:32
+=== rfc4568-crypto-fec rfc4568srtp crypto-attribute text RFC 4568 section 7.1.5, lines 1484-1486
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz|2^20|1:4 FEC_ORDER=FEC_SRTP
+=== rfc4568-crypto-two-keys rfc4568srtp crypto-attribute text RFC 4568 section 7.1.5, lines 1487-1490
+a=crypto:2 F8_128_HMAC_SHA1_80 inline:MTIzNDU2Nzg5QUJDREUwMTIzNDU2Nzg5QUJjZGVm|2^20|1:4;inline:QUJjZGVmMTIzNDU2Nzg5QUJDREUwMTIzNDU2Nzg5|2^20|2:4 FEC_ORDER=FEC_SRTP
+=== rfc4585-nack rfc4585 rtcp-fb-syntax line RFC 4585 section 4.4, line 1524
+a=rtcp-fb:96 nack
+=== rfc4585-nack-rpsi rfc4585 rtcp-fb-syntax line RFC 4585 section 4.4, line 1552
+a=rtcp-fb:98 nack rpsi
+=== rfc4585-wildcard rfc4585 rtcp-fb-syntax line RFC 4585 section 4.4, line 1551
+a=rtcp-fb:* nack
+=== rfc5104-pli rfc4585 rtcp-fb-syntax line RFC 5104 section 7.1, line 3021
+a=rtcp-fb:98 nack pli
+=== rfc8285-extmap rfc8285 extmap-value text RFC 8285 section 5, line 646
+extmap:1 http://example.com/082005/ext.htm#ttime
+=== rfc8285-extmap-direction rfc8285 extmap-value text RFC 8285 section 5, line 648
+extmap:2/sendrecv http://example.com/082005/ext.htm#xmeta short
+=== rfc8851-rid-pt rfc8851 rid-syntax text RFC 8851 section 8.3, line 816
+a=rid:5 send pt=99,102;max-br=64000
+=== rfc8851-rid-restrictions rfc8851 rid-syntax text RFC 8851 section 11.1, line 962
+a=rid:1 send max-width=1280;max-height=720;max-fps=30
+=== rfc8853-simulcast rfc8853 sc-value text RFC 8853 section 4, line 327
+send 1;2,3 recv 4
+=== rfc8853-simulcast-paused rfc8853 sc-value text RFC 8853 section 5.6.2, line 884
+send 1;2;~4,3
+=== rfc8830-msid rfc8830 msid-value text RFC 8830 section 2, line 201
+examplefoo examplebar
+=== rfc8122-fingerprint rfc8122 fingerprint-attribute text RFC 8122 section 3.4, lines 350-351
+fingerprint:SHA-1 4A:AD:B9:B1:3F:82:18:3B:54:02:12:DF:3E:5D:49:6B:19:E5:7C:AB
+=== rfc8866-rtpmap rfc8866 rtpmap-value text RFC 8866 section 6.6
+99 h263-1998/90000

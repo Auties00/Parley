@@ -1,0 +1,10 @@
+;@module rfc8841
+;@uses rfc5234
+;@source rfc8841.txt sha256 c4942cf98aa4ada20c69655e719dc9d353d45a819b06b294adb2cfa8bb2545b2
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 8841 section 6.2, lines 321-321
+sctp-port-value = 1*5(DIGIT) ; DIGIT defined in RFC 4566
+
+; RFC 8841 section 6.3, lines 395-395
+max-message-size-value = 1*DIGIT ; DIGIT defined in RFC 4566

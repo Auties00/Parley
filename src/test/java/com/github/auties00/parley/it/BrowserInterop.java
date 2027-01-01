@@ -2127,6 +2127,8 @@ abstract class BrowserInterop {
                 + " " + info.getDisplayName());
         var aborted = false;
         var failed = true;
+        SdpCaptures.scenario(getClass().getSimpleName() + "." + info.getTestMethod().map(method -> method.getName())
+                .orElse("scenario") + "." + info.getDisplayName());
         try (var page = BrowserPage.open(browser(), executable.get(), options, synthetic);
              var parley = ParleyPeer.create(configuration)) {
             try {

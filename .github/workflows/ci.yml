@@ -81,6 +81,12 @@ jobs:
       - name: Fetch the literal sources
         run: bash .github/scripts/fetch-literal-sources.sh "$RUNNER_TEMP/literal-sources"
 
+      # The RFC texts and errata the SDP grammar was copied from, each text checked against the digest its ABNF
+      # module records, into the directory of the literal sources (an RFC both fetch has one digest in both lists);
+      # SdpAbnfSourceTest fails in CI without them
+      - name: Fetch the RFC sources of the SDP grammar
+        run: bash .github/scripts/fetch-rfc-sources.sh "$RUNNER_TEMP/literal-sources"
+
       # The Linux row of tools/testdata/oracles.tsv builds tshark from its release tarball, which takes minutes; the
       # build is kept per system and architecture until the pinned rows change
       - name: Cache the pinned tshark build
@@ -202,6 +208,10 @@ jobs:
 
       - name: Fetch the literal sources
         run: bash .github/scripts/fetch-literal-sources.sh "$RUNNER_TEMP/literal-sources"
+
+      # The RFC texts and errata of the SDP grammar, beside the literal sources, as in the test job
+      - name: Fetch the RFC sources of the SDP grammar
+        run: bash .github/scripts/fetch-rfc-sources.sh "$RUNNER_TEMP/literal-sources"
 
       - name: Cache the pinned tshark build
         uses: actions/cache@v4

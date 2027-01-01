@@ -1,0 +1,9 @@
+;@module rfc4145
+;@uses rfc5234
+;@source rfc4145.txt sha256 8901b7e981d259943af3dff406cafe053f8d0b94a9553a7d8b0d2aaba9e0c625
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 4145 section 4, lines 187-189
+setup-attr           =  "a=setup:" role
+role                 =  "active" / "passive" / "actpass"
+                        / "holdconn"

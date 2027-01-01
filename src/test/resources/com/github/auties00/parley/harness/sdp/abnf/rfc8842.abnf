@@ -1,0 +1,8 @@
+;@module rfc8842
+;@uses rfc5234
+;@source rfc8842.txt sha256 e6c6ed44a1fc88a1f326e9af7f81734033d73ba54b26f028703e53a2d078582d
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 8842 section 5, lines 226-227
+tls-id-value = 20*255(tls-id-char)
+tls-id-char = ALPHA / DIGIT / "+" / "/" / "-" / "_"

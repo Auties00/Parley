@@ -1,0 +1,51 @@
+# The grammar each a= attribute must match, from the RFC that defines it, on top of RFC 8866's attribute-field.
+# form: full (the rule matches the text after "a="), value (the text after "<name>:"), line (the whole line, "a=" and
+# all), line-crlf (the whole line with its CRLF), flag (a property attribute: no colon and no value, from the source's
+# words, quoted in the last column). An attribute this table does not name is checked against RFC 8866 alone.
+# name	form	module	rule	source
+candidate	full	rfc8839	candidate-attribute	RFC 8839 section 5.1; a TCP candidate: RFC 6544 section 4.5 (rfc6544 candidate-attribute)
+remote-candidates	full	rfc8839	remote-candidate-att	RFC 8839 section 5.2
+ice-lite	full	rfc8839	ice-lite	RFC 8839 section 5.3
+ice-mismatch	full	rfc8839	ice-mismatch	RFC 8839 section 5.3
+ice-ufrag	full	rfc8839	ice-ufrag-att	RFC 8839 section 5.4
+ice-pwd	full	rfc8839	ice-pwd-att	RFC 8839 section 5.4
+ice-pacing	full	rfc8839	ice-pacing-att	RFC 8839 section 5.5
+ice-options	full	rfc8839	ice-options	RFC 8839 section 5.6
+end-of-candidates	full	rfc8840	end-of-candidates	RFC 8840 section 9
+cat	value	rfc8866	cat-value	RFC 8866 section 6.1
+keywds	value	rfc8866	keywds-value	RFC 8866 section 6.2
+tool	value	rfc8866	tool-value	RFC 8866 section 6.3
+ptime	value	rfc8866	ptime-value	RFC 8866 section 6.4
+maxptime	value	rfc8866	maxptime-value	RFC 8866 section 6.5
+rtpmap	value	rfc8866	rtpmap-value	RFC 8866 section 6.6
+orient	value	rfc8866	orient-value	RFC 8866 section 6.8
+type	value	rfc8866	type-value	RFC 8866 section 6.9
+framerate	value	rfc8866	framerate-value	RFC 8866 section 6.13
+quality	value	rfc8866	quality-value	RFC 8866 section 6.14
+fmtp	value	rfc8866	fmtp-value	RFC 8866 section 6.15
+recvonly	flag	-	-	RFC 8866 section 6.7.1: Name:  recvonly Value: Usage Level:  session, media
+sendrecv	flag	-	-	RFC 8866 section 6.7.2: Name:  sendrecv Value: Usage Level:  session, media
+sendonly	flag	-	-	RFC 8866 section 6.7.3: Name:  sendonly Value: Usage Level:  session, media
+inactive	flag	-	-	RFC 8866 section 6.7.4: Name:  inactive Value: Usage Level:  session, media
+extmap	full	rfc8285	extmap-value	RFC 8285 section 8
+extmap-allow-mixed	flag	-	-	RFC 8285 section 6: Name: extmap-allow-mixed Value: None
+rtcp-fb	line-crlf	rfc4585	rtcp-fb-syntax	RFC 4585 section 4.2, errata 2853 and 3313
+msid	value	rfc8830	msid-value	RFC 8830 section 2
+ssrc	full	rfc5576	ssrc-attr	RFC 5576 section 4.1
+ssrc-group	full	rfc5576	ssrc-group-attr	RFC 5576 section 4.2
+rid	line	rfc8851	rid-syntax	RFC 8851 section 10, erratum 7132
+simulcast	value	rfc8853	sc-value	RFC 8853 section 5.1
+sctp-port	value	rfc8841	sctp-port-value	RFC 8841 section 6.2
+max-message-size	value	rfc8841	max-message-size-value	RFC 8841 section 6.3
+rtcp	line-crlf	rfc3605	rtcp-attribute	RFC 3605 section 2.1, erratum 1050
+fingerprint	full	rfc8122	fingerprint-attribute	RFC 8122 section 5
+setup	line	rfc4145	setup-attr	RFC 4145 section 4
+tls-id	value	rfc8842	tls-id-value	RFC 8842 section 5
+mid	line	rfc5888	mid-attribute	RFC 5888 section 4
+group	line	rfc5888	group-attribute	RFC 5888 section 5
+crypto	line	rfc4568srtp	crypto-attribute	RFC 4568 sections 9.1 and 9.2
+rtcp-mux	flag	-	-	RFC 5761 section 5.1.1: a=rtcp-mux
+rtcp-mux-only	flag	-	-	RFC 8858 section 3: Syntax:  rtcp-mux-only
+rtcp-rsize	flag	-	-	RFC 5506 section 7: Attribute-name: rtcp-rsize
+bundle-only	flag	-	-	RFC 8843 section 6: Name:  bundle-only Value:  N/A
+cryptex	flag	-	-	RFC 9335 section 9: Attribute syntax:  This attribute takes no values.

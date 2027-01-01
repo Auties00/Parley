@@ -1,0 +1,54 @@
+;@module rfc8839
+;@uses rfc8866
+;@uses rfc5234
+;@source rfc8839.txt sha256 8c9c5c2af624bfa0a1f781078cbfa76903a990883b92769442b420151e8ec44e
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 8839 section 5.1, lines 821-843
+candidate-attribute   = "candidate" ":" foundation SP component-id SP
+                        transport SP
+                        priority SP
+                        connection-address SP     ;from RFC 4566
+                        port         ;port from RFC 4566
+                        SP cand-type
+                        [SP rel-addr]
+                        [SP rel-port]
+                        *(SP cand-extension)
+
+foundation            = 1*32ice-char
+component-id          = 1*3DIGIT
+transport             = "UDP" / transport-extension
+transport-extension   = token              ; from RFC 3261
+priority              = 1*10DIGIT
+cand-type             = "typ" SP candidate-types
+candidate-types       = "host" / "srflx" / "prflx" / "relay" / token
+rel-addr              = "raddr" SP connection-address
+rel-port              = "rport" SP port
+cand-extension        = extension-att-name SP extension-att-value
+extension-att-name    = token
+extension-att-value   = *VCHAR
+ice-char              = ALPHA / DIGIT / "+" / "/"
+
+; RFC 8839 section 5.2, lines 936-938
+remote-candidate-att = "remote-candidates:" remote-candidate
+                         0*(SP remote-candidate)
+remote-candidate = component-id SP connection-address SP port
+
+; RFC 8839 section 5.3, lines 958-959
+ice-lite               = "ice-lite"
+ice-mismatch           = "ice-mismatch"
+
+; RFC 8839 section 5.4, lines 975-978
+ice-pwd-att           = "ice-pwd:" password
+ice-ufrag-att         = "ice-ufrag:" ufrag
+password              = 22*256ice-char
+ufrag                 = 4*256ice-char
+
+; RFC 8839 section 5.5, lines 1021-1022
+ice-pacing-att            = "ice-pacing:" pacing-value
+pacing-value              = 1*10DIGIT
+
+; RFC 8839 section 5.6, lines 1046-1048
+ice-options           = "ice-options:" ice-option-tag
+                          *(SP ice-option-tag)
+ice-option-tag        = 1*ice-char

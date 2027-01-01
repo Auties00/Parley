@@ -1,0 +1,58 @@
+# The ABNF the SDP grammar oracle reads (src/test/resources/com/github/auties00/parley/harness/sdp/abnf), as line
+# ranges of the RFC text files of rfc-editor.org (https://www.rfc-editor.org/rfc/rfcNNNN.txt). extract-abnf.py copies
+# each range verbatim, dropping only the page breaks (the footer, the running header and the form feed between pages),
+# and writes one file per module. SdpAbnfSourceTest checks every rule of those files against the RFC text again.
+#
+# module: the file and the module name rules are resolved in; uses: the modules a reference not defined in the module
+# is resolved in, in order. A prose value of the form <NAME definition from RFC N>, <Defined in RFC N> or
+# <as defined in [RFC N]> refers to NAME (or the rule's own name) in module rfcN, where RFC 4566 means its successor
+# RFC 8866 and RFC 2234 and RFC 4234 mean their successor RFC 5234, whose rules keep the names.
+#
+# A module that refines another is that module with its own rules in place of those of the same name (RFC 4568
+# section 9.2 refines the generic crypto grammar of section 9.1 for SRTP). A seventh column names a production the
+# RFC leaves unnamed.
+#
+# module	rfc	section	first	last	uses	name
+rfc5234	5234	B.1	720	778	-
+rfc3986	3986	Appendix A	2697	2788	rfc5234
+rfc8866	8866	9	2330	2596	rfc5234,rfc3986
+rfc8866	8866	6.1	1193	1194	rfc5234,rfc3986
+rfc8866	8866	6.2	1218	1219	rfc5234,rfc3986
+rfc8866	8866	6.3	1246	1247	rfc5234,rfc3986
+rfc8866	8866	6.4	1268	1268	rfc5234,rfc3986
+rfc8866	8866	6.5	1293	1293	rfc5234,rfc3986
+rfc8866	8866	6.6	1321	1327	rfc5234,rfc3986
+rfc8866	8866	6.8	1511	1515	rfc5234,rfc3986
+rfc8866	8866	6.9	1538	1546	rfc5234,rfc3986
+rfc8866	8866	6.13	1720	1720	rfc5234,rfc3986
+rfc8866	8866	6.14	1743	1743	rfc5234,rfc3986
+rfc8866	8866	6.15	1780	1784	rfc5234,rfc3986
+rfc2327	2327	Appendix A	1921	1921	-
+rfc8839	8839	5.1	821	843	rfc8866,rfc5234
+rfc8839	8839	5.2	936	938	rfc8866,rfc5234
+rfc8839	8839	5.3	958	959	rfc8866,rfc5234
+rfc8839	8839	5.4	975	978	rfc8866,rfc5234
+rfc8839	8839	5.5	1021	1022	rfc8866,rfc5234
+rfc8839	8839	5.6	1046	1048	rfc8866,rfc5234
+rfc8840	8840	9	1259	1259	rfc8866,rfc5234
+rfc6544	6544	4.5	577	590	rfc8839,rfc8866,rfc5234
+rfc8285	8285	8	918	933	rfc8866,rfc3986,rfc5234
+rfc4585	4585	4.2	1351	1378	rfc8866,rfc5234
+rfc5104	5104	7.1	3055	3066	rfc4585,rfc8866,rfc5234
+rfc8830	8830	2	194	196	rfc8866,rfc5234
+rfc5576	5576	4.1	679	685	rfc8866,rfc5234
+rfc5576	5576	4.2	690	698	rfc8866,rfc5234
+rfc8851	8851	10	846	898	rfc8866,rfc5234
+rfc8853	8853	5.1	429	436	rfc8851,rfc5234
+rfc8841	8841	6.2	321	321	rfc5234
+rfc8841	8841	6.3	395	395	rfc5234
+rfc3605	3605	2.1	107	108	rfc8866,rfc2327,rfc5234
+rfc8122	8122	5	423	437	rfc8866,rfc5234
+rfc4145	4145	4	187	189	rfc5234
+rfc8842	8842	5	226	227	rfc5234
+rfc5888	5888	4	192	193	rfc8866,rfc5234
+rfc5888	5888	5	205	208	rfc8866,rfc5234
+rfc4568	4568	9.1	1763	1776	rfc5234	crypto-attribute
+rfc4568srtp	4568	9.2	1784	1849	refines:rfc4568,rfc5234
+rfc7064	7064	3.1	161	162	rfc3986,rfc5234
+rfc7065	7065	3.1	182	186	rfc3986,rfc5234

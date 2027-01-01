@@ -91,6 +91,7 @@ final class BrowserPage implements AutoCloseable {
             throw new AssertionError("script " + id + " failed in " + browser.name() + ": " + value + "\nscript: "
                     + script.strip());
         }
+        SdpCaptures.offer(this, value);
         return value;
     }
 

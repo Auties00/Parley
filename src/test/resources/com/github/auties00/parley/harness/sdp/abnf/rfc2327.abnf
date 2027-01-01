@@ -1,0 +1,6 @@
+;@module rfc2327
+;@source rfc2327.txt sha256 a063265b3e357e84b9b624da27846af3c6e7643483640e0e39c048218429d5ad
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 2327 section Appendix A, lines 1921-1921
+space =               %d32

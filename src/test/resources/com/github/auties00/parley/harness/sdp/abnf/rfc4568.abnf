@@ -1,0 +1,19 @@
+;@module rfc4568
+;@uses rfc5234
+;@source rfc4568.txt sha256 ffb3f69032ab10547086430929c6d6ea6ebb660c6bd8e6f6d53d7af6dbc3bddd
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 4568 section 9.1, lines 1763-1776; the RFC leaves the first production unnamed and this file names it crypto-attribute
+crypto-attribute = "a=crypto:" tag 1*WSP crypto-suite 1*WSP key-params
+                                        *(1*WSP session-param)
+
+tag              = 1*9DIGIT
+crypto-suite     = 1*(ALPHA / DIGIT / "_")
+
+key-params       = key-param *(";" key-param)
+key-param        = key-method ":" key-info
+key-method       = "inline" / key-method-ext
+key-method-ext   = 1*(ALPHA / DIGIT / "_")
+key-info         = 1*(%x21-3A / %x3C-7E) ; visible (printing) chars
+                                     ; except semi-colon
+session-param    = 1*(VCHAR)         ; visible (printing) characters

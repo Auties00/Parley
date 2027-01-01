@@ -1,0 +1,22 @@
+;@module rfc8122
+;@uses rfc8866
+;@uses rfc5234
+;@source rfc8122.txt sha256 ad0b13b65c0ff5d30637774cde870daf57629cf653845b5dd07ca1bfd7c9e06e
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 8122 section 5, lines 423-437
+attribute              =/ fingerprint-attribute
+
+fingerprint-attribute  =  "fingerprint" ":" hash-func SP fingerprint
+
+hash-func              =  "sha-1" / "sha-224" / "sha-256" /
+                          "sha-384" / "sha-512" /
+                          "md5" / "md2" / token
+                          ; Additional hash functions can only come
+                          ; from updates to RFC 3279
+
+fingerprint            =  2UHEX *(":" 2UHEX)
+                          ; Each byte in upper-case hex, separated
+                          ; by colons.
+
+UHEX                   =  DIGIT / %x41-46 ; A-F uppercase

@@ -1,0 +1,9 @@
+;@module rfc7064
+;@uses rfc3986
+;@uses rfc5234
+;@source rfc7064.txt sha256 f5a7aedad4a717ede4e90d568817f0e7682a7e6be2c9bd3788d31eae4a761412
+; Written by tools/sdp/extract-abnf.py from tools/sdp/abnf-sources.tsv; do not edit.
+
+; RFC 7064 section 3.1, lines 161-162
+stunURI       = scheme ":" host [ ":" port ]
+scheme        = "stun" / "stuns"
