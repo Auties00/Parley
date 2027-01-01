@@ -1,0 +1,14 @@
+# A clean path whose A-to-B link is down for 10 s after the agents connected: consent lasts 30 s after the last
+# response (RFC 7675 section 5.1), so neither agent fails, both are connected again soon after the link returns, and
+# the datagrams sent after it arrive.
+trace ice-pair
+seed 0x00000000001ce011
+delivery SCHEDULED
+forward none
+backward none
+step send-a 99 200
+step outage-a 0 10000
+step outage-a 0 1000
+step send-a 50 200
+step send-b 60 200
+step wait 0 1000

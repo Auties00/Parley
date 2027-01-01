@@ -54,7 +54,10 @@ DRIVER = 'com.code_intelligence.jazzer.Jazzer'
 # instruments too, and the test accounting would count the fuzz runs as tests of the build
 JVM_FLAGS = ['-XX:+EnableDynamicAgentLoading', '--add-modules', 'jdk.incubator.vector', '-XX:+UseSerialGC',
              '-Dsun.net.useExclusiveBind=false', '-Djunit.jupiter.extensions.autodetection.enabled=false',
-             '-Dparley.lockorder=false', '-Dparley.watchdog.stranded=false', '-Dparley.test.accounting=off']
+             '-Dparley.lockorder=false', '-Dparley.watchdog.stranded=false', '-Dparley.test.accounting=off',
+             # the structured targets seed Parley's randomness by rewriting its random call sites from an agent the
+             # trace harness attaches to its own JVM (harness/trace/TraceRandomAgent)
+             '-Djdk.attach.allowAttachSelf=true']
 # Parley's classes, the targets with them; not the harness that judges them, nor the suite's own checkers. Jazzer
 # splits a list option at the platform's path separator
 INSTRUMENT = ['--instrumentation_includes=com.github.auties00.parley.**',

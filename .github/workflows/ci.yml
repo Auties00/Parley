@@ -74,13 +74,28 @@ jobs:
       - name: Fetch the literal sources
         run: bash .github/scripts/fetch-literal-sources.sh "$RUNNER_TEMP/literal-sources"
 
+      # The Linux row of tools/testdata/oracles.tsv builds tshark from its release tarball, which takes minutes; the
+      # build is kept per system and architecture until the pinned rows change
+      - name: Cache the pinned tshark build
+        if: startsWith(matrix.os, 'ubuntu')
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/parley-oracles
+          key: oracle-tshark-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/testdata/oracles.tsv', '.github/scripts/install-oracle.sh') }}
+
+      # The wire tap's dissector, at the version tools/testdata/oracles.tsv pins for the runner's system (4.2.5
+      # everywhere, as on the developer machines), its download checked against the pinned SHA-256; every job then
+      # requires it, so a missing or other tshark fails the wire tests instead of skipping them
+      - name: Install the pinned tshark
+        run: bash .github/scripts/install-oracle.sh tshark
+
       # The tests of real-time pacing skip themselves on a host whose short sleeps overshoot (the macOS runners); on
       # the other runners parley.test.realtime.required makes an overshooting host fail them instead
       # On Ubuntu the coverage profile also measures the suite with JaCoCo and fails below the pom's floors.
       # A failed test does not stop Maven (maven.test.failure.ignore), so every surefire execution runs and the coverage
       # floors are checked; the accounting step below fails the job on any failed test
       - name: Test
-        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dmaven.test.failure.ignore=true -Dparley.forkTimeoutSeconds=4200 -Dparley.fuzz.strict=true -Dparley.harness.strict=true ${{ matrix.os != 'macos-latest' && '-Dparley.test.realtime.required=true' || '' }} "-Dparley.harness.sources=$RUNNER_TEMP/literal-sources" 2>&1 | tee maven-test.log
+        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dmaven.test.failure.ignore=true -Dparley.forkTimeoutSeconds=4200 -Dparley.fuzz.strict=true -Dparley.harness.strict=true -Dparley.wire.required=true ${{ matrix.os != 'macos-latest' && '-Dparley.test.realtime.required=true' || '' }} "-Dparley.harness.sources=$RUNNER_TEMP/literal-sources" 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -181,9 +196,19 @@ jobs:
       - name: Fetch the literal sources
         run: bash .github/scripts/fetch-literal-sources.sh "$RUNNER_TEMP/literal-sources"
 
+      - name: Cache the pinned tshark build
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/parley-oracles
+          key: oracle-tshark-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/testdata/oracles.tsv', '.github/scripts/install-oracle.sh') }}
+
+      # The suite runs the wire tests here too, so they require their pinned dissector as in the test job
+      - name: Install the pinned tshark
+        run: bash .github/scripts/install-oracle.sh tshark
+
       # A failed test does not stop Maven, so every surefire execution runs; the accounting step fails the job
       - name: Test on the scalar kernels
-        run: mvn -B -ntp test -Dparley.vector=false -Dmaven.test.failure.ignore=true -Dparley.forkTimeoutSeconds=3300 -Dparley.fuzz.strict=true -Dparley.harness.strict=true -Dparley.test.realtime.required=true "-Dparley.harness.sources=$RUNNER_TEMP/literal-sources" 2>&1 | tee maven-test.log
+        run: mvn -B -ntp test -Dparley.vector=false -Dmaven.test.failure.ignore=true -Dparley.forkTimeoutSeconds=3300 -Dparley.fuzz.strict=true -Dparley.harness.strict=true -Dparley.wire.required=true -Dparley.test.realtime.required=true "-Dparley.harness.sources=$RUNNER_TEMP/literal-sources" 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
