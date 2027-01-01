@@ -36,9 +36,10 @@ public interface TraceSubject {
     List<String> operations();
 
     /// {@return the operations that leave the path alone, which the calm scenarios of a campaign draw their steps
-    /// from: no outage, block or anything else that takes a datagram's way away; every operation by default}
+    /// from: no outage, block or anything else that takes a datagram's way away; none by default, and a subject that
+    /// names none has no calm share in its campaign ([TraceCampaign]): every one of its scenarios may be impaired}
     default List<String> calmOperations() {
-        return operations();
+        return List.of();
     }
 
     /// Builds the components of one run on a trace.

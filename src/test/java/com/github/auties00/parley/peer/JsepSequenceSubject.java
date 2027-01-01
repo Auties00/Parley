@@ -1,6 +1,5 @@
 package com.github.auties00.parley.peer;
 
-import com.github.auties00.parley.harness.trace.Impairment;
 import com.github.auties00.parley.harness.trace.Scenario;
 import com.github.auties00.parley.harness.trace.TraceContext;
 import com.github.auties00.parley.harness.trace.TraceSubject;
@@ -192,10 +191,13 @@ public final class JsepSequenceSubject implements TraceSubject {
     /// data channel and directions the answerer narrows, each followed by an exchange; an offer of a transceiver or a
     /// data channel that is rejected, or rolled back before it is delivered; a refused rollback. Added media is video
     /// three times in four, so that the known reordering of audio RED in answers (NEW-jsep-1) fails fewer scenarios.
-    /// A calm scenario makes the same draws and keeps the same steps, every operation being calm, with neither
-    /// direction impaired; the negotiation sends nothing over the trace's network.
+    /// The subject names no calm operation (the negotiation sends nothing over the trace's network), so a campaign
+    /// never asks it for a calm scenario.
     @Override
     public Scenario randomScenario(java.util.Random random, int maxSteps, boolean calm) {
+        if (calm) {
+            throw new IllegalArgumentException(name() + " has no calm operation");
+        }
         var base = Scenario.random(random, this, maxSteps);
         var limit = Math.min(Scenario.MAX_STEPS, maxSteps);
         var target = Math.max(1, limit / 2 + random.nextInt(limit - limit / 2 + 1));
@@ -216,8 +218,7 @@ public final class JsepSequenceSubject implements TraceSubject {
         if (steps.isEmpty()) {
             steps.addAll(base.steps().subList(0, 1));
         }
-        return new Scenario(base.seed(), base.delivery(), calm ? Impairment.NONE : base.forward(),
-                calm ? Impairment.NONE : base.backward(), steps);
+        return new Scenario(base.seed(), base.delivery(), base.forward(), base.backward(), steps);
     }
 
     /// {@return one of the sequences of [#randomScenario], on a side the source picks}

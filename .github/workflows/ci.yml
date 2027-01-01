@@ -347,6 +347,59 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # The relayed ICE calls of eleven minutes on the production TURN timers (IceTurnLongTraceTest), the only test that
+  # judges the refresh and expiry of TURN permissions, channels and allocations: the TURN refresher waits on real
+  # time, so each call takes eleven real minutes and the other jobs skip the class. parley.trace.realtime turns the
+  # skip off here, and the skips job fails the class when this job did not run it
+  turn-long:
+    name: long relayed ICE calls
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+          cache: maven
+
+      - name: Install the pinned dependencies
+        run: bash .github/scripts/install-dependencies.sh
+
+      - name: Run the long relayed calls
+        run: mvn -B -ntp test -Dtest=IceTurnLongTraceTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.trace.realtime=true -Dparley.trace.budgetSeconds=900 -Djunit.jupiter.execution.timeout.testable.method.default=20m -Dparley.forkTimeoutSeconds=3300 2>&1 | tee maven-test.log
+
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "turn-long" --log maven-test.log --out "target/test-outcomes/turn-long.tsv"
+
+      - name: Upload the test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-turn-long
+          path: |
+            target/surefire-reports/
+            target/test-accounting/
+            target/trace/
+            target/harness/
+            maven-test.log
+          retention-days: 14
+
+      - name: Upload the test outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-turn-long
+          path: target/test-outcomes/
+          if-no-files-found: ignore
+          retention-days: 14
+
   # The browser interop scenarios (it/BrowserInterop: calls in both offer directions and both DTLS versions, H.264,
   # VP9 and AV1, simulcast both ways, TURN, ICE-TCP, ICE and DTLS restarts, data channel modes, DTMF) against
   # headless Chrome for Testing; the tests are tagged chrome and skip themselves when no Chrome is configured, so
@@ -772,7 +825,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: always()
-    needs: [test, scalar, hang, chrome, firefox, safari, codecs, contention]
+    needs: [test, scalar, hang, turn-long, chrome, firefox, safari, codecs, contention]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -790,8 +843,8 @@ jobs:
         run: |
           shopt -s nullglob
           python3 .github/scripts/test-accounting.py cover --approved .github/test-accounting/approved-skips.tsv \
-            --jobs test-ubuntu-latest,test-ubuntu-24.04-arm,test-windows-latest,test-macos-latest,scalar-ubuntu-latest,scalar-ubuntu-24.04-arm,hang-ubuntu-latest,hang-windows-latest,hang-macos-latest,chrome-ubuntu-latest,chrome-windows-latest,firefox,safari,codecs \
-            outcomes/test-*.tsv outcomes/scalar-*.tsv outcomes/hang-*.tsv outcomes/chrome-*.tsv outcomes/firefox*.tsv outcomes/safari*.tsv outcomes/codecs*.tsv
+            --jobs test-ubuntu-latest,test-ubuntu-24.04-arm,test-windows-latest,test-macos-latest,scalar-ubuntu-latest,scalar-ubuntu-24.04-arm,hang-ubuntu-latest,hang-windows-latest,hang-macos-latest,turn-long,chrome-ubuntu-latest,chrome-windows-latest,firefox,safari,codecs \
+            outcomes/test-*.tsv outcomes/scalar-*.tsv outcomes/hang-*.tsv outcomes/turn-long*.tsv outcomes/chrome-*.tsv outcomes/firefox*.tsv outcomes/safari*.tsv outcomes/codecs*.tsv
 
       # Runs whatever the check above found, so a failure there never hides this one
       - name: Fail the tests no contention round ran

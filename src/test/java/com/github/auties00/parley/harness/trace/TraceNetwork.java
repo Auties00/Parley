@@ -85,7 +85,8 @@ public final class TraceNetwork {
 
     /// Hands `delivery` every copy of a datagram the links deliver, on the thread that delivers it and just before the
     /// receiving endpoint gets it: once per copy, so a duplicated datagram is handed over twice and a lost one never,
-    /// which is the network's own record of what each receiver was given.
+    /// which is the network's own record of what each receiver was given. A NAT or an endpoint may still refuse what
+    /// is delivered.
     ///
     /// @param delivery the observer; it must not block, and it runs on whatever thread the delivery mode names,
     ///                 possibly one inside a Parley layer's send

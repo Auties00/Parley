@@ -2,10 +2,13 @@ package com.github.auties00.parley.harness.trace;
 
 import java.time.Duration;
 
-/// Cuts a failing scenario down to what it takes to fail the same check.
+/// Cuts a failing scenario down to what it takes to fail in the same way.
 ///
 /// The shrinker tries the candidates of [Scenario#simpler()], plainest first, and moves to the first that still
-/// fails with the same [TraceFailure#check()], until none does or its time is over. Every candidate is lighter by
+/// fails with the same [TraceFailure#broken()] rules, until none does or its time is over. The whole set is kept, not
+/// only the first rule: a known failure that fires early in many scenarios would otherwise decide what is kept, and
+/// a second failure later in the trace, perhaps a new one, would be shrunk away and hidden behind the known one. So
+/// the shrunk failure breaks exactly the rules the original broke, whatever the time the shrink had. Every candidate is lighter by
 /// [Scenario#weight()], so it always ends. A failure that does not come back when its scenario runs again (a run on
 /// threads whose interleaving decided it) is returned as it is. A watchdog failure
 /// ([TraceRunner#isWatchdog(TraceFailure)]) is returned as it is without a run: each run of a hang waits out the whole
@@ -20,11 +23,11 @@ public final class TraceShrinker {
 
     /// The end of a shrink.
     ///
-    /// @param scenario  the plainest scenario found that fails the same check
+    /// @param scenario  the plainest scenario found that breaks the same rules
     /// @param failure   how it fails
     /// @param runs      how many candidates ran
     /// @param complete  whether no plainer candidate is left, rather than the time being over
-    /// @param reproduced whether the original scenario failed the same check again when it ran again
+    /// @param reproduced whether the original scenario broke the same rules again when it ran again
     public record Shrunk(Scenario scenario, TraceFailure failure, int runs, boolean complete, boolean reproduced) {
     }
 
@@ -44,7 +47,7 @@ public final class TraceShrinker {
         }
         var end = System.nanoTime() + time.toNanos();
         var again = TraceRunner.run(subject, scenario, budget).failure();
-        if (again.isEmpty() || !again.get().check().equals(failure.check())) {
+        if (again.isEmpty() || !same(again.get(), failure)) {
             return new Shrunk(scenario, failure, 1, false, false);
         }
         var plainest = scenario;
@@ -58,7 +61,7 @@ public final class TraceShrinker {
                 }
                 runs++;
                 var result = TraceRunner.run(subject, candidate, budget).failure();
-                if (result.isPresent() && result.get().check().equals(failure.check())) {
+                if (result.isPresent() && same(result.get(), failure)) {
                     plainest = candidate;
                     found = result.get();
                     moved = true;
@@ -67,5 +70,10 @@ public final class TraceShrinker {
             }
         }
         return new Shrunk(plainest, found, runs, true, true);
+    }
+
+    /// {@return whether two failures are the same failure: they break the same rules}
+    static boolean same(TraceFailure first, TraceFailure second) {
+        return first.broken().equals(second.broken());
     }
 }

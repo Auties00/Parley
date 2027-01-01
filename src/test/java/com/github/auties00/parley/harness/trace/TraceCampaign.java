@@ -15,7 +15,8 @@ import java.util.stream.Stream;
 /// its own seed mixed with the campaign seed `parley.fuzz.seed` ([FuzzInputs]), so a build replays the same scenarios
 /// and a campaign explores new ones, and the count multiplied by `parley.fuzz.scale`.
 ///
-/// Every [#CALM_EVERY]th scenario, the first included, is calm ([Scenario#random(java.util.Random, TraceSubject, int,
+/// For a subject that names calm operations ([TraceSubject#calmOperations()]), every [#CALM_EVERY]th scenario, the
+/// first included, is calm ([Scenario#random(java.util.Random, TraceSubject, int,
 /// boolean)]): a fixed share of the campaign where nothing is lost, repeated or cut, whatever the draws.
 ///
 /// Each scenario is a test of the check `trace-<subject>`, counted by a [CaseLedger] that fails when the cases do not
@@ -58,7 +59,7 @@ public final class TraceCampaign {
         var total = FuzzInputs.iterations(count);
         for (var index = 0; index < total; index++) {
             var seed = baseSeed + index;
-            var calm = index % CALM_EVERY == 0;
+            var calm = index % CALM_EVERY == 0 && !subject.calmOperations().isEmpty();
             tests.add(ledger.test("seed-" + seed, () -> {
                 var scenario = subject.randomScenario(FuzzInputs.random(seed), maxSteps, calm);
                 check(subject, shrinking, scenario, "scenario " + seed + " of campaign "
