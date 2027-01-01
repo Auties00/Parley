@@ -72,6 +72,38 @@ final class ManualReceivePath implements FeedbackSink {
         return List.copyOf(frames);
     }
 
+    /// One packet as it reaches the receiver.
+    ///
+    /// @param packet       the packet
+    /// @param arrivalNanos when it arrives, in nanoseconds after the first packet was sent
+    record Arrival(RtpPacket packet, long arrivalNanos) {
+    }
+
+    /// Runs packets through the assembler at their arrival times, then lets the clock run until every wait expired,
+    /// and returns the frames it released.
+    ///
+    /// @param arrivals the packets, sorted by arrival time
+    /// @return every frame released, in release order
+    List<EncodedFrame> receiveAt(List<Arrival> arrivals) {
+        var start = now.get();
+        for (var arrival : arrivals) {
+            var at = start + arrival.arrivalNanos();
+            if (at < now.get()) {
+                throw new IllegalArgumentException("arrivals out of order");
+            }
+            now.set(at);
+            drain();
+            assembler.insert(arrival.packet(), now.get());
+            drain();
+        }
+        for (var step = 0; step < 100; step++) {
+            now.addAndGet(FRAME_INTERVAL_NANOS);
+            drain();
+        }
+        assembler.close();
+        return List.copyOf(frames);
+    }
+
     /// Moves every frame the assembler releases now into `frames`.
     private void drain() {
         while (true) {

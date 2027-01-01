@@ -17,7 +17,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /// Checks the CI workflows for what the README promises about them: the gating interop jobs run the browser
-/// versions the README names, Chrome on Windows too; the test suite runs on Linux aarch64, both kernel paths; a
+/// versions the README names, Chrome on Windows too; the codec interop tests gate a change against the FFmpeg and
+/// OpenH264 releases the pin file names, built from checked archives; the test suite runs on Linux aarch64, both
+/// kernel paths; a
 /// scheduled workflow runs the fuzz tests on a new seed and the interop scenarios against the current browsers; and
 /// every random source a test seeds draws from the seed and scale that campaign sets, unless a comment says why its
 /// seed is fixed.
@@ -73,6 +75,37 @@ class WorkflowConfigTest {
         assertTrue(section.contains("[nightly workflow][nightly]"), "the CI section names the nightly workflow");
         assertTrue(readme.contains("\n[nightly]: https://github.com/Auties00/Parley/actions/workflows/nightly.yml\n"),
                 "the nightly workflow link");
+    }
+
+    @Test
+    @DisplayName("gate on the codec interop tests against the pinned FFmpeg and OpenH264 releases")
+    void codecInterop() throws IOException {
+        var codecs = job(read("ci.yml"), "codecs");
+        assertFalse(codecs.contains("continue-on-error"), "a codec interop failure fails the change");
+        var runner = Pattern.compile("\n    runs-on: (\\S+)\n").matcher(codecs);
+        assertTrue(runner.find(), "a runner");
+        assertFalse(runner.group(1).contains("latest") || runner.group(1).contains("${{"),
+                "a fixed runner image, whose libraries FFmpeg links to: " + runner.group(1));
+        assertTrue(codecs.contains("-Pinterop") && codecs.contains("-Dparley.interop.required=true"),
+                "the interop profile, with a missing program failing instead of skipping");
+        assertTrue(codecs.contains("bash .github/scripts/install-interop-tools.sh "),
+                "the programs built from the pins");
+        assertTrue(codecs.contains("bash .github/scripts/install-interop-tools.test.sh"), "the installer tested");
+        assertTrue(codecs.contains("test-accounting.py check --job \"codecs\""), "the tests accounted for");
+        assertFalse(codecs.contains("/releases/download/latest/") || codecs.contains("master-latest"),
+                "no build that moves with upstream");
+        var installer = Files.readString(Path.of(".github", "scripts", "install-interop-tools.sh"));
+        assertTrue(installer.contains("sha256sum -c"), "every archive checked against its pin");
+        var readme = Files.readString(Path.of("README.md")).replace("\r\n", "\n");
+        for (var tool : List.of("ffmpeg", "openh264")) {
+            var row = Files.readAllLines(ExternalTool.PINS).stream().filter(line -> line.startsWith(tool + "\t"))
+                    .findFirst().orElseThrow(() -> new AssertionError("no pin of " + tool)).split("\t");
+            assertEquals(4, row.length, tool + ": release, archive and SHA-256");
+            assertTrue(row[2].startsWith("https://") && row[2].contains(row[1]), tool + "'s archive names its release");
+            assertTrue(row[3].matches("[0-9a-f]{64}"), tool + "'s SHA-256");
+            var name = tool.equals("ffmpeg") ? "FFmpeg " : "OpenH264 ";
+            assertTrue(readme.contains(name + row[1]), "the README names " + name + row[1]);
+        }
     }
 
     @Test

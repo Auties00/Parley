@@ -180,6 +180,29 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(1, len(errors(output)), output)
         self.assertIn("rerunError", errors(output)[0])
 
+    def test_rerun_inside_a_test_fails_and_is_named(self):
+        build = self.build()
+        with open(os.path.join(build.accounting, "reruns-42.reruns"), "w", encoding="utf-8", newline="\n") as file:
+            file.write("com.example.CodecTest\tparleyToFfmpeg\t[3] VP8 libvpx\tRTP: missed 2 packets\n")
+        code, output = build.check()
+        self.assertNotEqual(0, code)
+        self.assertEqual(["rerun inside the test com.example.CodecTest.parleyToFfmpeg [3] VP8 libvpx: RTP: missed 2 "
+                          "packets"], errors(output))
+        self.assertIn("reruns inside tests (1):\n  com.example.CodecTest.parleyToFfmpeg [3] VP8 libvpx: RTP: missed 2 "
+                      "packets", output)
+        # the clean run itself records none
+        self.assertIn("rejected 0", output)
+
+    def test_malformed_rerun_row_is_rejected(self):
+        build = self.build()
+        with open(os.path.join(build.accounting, "reruns-42.reruns"), "w", encoding="utf-8", newline="\n") as file:
+            file.write("com.example.CodecTest\tparleyToFfmpeg\n")
+        code, output = build.check()
+        self.assertNotEqual(0, code)
+        self.assertEqual(1, len(errors(output)), output)
+        self.assertIn("malformed rerun row", errors(output)[0])
+        self.assertIn("rejected 1", output)
+
     def test_session_that_never_ended_fails(self):
         build = self.build()
         with open(os.path.join(build.accounting, "session-1-2-3.started"), "w", encoding="utf-8") as file:

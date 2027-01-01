@@ -1,8 +1,9 @@
 # Pushes and pull requests: the test suite on each system, x64 and Linux aarch64 (unit tests, RFC vectors, the fuzz
 # tests on their fixed seeds, and the loopback end-to-end tests of two peer connections over ICE, TURN, DTLS, SRTP and
 # SCTP), once more on the scalar byte kernels on each Linux architecture, the browser interop scenarios against the
-# headless Chrome for Testing and Firefox versions the suite is validated with (Chrome on Linux and Windows) and,
-# without gating the change, Safari and the codec interop tests against FFmpeg and OpenH264, the JMH smoke benchmarks, then a release dry run that builds the sources and
+# headless Chrome for Testing and Firefox versions the suite is validated with (Chrome on Linux and Windows), the codec
+# interop tests against the FFmpeg and OpenH264 releases .github/interop-tools.tsv pins and, without gating the change,
+# Safari, the JMH smoke benchmarks, then a release dry run that builds the sources and
 # javadoc jars, so a comment doclint rejects fails the change. No test is run again after a failure (pom.xml), so a
 # flaky test fails the change; every job that runs tests accounts for them (.github/scripts/test-accounting.py: what
 # was planned, run, skipped and blocked, the reports against the accounting and the Maven log, every skip by name),
@@ -678,16 +679,18 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # The codec interop tests (tagged interop, run by the interop profile): the VP8, VP9, AV1 and H.264 payload formats
-  # against FFmpeg's RTP muxer, demuxer and decoders, and H.264 through Parley's packetizer against OpenH264's h264dec.
-  # FFmpeg is a static build of its current development branch, the only build that keeps a fixed name, since the
-  # distribution's FFmpeg predates the AV1 payload format; OpenH264 publishes no decoder binary, so h264dec is built from
-  # the pinned release. Not gating: the FFmpeg build moves with upstream
+  # The codec interop tests (tagged interop, run by the interop profile): the VP8, VP9, AV1 and H.264 (packetization
+  # modes 0 and 1) payload formats against FFmpeg's RTP muxer, demuxer and decoders, FFmpeg's stream through loss,
+  # reordering and duplication into Parley's receive path, and VP8 and H.264 through Parley's packetizer against
+  # independent depacketizers and decoders (libvpx, OpenH264's h264dec). FFmpeg and OpenH264 are built from the source
+  # archives of the releases .github/interop-tools.tsv pins, checked against their SHA-256, on a fixed runner image
+  # whose libraries FFmpeg links to; the build is cached by the pins, the installer and the image. Gating: the tests run
+  # with parley.interop.required, so a missing program, encoder or decoder, or an FFmpeg of another release, fails
+  # the job instead of skipping
   codecs:
     name: codec interop
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
         with:
@@ -704,23 +707,37 @@ jobs:
       - name: Install the pinned dependencies
         run: bash .github/scripts/install-dependencies.sh
 
-      - name: Install FFmpeg
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/ffmpeg.tar.xz" https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
-          mkdir -p "$RUNNER_TEMP/ffmpeg"
-          tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ffmpeg" --strip-components 1
-          "$RUNNER_TEMP/ffmpeg/bin/ffmpeg" -hide_banner -version | head -1
-          echo "PARLEY_TEST_FFMPEG=$RUNNER_TEMP/ffmpeg/bin/ffmpeg" >> "$GITHUB_ENV"
+      # The installer against local archives: an archive whose checksum differs from its pin must stop it before
+      # anything is unpacked
+      - name: Test the interop tools installer
+        run: bash .github/scripts/install-interop-tools.test.sh
 
-      - name: Build OpenH264's decoder
+      # The encoder and decoder libraries FFmpeg links to, from the image's Ubuntu 24.04 archive; their versions go to
+      # the log, since a cached FFmpeg is rebuilt only when the pins, the installer or the image change
+      - name: Install the codec libraries
         run: |
-          sudo apt-get install -y --no-install-recommends nasm
-          curl -fsSL https://github.com/cisco/openh264/archive/refs/tags/v2.6.0.tar.gz | tar -xz -C "$RUNNER_TEMP"
-          make -C "$RUNNER_TEMP/openh264-2.6.0" -j"$(nproc)" h264dec
-          echo "PARLEY_TEST_H264DEC=$RUNNER_TEMP/openh264-2.6.0/h264dec" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm pkg-config libx264-dev libvpx-dev libaom-dev \
+            libdav1d-dev libsvtav1enc-dev libopus-dev
+          dpkg-query -W -f '${Package} ${Version}\n' nasm libx264-dev libvpx-dev libaom-dev libdav1d-dev \
+            libsvtav1enc-dev libopus-dev
+
+      # The runner image names its version only in its environment, which the expressions of a step cannot read
+      - name: Name the runner image
+        id: image
+        run: echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the interop tools
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/interop-tools
+          key: interop-tools-${{ steps.image.outputs.image }}-${{ hashFiles('.github/interop-tools.tsv', '.github/scripts/install-interop-tools.sh') }}
+
+      - name: Build FFmpeg and OpenH264's decoder at the pinned releases
+        run: bash .github/scripts/install-interop-tools.sh "$RUNNER_TEMP/interop-tools"
 
       - name: Test against FFmpeg and OpenH264
-        run: mvn -B -ntp test -Pinterop -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1500 2>&1 | tee maven-test.log
+        run: mvn -B -ntp test -Pinterop -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=3000 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary

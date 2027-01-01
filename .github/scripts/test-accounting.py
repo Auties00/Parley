@@ -17,7 +17,9 @@ check reads three records of one build and fails unless they agree:
   test case must match one accounting row of the same class, name and fate and every accounting row one test case,
   except the tests surefire leaves out (those under a container that aborted, which it reports as nothing at all, and
   those a failed container blocked, which it reports as one test case with an empty name). Any flakyFailure,
-  flakyError, rerunFailure or rerunError fails: a test that failed and then passed is a failure.
+  flakyError, rerunFailure or rerunError fails: a test that failed and then passed is a failure. So does every row of
+  the .reruns files beside the accounting (test/.../accounting/InTestReruns: class, method, display name, reason), the
+  work a test repeated inside its own body, which surefire never sees; each is listed by name.
 - the Maven log, when given: the totals of every surefire execution's summary must equal the reports', and a forked
   JVM that crashed or timed out fails. --executions names the surefire executions the build plans (default-test, heap,
   ...): each must have started and written its summary, since the tests of an execution Maven never reached (it stops
@@ -173,6 +175,26 @@ def read_reports(directory, problems):
     return cases, totals
 
 
+def read_reruns(directory, problems):
+    """Returns the rows (class, method, display name, reason) of every .reruns file under directory and the number of
+    rows it rejected."""
+    reruns = []
+    rejected = 0
+    for path in sorted(glob.glob(os.path.join(directory, "*.reruns"))):
+        with open(path, encoding="utf-8") as file:
+            for number, line in enumerate(file, 1):
+                line = line.rstrip("\n")
+                if not line:
+                    continue
+                fields = line.split("\t")
+                if len(fields) != 4 or not all(fields):
+                    problems.add("%s:%d: malformed rerun row: %s" % (os.path.basename(path), number, line[:200]))
+                    rejected += 1
+                    continue
+                reruns.append(tuple(fields))
+    return reruns, rejected
+
+
 def fate_of(row):
     """Returns the fate surefire reports for an accounting row, or None when surefire reports none of its own."""
     if row.outcome in (PASSED, FAILED):
@@ -277,6 +299,10 @@ def escape(text):
 def check(arguments):
     problems = Problems()
     rows, rejected = read_accounting(arguments.accounting, problems)
+    reruns, rejected_reruns = read_reruns(arguments.accounting, problems)
+    rejected += rejected_reruns
+    for cls, method, display, reason in reruns:
+        problems.add("rerun inside the test %s.%s %s: %s" % (cls, method, display, reason))
     tests = [row for row in rows if row.kind != "container"]
     counts = collections.Counter(row.outcome for row in tests)
     planned = len(tests)
@@ -312,6 +338,9 @@ def check(arguments):
     print("skipped tests (%d):" % len(skips))
     for row in skips:
         print("  %s %s.%s: %s" % (row.outcome, row.cls, row.name, row.reason))
+    print("reruns inside tests (%d):" % len(reruns))
+    for cls, method, display, reason in reruns:
+        print("  %s.%s %s: %s" % (cls, method, display, reason))
     for problem in problems.items:
         print("::error::%s" % problem if os.environ.get("GITHUB_ACTIONS") else "error: " + problem)
     target = summary_file()
@@ -330,6 +359,11 @@ def check(arguments):
                                                          "disabled" if row.outcome == SKIPPED else "assumption",
                                                          escape(row.reason)))
             file.write("\n</details>\n\n")
+            if reruns:
+                file.write("**%d rerun(s) inside tests:**\n\n" % len(reruns))
+                for cls, method, display, reason in reruns:
+                    file.write("- %s.%s %s: %s\n" % (escape(cls), escape(method), escape(display), escape(reason)))
+                file.write("\n")
     if arguments.out:
         os.makedirs(os.path.dirname(os.path.abspath(arguments.out)), exist_ok=True)
         with open(arguments.out, "w", encoding="utf-8", newline="\n") as file:
