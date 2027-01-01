@@ -359,6 +359,13 @@ def fuzz(target, seconds, memory, keep_going=1):
             'replay': (fuzzing or ended) - replaying if replaying else 0.0, 'fuzzing': fuzzed, **measure(text)}
 
 
+def keeps_pruned(code, before, seeds, after):
+    """Returns whether the pruning of a corpus of `before` inputs, which libFuzzer merged with the `seeds` inputs of the
+    target's resource directory that Jazzer adds to every run, the merge included, may replace the corpus with its
+    `after` inputs: the merge succeeded, kept something, no more than it read, and at least two fifths of the corpus."""
+    return code == 0 and 0 < after <= before + seeds and after * 5 >= before * 2
+
+
 def prune(target, memory):
     """Leaves in the corpus of a target only the inputs that add coverage, and returns the seconds it took."""
     corpus, kept, marker = target.work / 'corpus', target.work / 'corpus.pruned', target.work / 'pruned'
@@ -381,13 +388,15 @@ def prune(target, memory):
             code = 'timeout'
         RUNNING.discard(process)
     after = sum(1 for _ in kept.iterdir())
-    if code == 0 and 0 < after <= before and after * 5 >= before * 2:
+    seeds = sum(1 for path in target.inputs.iterdir() if path.is_file()) if target.inputs.is_dir() else 0
+    if keeps_pruned(code, before, seeds, after):
         shutil.rmtree(corpus)
         kept.rename(corpus)
-        marker.write_text(f'{before} inputs before, {after} after\n')
+        marker.write_text(f'{before} inputs and {seeds} seeds before, {after} after\n')
     else:
         print(('::warning title=Fuzzing::' if os.environ.get('GITHUB_ACTIONS') else '')
-              + f'{target.name}: the corpus was not pruned (exit {code}, {after} of {before} inputs)', flush=True)
+              + f'{target.name}: the corpus was not pruned (exit {code}, {after} of {before} inputs and {seeds}'
+                f' seeds)', flush=True)
         shutil.rmtree(kept, ignore_errors=True)
     return time.monotonic() - started
 

@@ -181,6 +181,16 @@ class FuzzToolTest(unittest.TestCase):
         import fuzz
         self.assertIn('no instrumented code', fuzz.status(self.result(cov=0, cov_start=0)))
 
+    def test_a_pruned_corpus_may_keep_the_seeds_the_merge_read(self):
+        import fuzz
+        # DcepFuzzTargets.message in run 53086578205: 40 inputs and 5 seeds merged into 42
+        self.assertTrue(fuzz.keeps_pruned(0, 40, 5, 42))
+        self.assertTrue(fuzz.keeps_pruned(0, 139, 16, 141))
+        self.assertFalse(fuzz.keeps_pruned(0, 40, 5, 46))
+        self.assertFalse(fuzz.keeps_pruned(0, 40, 5, 15))
+        self.assertFalse(fuzz.keeps_pruned(0, 40, 5, 0))
+        self.assertFalse(fuzz.keeps_pruned(1, 40, 5, 30))
+
     def test_a_target_below_its_usual_coverage_fails(self):
         import fuzz
         self.assertIn('usual is 400', fuzz.status(self.result(usual=400.0)))
