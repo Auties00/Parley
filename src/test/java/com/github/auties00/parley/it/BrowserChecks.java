@@ -1186,29 +1186,54 @@ final class BrowserChecks {
         throw new AssertionError(failure);
     }
 
-    /// {@return the RTP timestamps of the packets of `ssrc` Parley received that arrived, as the wire tap saw their
-    /// earliest copy arrive, only after Parley's playout had delivered a frame with a later RTP timestamp, so no
-    /// playout that delivers frames in order could still deliver them}
+    /// How far, in RTP time, [#passedTimestamps] looks for the deliveries that place a frame's playout instant, so a
+    /// playout that changes its delay moves the instants with it.
+    static final Duration SCHEDULE_WINDOW = Duration.ofSeconds(1);
+
+    /// {@return the RTP timestamps of the packets of `ssrc` Parley received whose earliest copy, as the wire tap saw
+    /// it arrive, came after the instant Parley's own playout schedule gave its frame, so no playout needed to wait
+    /// for it}
+    ///
+    /// The schedule is read from `deliveries`: a playout delivers each frame at a fixed offset from its RTP time, so
+    /// a frame's instant is its RTP time plus the smallest offset (delivery time less RTP time, RFC 3550 section
+    /// 6.4.1's transit on the playout side) of the deliveries within [#SCHEDULE_WINDOW] of it. The smallest offset
+    /// leaves out the time the recorder took to read a frame, which only delays it; a packet that arrived before
+    /// that instant was in hand when its frame was due. A packet with no delivery within the window is never late.
     ///
     /// @param deliveries each frame Parley's track delivered, in the order it delivered them: its RTP timestamp and
     ///                   the [System#nanoTime()] it was delivered at, the clock the wire tap reads
-    static Set<Long> passedTimestamps(List<WireTapStack.Packet> packets, long ssrc, List<long[]> deliveries) {
+    /// @param clockRate  the RTP clock rate of the stream
+    static Set<Long> passedTimestamps(List<WireTapStack.Packet> packets, long ssrc, List<long[]> deliveries,
+                                      int clockRate) {
+        var passed = new java.util.HashSet<Long>();
+        if (deliveries.isEmpty()) {
+            return passed;
+        }
+        // RTP times relative to the first delivered frame, unwrapped modulo 2^32 (RFC 3550 section 5.1)
+        var reference = deliveries.getFirst()[0];
+        var times = new long[deliveries.size()];
+        var offsets = new long[deliveries.size()];
+        for (var index = 0; index < deliveries.size(); index++) {
+            times[index] = (int) (deliveries.get(index)[0] - reference);
+            offsets[index] = deliveries.get(index)[1] - times[index] * 1_000_000_000L / clockRate;
+        }
         var arrivals = new java.util.LinkedHashMap<Long, Long>();
         for (var packet : packets) {
             if (packet.direction() == WireTapStack.Direction.RECEIVED && packet.ssrc() == ssrc) {
                 arrivals.merge(packet.timestamp(), packet.nanos(), Math::min);
             }
         }
-        var passed = new java.util.HashSet<Long>();
+        var window = SCHEDULE_WINDOW.toNanos() * clockRate / 1_000_000_000L;
         for (var arrival : arrivals.entrySet()) {
-            for (var delivery : deliveries) {
-                // RTP timestamps compare modulo 2^32
-                if ((int) (delivery[0] - arrival.getKey()) > 0) {
-                    if (delivery[1] < arrival.getValue()) {
-                        passed.add(arrival.getKey());
-                    }
-                    break;
+            long time = (int) (arrival.getKey() - reference);
+            var offset = Long.MAX_VALUE;
+            for (var index = 0; index < times.length; index++) {
+                if (Math.abs(times[index] - time) <= window) {
+                    offset = Math.min(offset, offsets[index]);
                 }
+            }
+            if (offset != Long.MAX_VALUE && arrival.getValue() > offset + time * 1_000_000_000L / clockRate) {
+                passed.add(arrival.getKey());
             }
         }
         return passed;
@@ -1243,12 +1268,12 @@ final class BrowserChecks {
     /// so its playout drops no audio that arrived in time.
     ///
     /// @param discarded the packets Parley's statistics count as discarded
-    /// @param late      the packets that arrived after the playout had moved past them, from [#passedTimestamps]
+    /// @param late      the packets that arrived after their frame's playout instant, from [#passedTimestamps]
     /// @param copies    the packets that arrived again, from [#duplicatePackets]
     static void assertDiscards(String what, long discarded, long late, long copies) throws InterruptedException {
-        judge("discards " + what, "arrivals on the wire against the playout's delivery order", () -> {
+        judge("discards " + what, "arrivals on the wire against the playout's schedule", () -> {
             assertTrue(discarded <= late + copies, what + ": Parley discarded " + discarded + " packets, and the "
-                    + "wire shows only " + late + " arriving after the playout delivered a later frame and " + copies
+                    + "wire shows only " + late + " arriving after their frame's playout instant and " + copies
                     + " arriving twice");
             return discarded + " discarded of " + late + " too late and " + copies + " copies on the wire";
         });
@@ -1427,26 +1452,43 @@ final class BrowserChecks {
     /// ChangeCipherSpec); and no RTP and no application data record crossed the wire.
     static void assertFingerprintRefused(BrowserPage page, WireTapStack tap) throws InterruptedException {
         judge("refused fingerprint", "RTCDtlsTransport.state; RFC 8122 5; the wire tap's alerts", () -> {
-            var states = page.poll("""
-                    const transports = new Set(ctx.pc.getSenders().concat(ctx.pc.getReceivers())
-                        .map(s => s.transport).filter(t => t));
-                    return 'dtls=' + [...transports].map(t => t.state).join(',') + '\\nconnection='
-                        + ctx.pc.connectionState + '\\nseen=' + (ctx.seen || []).join(',');
-                    """, reply -> states(reply).contains("connected") || states(reply, "dtls").contains("failed"),
-                    BrowserInterop.TIMEOUT, "a failed DTLS transport");
+            String states;
+            try {
+                states = page.poll("""
+                        const transports = new Set(ctx.pc.getSenders().concat(ctx.pc.getReceivers())
+                            .map(s => s.transport).filter(t => t));
+                        return 'dtls=' + [...transports].map(t => t.state).join(',') + '\\nconnection='
+                            + ctx.pc.connectionState + '\\nseen=' + (ctx.seen || []).join(',');
+                        """, reply -> states(reply).contains("connected") || states(reply, "dtls").contains("failed"),
+                        BrowserInterop.TIMEOUT, "a failed DTLS transport");
+            } catch (AssertionError stuck) {
+                throw new AssertionError(stuck.getMessage() + "; " + wire(tap), stuck);
+            }
             assertTrue(!states(states).contains("connected"), "the browser connected to Parley, whose description "
-                    + "of the browser named another fingerprint: " + states);
+                    + "of the browser named another fingerprint: " + states + "; " + wire(tap));
             var alerts = tap.alerts(WireTapStack.Direction.SENT);
             assertTrue(alerts.stream().anyMatch(alert -> alert[0] == 2 && CERTIFICATE_ALERTS.contains(alert[1])),
-                    "Parley sent no fatal bad_certificate or certificate_unknown alert in the clear; its alerts "
-                            + alerts.stream().map(java.util.Arrays::toString).toList() + "; the browser reports "
-                            + states);
+                    "Parley sent no fatal bad_certificate or certificate_unknown alert in the clear; the browser "
+                            + "reports " + states + "; " + wire(tap));
             var data = tap.records().stream().filter(record -> record.contentType() == 23).count();
             assertEquals(0, data, "application data records on the wire");
             assertEquals(List.of(), tap.packets(), "RTP packets on the wire");
             return "the browser reports " + states.replace('\n', ' ') + "; Parley's alerts "
                     + alerts.stream().map(java.util.Arrays::toString).toList();
         });
+    }
+
+    /// {@return the DTLS records on the wire, in order, each its direction, content type and epoch, with the alerts
+    /// each side sent in the clear, for a failure message}
+    private static String wire(WireTapStack tap) {
+        var records = tap.records().stream().map(record -> (record.direction() == WireTapStack.Direction.SENT
+                ? "Parley " : "browser ") + record.contentType() + "/" + record.epoch()).toList();
+        var shown = records.size() > 60 ? records.subList(0, 60) + " and " + (records.size() - 60) + " more"
+                : records.toString();
+        return "DTLS records (sender content type/epoch) " + shown + "; Parley's alerts "
+                + tap.alerts(WireTapStack.Direction.SENT).stream().map(java.util.Arrays::toString).toList()
+                + ", the browser's " + tap.alerts(WireTapStack.Direction.RECEIVED).stream()
+                .map(java.util.Arrays::toString).toList();
     }
 
     /// Checks on the wire that Parley sent each frame of the stream `ssrc` once: its packets, in the order they left,

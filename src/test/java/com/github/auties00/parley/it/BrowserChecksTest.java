@@ -621,47 +621,62 @@ class BrowserChecksTest {
             }
         }
 
+        /// {@return a packet of SSRC 9 Parley received at `millis`, with sequence number `index` and RTP timestamp
+        /// `index` 20 ms frames at 48 kHz}
+        private static WireTapStack.Packet audio(int index, long millis) {
+            return new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, millis * 1_000_000L, 9, 111, index,
+                    index * 960L, false, false, 60, 12);
+        }
+
         @Test
-        @DisplayName("take a packet as too late only when a later frame was delivered before its first copy arrived")
+        @DisplayName("take a packet as late only when its first copy arrived after the instant the playout gave it")
         void passed() {
             var packets = new ArrayList<WireTapStack.Packet>();
-            // 20 ms frames at 48 kHz, each delivered 5 ms after its packet arrived
+            // 20 ms frames arriving on time and delivered 40 ms later, the recorder reading two of them 15 ms late
             var deliveries = new ArrayList<long[]>();
             for (var index = 0; index < 10; index++) {
-                packets.add(new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, index * 20_000_000L, 9, 111,
-                        index, index * 960L, false, false, 60, 12));
-                deliveries.add(new long[]{index * 960L, index * 20_000_000L + 5_000_000L});
+                packets.add(audio(index, index * 20L));
+                deliveries.add(new long[]{index * 960L, (index * 20L + 40 + (index % 4 == 1 ? 15 : 0)) * 1_000_000L});
             }
-            assertEquals(Set.of(), BrowserChecks.passedTimestamps(packets, 9, deliveries));
-            // Packet 4 arrives after frame 5 was delivered and is skipped; packet 6 arrives 10 ms late, before
-            // frame 7 was delivered, and its frame is skipped all the same
-            packets.set(4, new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 110_000_000L, 9, 111, 4,
-                    4 * 960L, false, false, 60, 12));
-            packets.set(6, new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 130_000_000L, 9, 111, 6,
-                    6 * 960L, false, false, 60, 12));
+            assertEquals(Set.of(), BrowserChecks.passedTimestamps(packets, 9, deliveries, 48000));
+            // Packet 4 arrives 10 ms after its instant of 120 ms and is skipped; packet 6 arrives 10 ms before its
+            // instant of 160 ms and is skipped all the same
+            packets.set(4, audio(4, 130));
+            packets.set(6, audio(6, 150));
             deliveries.remove(6);
             deliveries.remove(4);
-            assertEquals(Set.of(4 * 960L), BrowserChecks.passedTimestamps(packets, 9, deliveries));
-            // A copy that came in time excuses nothing, and another SSRC has nothing passed
-            packets.add(new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 80_000_000L, 9, 111, 4, 4 * 960L,
-                    false, false, 60, 12));
-            assertEquals(Set.of(), BrowserChecks.passedTimestamps(packets, 9, deliveries));
+            assertEquals(Set.of(4 * 960L), BrowserChecks.passedTimestamps(packets, 9, deliveries, 48000));
+            // A copy that came in time excuses nothing, and another SSRC has nothing late
+            packets.add(audio(4, 80));
+            assertEquals(Set.of(), BrowserChecks.passedTimestamps(packets, 9, deliveries, 48000));
             assertEquals(1, BrowserChecks.duplicatePackets(packets, 9));
-            assertEquals(Set.of(), BrowserChecks.passedTimestamps(packets, 10, deliveries));
+            assertEquals(Set.of(), BrowserChecks.passedTimestamps(packets, 10, deliveries, 48000));
+            assertEquals(Set.of(), BrowserChecks.passedTimestamps(packets, 9, List.of(), 48000));
             assertEquals(Set.of(0L, 960L, 1920L, 2880L, 3840L), BrowserChecks.arrivedTimestamps(packets.subList(0, 5),
                     9));
         }
 
         @Test
-        @DisplayName("compare RTP timestamps across their wrap")
-        void passedAcrossWrap() {
+        @DisplayName("place the instants across the RTP timestamp's wrap, and follow a playout whose delay moves")
+        void passedAcrossWrapAndDelay() {
             var last = 0xFFFFFFFFL - 959;
-            var packets = List.of(new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 50, 9, 111, 1, last,
+            // Frames at RTP timestamps 2^32 - 960 and 0 delivered at 100 and 120 ms: the frame at 960 is due at 140 ms
+            var deliveries = List.of(new long[]{last, 100_000_000L}, new long[]{0, 120_000_000L});
+            var late = List.of(new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 150_000_000L, 9, 111, 2, 960,
                     false, false, 60, 12));
-            // The frame after the wrap, RTP timestamp 0, was delivered before the packet arrived
-            assertEquals(Set.of(last), BrowserChecks.passedTimestamps(packets, 9, List.of(new long[]{last - 960, 10},
-                    new long[]{0, 40})));
-            assertEquals(Set.of(), BrowserChecks.passedTimestamps(packets, 9, List.of(new long[]{0, 60})));
+            assertEquals(Set.of(960L), BrowserChecks.passedTimestamps(late, 9, deliveries, 48000));
+            var early = List.of(new WireTapStack.Packet(WireTapStack.Direction.RECEIVED, 130_000_000L, 9, 111, 2, 960,
+                    false, false, 60, 12));
+            assertEquals(Set.of(), BrowserChecks.passedTimestamps(early, 9, deliveries, 48000));
+            // Three seconds on, the playout delivers 60 ms later than it did at first: only its schedule then counts
+            var moved = new ArrayList<long[]>();
+            for (var index = 0; index < 200; index++) {
+                moved.add(new long[]{index * 960L, (index * 20L + (index < 100 ? 40 : 100)) * 1_000_000L});
+            }
+            assertEquals(Set.of(), BrowserChecks.passedTimestamps(List.of(audio(180, 180 * 20L + 90)), 9, moved,
+                    48000));
+            assertEquals(Set.of(20 * 960L), BrowserChecks.passedTimestamps(List.of(audio(20, 20 * 20L + 50)), 9,
+                    moved, 48000));
         }
 
         @Test

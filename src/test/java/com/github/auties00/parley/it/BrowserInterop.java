@@ -585,11 +585,11 @@ abstract class BrowserInterop {
                 var failures = new java.util.ArrayList<AssertionError>();
                 var counters = countersOnceQuiet(page, parley, tap);
                 var sentAudio = BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('out.audio');"));
-                // An audio frame may be missing only where the wire shows its packet arriving after Parley's
-                // playout had delivered a later frame, or not at all; a video frame never
+                // An audio frame may be missing only where the wire shows its packet arriving after the instant
+                // Parley's playout schedule gave it, or not at all; a video frame never
                 var audioSsrc = Long.parseLong(browserStream(browserCounters, "out", "audio").get("ssrc"));
                 var packets = tap.packets();
-                var passed = BrowserChecks.passedTimestamps(packets, audioSsrc, audio.deliveries());
+                var passed = BrowserChecks.passedTimestamps(packets, audioSsrc, audio.deliveries(), 48000);
                 var arrived = BrowserChecks.arrivedTimestamps(packets, audioSsrc);
                 var discarded = parley.pc.getStats().all(InboundRtpStreamStats.class).stream()
                         .filter(stats -> stats.kind() == MediaKind.AUDIO)

@@ -195,11 +195,12 @@ final class WireTapStack implements NetworkStack {
     /// 4.2.1 for `supported_versions`, extension 43)}
     static Set<Integer> clientHelloVersions(ByteBuffer body) {
         var legacy = body.getShort() & 0xffff;
-        body.position(body.position() + 32);
-        body.position(body.position() + (body.get() & 0xff));
-        body.position(body.position() + (body.get() & 0xff));
-        body.position(body.position() + (body.getShort() & 0xffff));
-        body.position(body.position() + (body.get() & 0xff));
+        skip(body, 32);
+        // session_id, cookie, cipher_suites and compression_methods, each after its length
+        skip(body, body.get() & 0xff);
+        skip(body, body.get() & 0xff);
+        skip(body, body.getShort() & 0xffff);
+        skip(body, body.get() & 0xff);
         if (body.remaining() < 2) {
             return Set.of(legacy);
         }
@@ -216,9 +217,14 @@ final class WireTapStack implements NetworkStack {
                 }
                 return versions;
             }
-            body.position(body.position() + length);
+            skip(body, length);
         }
         return Set.of(legacy);
+    }
+
+    /// Moves `buffer` `count` bytes on; a length read as the argument is read before the position is taken.
+    private static void skip(ByteBuffer buffer, int count) {
+        buffer.position(buffer.position() + count);
     }
 
     private static int unsigned24(ByteBuffer buffer) {
