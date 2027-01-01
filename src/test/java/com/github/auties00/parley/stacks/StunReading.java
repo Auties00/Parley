@@ -52,6 +52,13 @@ final class StunReading {
     static final int SOFTWARE = 0x8022;
     static final int FINGERPRINT = 0x8028;
 
+    /// The ICE attributes of RFC 8445 section 16.1 the tests read: the role an agent claims on each Binding request.
+    static final int ICE_CONTROLLED = 0x8029;
+    static final int ICE_CONTROLLING = 0x802A;
+
+    /// The ERROR-CODE of a Binding error response that reports a role conflict (RFC 8445 section 7.3.1.1).
+    static final int ROLE_CONFLICT = 487;
+
     private StunReading() {
     }
 

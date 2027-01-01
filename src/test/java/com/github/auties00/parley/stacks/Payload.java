@@ -28,14 +28,26 @@ record Payload(boolean text, byte[] data) {
 
     /// {@return a payload of `size` bytes whose content depends on `salt`: printable ASCII for text, every byte value
     /// for binary}
+    ///
+    /// Each byte is drawn from the SplitMix64 finalizer of the salt and the byte's position, so every bit of the salt
+    /// reaches every byte and two salts give unrelated contents; a mix that let only some bits of the salt reach a
+    /// byte made payloads of nearby salts equal.
     static Payload generated(boolean text, int size, int salt) {
         var data = new byte[size];
         for (var index = 0; index < size; index++) {
-            var mixed = (salt * 0x9E3779B1) ^ (index * 0x85EBCA77) ^ (index >>> 7);
-            mixed ^= mixed >>> 15;
-            data[index] = text ? (byte) (0x21 + Math.floorMod(mixed, 94)) : (byte) mixed;
+            var mixed = splitMix(((long) salt << 32) | (index & 0xFFFFFFFFL));
+            data[index] = text ? (byte) (0x21 + Math.floorMod(mixed, 94L)) : (byte) (mixed >>> 56);
         }
         return new Payload(text, data);
+    }
+
+    /// {@return the SplitMix64 finalizer of `value` (Steele, Lea and Flood, "Fast splittable pseudorandom number
+    /// generators", 2014)}
+    private static long splitMix(long value) {
+        var z = value + 0x9E3779B97F4A7C15L;
+        z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+        return z ^ (z >>> 31);
     }
 
     /// {@return the lowercase hexadecimal SHA-256 of the bytes}

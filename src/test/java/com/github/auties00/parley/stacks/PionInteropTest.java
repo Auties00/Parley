@@ -45,16 +45,28 @@ class PionInteropTest extends PeerStackInterop {
     }
 
     @Override
+    Optional<String> untappable() {
+        return Optional.empty();
+    }
+
+    @Override
     void stackCases(List<DynamicTest> cases) {
-        cases.add(test("dtls/default-negotiates-1.2", this::defaultVersion));
-        cases.add(test("dtls/1.3-only-refused", this::dtls13Only));
-        cases.add(test("ice-lite/stack-lite", this::stackLite));
-        cases.add(test("ice-lite/parley-lite/parley-offers", id -> parleyLite(id, Offerer.PARLEY)));
-        cases.add(test("ice-lite/parley-lite/stack-offers", id -> parleyLite(id, Offerer.STACK)));
-        cases.add(test("ice-tcp/stack-passive", this::stackPassive));
-        cases.add(test("ice-tcp/parley-passive", this::parleyPassive));
+        cases.add(test("dtls/default-negotiates-1.2", Set.of("dtls.version-negotiation", "message.setup-channel"),
+                this::defaultVersion));
+        cases.add(test("dtls/1.3-only-refused", Set.of("dtls.no-shared-version"), this::dtls13Only));
+        var roles = Set.of("ice.role", "dtls.role", "ice.selected-pair", "message.setup-channel");
+        cases.add(test("ice-lite/stack-lite", roles, this::stackLite));
+        cases.add(test("ice-lite/parley-lite/parley-offers", roles, id -> parleyLite(id, Offerer.PARLEY)));
+        cases.add(test("ice-lite/parley-lite/stack-offers", roles, id -> parleyLite(id, Offerer.STACK)));
+        cases.add(test("ice-tcp/stack-passive", Set.of("ice.tcp.active", "ice.selected-pair"), this::stackPassive));
+        cases.add(test("ice-tcp/parley-passive", Set.of("ice.tcp.passive", "ice.selected-pair"), this::parleyPassive));
+        tappedCase(cases, "consent/interval", Set.of("ice.consent-interval"), this::consentInterval);
+        tappedCase(cases, "ice-selected-pair/reported-port", Set.of("ice.selected-pair.local-port"),
+                this::reportedPort);
         for (var transport : TurnTransport.values()) {
-            cases.add(test("turn-relay/" + transport.name().toLowerCase(Locale.ROOT), id -> relayed(id, transport)));
+            var name = transport.name().toLowerCase(Locale.ROOT);
+            cases.add(test("turn-relay/" + name, Set.of("turn.ice-relay." + name, "ice.selected-pair"),
+                    id -> relayed(id, transport)));
         }
     }
 
@@ -72,11 +84,9 @@ class PionInteropTest extends PeerStackInterop {
     /// Parley offering only DTLS 1.3 to a DTLS 1.2 implementation shares no version with it, so the handshake must
     /// fail and the connection never connect (RFC 9147 section 5.3, the version a 1.3 client accepts).
     void dtls13Only(String id) throws Exception {
-        try (var session = open(id, Offerer.PARLEY, builder -> builder.dtlsVersions(Set.of(DtlsVersion.DTLS_1_3)),
-                List.of())) {
-            session.parley().await(PeerConnectionEvent.ConnectionStateChanged.class,
-                    event -> event.state() == PeerConnectionState.FAILED
-                            || event.state() == PeerConnectionState.CONNECTED, ParleyEnd.TIMEOUT);
+        try (var session = open(id, Offerer.PARLEY,
+                builder -> refusing(builder).dtlsVersions(Set.of(DtlsVersion.DTLS_1_3)), List.of())) {
+            awaitRefusalOutcome(session.parley());
             assertFalse(session.parley().raised(PeerConnectionEvent.ConnectionStateChanged.class,
                     event -> event.state() == PeerConnectionState.CONNECTED),
                     "Parley, offering only DTLS 1.3, connected to a DTLS 1.2 implementation");
@@ -111,8 +121,12 @@ class PionInteropTest extends PeerStackInterop {
     /// ICE-TCP as the active side (RFC 6544 section 4.5), and both report the TCP pair.
     void stackPassive(String id) throws Exception {
         var host = Hosts.requireHostAddress().getHostAddress();
+        // Parley's passive and simultaneous-open candidates never reach pion, which could otherwise connect to them
+        // itself, so the only pair left has Parley's active end
+        var signalling = new Signalling(sdp -> Sdp.withoutTcpCandidates(sdp, Set.of("passive", "so")),
+                UnaryOperator.identity());
         try (var session = connected(id, Offerer.PARLEY, builder -> builder.tcpCandidates(true),
-                List.of("-tcp", "-tcp-passive", "-tcp-address", host))) {
+                List.of("-tcp", "-tcp-passive", "-tcp-address", host), signalling)) {
             exchangeOnSetup(session);
             checkTcpPair(session, IceTcpType.ACTIVE, "passive");
         }
@@ -125,6 +139,69 @@ class PionInteropTest extends PeerStackInterop {
             exchangeOnSetup(session);
             checkTcpPair(session, IceTcpType.PASSIVE, "active");
         }
+    }
+
+    /// How long the consent case watches the wire once connected, in whole seconds: at a check every 6 s at most, it
+    /// holds at least three checks of the pair in use (RFC 7675 section 5.1).
+    private static final java.time.Duration CONSENT_WINDOW = java.time.Duration.ofSeconds(20);
+
+    /// Sends a message on `setup` every second for `seconds` seconds, so the pair in use carries data on the wire.
+    private static void sendEverySecond(Session session, int seconds, int salt) throws Exception {
+        var setup = session.parley().awaitChannel("setup");
+        for (var index = 0; index < seconds; index++) {
+            ParleyEnd.send(setup, Payload.generated(false, 64, salt + index));
+            Thread.sleep(1000);
+        }
+    }
+
+    /// {@return the client port that carried Parley's data within `[from, to]`, the client's end of the pair in use,
+    /// read from the wire}
+    private static int dataPort(UdpTap tap, long from, long to) {
+        var data = ConsentChecks.dataPorts(tap.datagrams(), from, to);
+        assertEquals(1, data.size(), "the client ports that carried Parley's data in the window: " + data);
+        return data.firstKey();
+    }
+
+    /// Through [#tapped(String, Offerer, TappedBody)], Parley sends a message every second for [#CONSENT_WINDOW]:
+    /// the consent checks it sends from the port that carries those DTLS records, read by [StunReading], must come
+    /// every 4 to 6 seconds (RFC 7675 section 5.1), no more often and no less.
+    void consentInterval(String id) throws Exception {
+        tapped(id, Offerer.PARLEY, (session, tap) -> {
+            var from = System.nanoTime();
+            sendEverySecond(session, (int) CONSENT_WINDOW.toSeconds(), 900);
+            var to = System.nanoTime();
+            var port = dataPort(tap, from, to);
+            var seen = tap.messages();
+            var times = ConsentChecks.times(seen, port, from, to);
+            // What else the tap saw in the window, by the client's port, for the failure message
+            var requests = new java.util.TreeMap<Integer, Integer>();
+            for (var each : seen) {
+                if (each.toServer() && each.message().is(StunReading.BINDING, StunReading.REQUEST)
+                        && each.nanos() - from >= 0 && each.nanos() - to <= 0) {
+                    requests.merge(each.client().getPort(), 1, Integer::sum);
+                }
+            }
+            ConsentChecks.judge(times, 3, "the pair in use, from port " + port + " over " + CONSENT_WINDOW
+                    + " (Binding requests in the window by port: " + requests + ")");
+            compared(id, "ice.consent-interval", "RFC 7675 5.1, the Binding requests on the wire");
+        });
+    }
+
+    /// Through [#tapped(String, Offerer, TappedBody)], the local port of the pair Parley's statistics report selected
+    /// must be the port its data leaves from on the wire (the W3C `RTCTransportStats.selectedCandidatePairId` names
+    /// the pair in use).
+    void reportedPort(String id) throws Exception {
+        tapped(id, Offerer.PARLEY, (session, tap) -> {
+            var from = System.nanoTime();
+            sendEverySecond(session, 3, 950);
+            var to = System.nanoTime();
+            var port = dataPort(tap, from, to);
+            var local = session.parley().selectedCandidates()
+                    .orElseThrow(() -> new AssertionError("no selected pair")).get(0);
+            assertEquals(port, local.port(), "the local port of the pair Parley reports selected, against the port "
+                    + "its data left from");
+            compared(id, "ice.selected-pair.local-port", "the port the data left from, on the wire");
+        });
     }
 
     /// Checks that both sides selected a TCP pair, Parley's local end of `parleyType` and pion's of `stackType`.

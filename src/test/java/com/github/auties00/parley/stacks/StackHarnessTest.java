@@ -4,6 +4,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.opentest4j.TestAbortedException;
 
 import java.io.IOException;
@@ -137,12 +139,245 @@ class StackHarnessTest {
             assertFalse(Sdp.flag(SDP, "setup"));
         }
 
+        @ParameterizedTest(name = "{0}")
+        @CsvSource({
+                "FIRST_BYTE, sha-256 AA:CD:EF:01",
+                "MIDDLE_BYTE, sha-256 AB:CD:EE:01",
+                "LAST_BYTE, sha-256 AB:CD:EF:00",
+                "HASH_NAME, sha-1 AB:CD:EF:01",
+                "TRUNCATED, sha-256 AB:CD:EF"})
+        @DisplayName("alters the fingerprint at the position or in the part asked, keeping every line ending")
+        void fingerprint(Sdp.Tamper tamper, String expected) {
+            var altered = Sdp.alterFingerprint(SDP, tamper);
+            assertEquals(SDP.replace("sha-256 AB:CD:EF:01", expected), altered);
+            assertThrows(AssertionError.class, () -> Sdp.alterFingerprint("v=0\r\n", tamper));
+        }
+
         @Test
-        @DisplayName("changes only the last byte of the fingerprint, keeping every line ending")
-        void fingerprint() {
-            var altered = Sdp.alterFingerprint(SDP);
-            assertEquals(SDP.replace("AB:CD:EF:01", "AB:CD:EF:00"), altered);
-            assertThrows(AssertionError.class, () -> Sdp.alterFingerprint("v=0\r\n"));
+        @DisplayName("names sha-256 for a sha-1 fingerprint, so the hash function always changes")
+        void fingerprintHashName() {
+            var sha1 = SDP.replace("sha-256", "sha-1");
+            assertEquals(SDP, Sdp.alterFingerprint(sha1, Sdp.Tamper.HASH_NAME));
+        }
+
+        @Test
+        @DisplayName("sets an attribute in place, or adds it at the end of the application section")
+        void withAttribute() {
+            assertEquals(SDP.replace("262144", "50000"), Sdp.withAttribute(SDP, "max-message-size", "50000"));
+            var without = SDP.replace("a=max-message-size:262144\r\n", "");
+            var added = Sdp.withAttribute(without + "m=audio 9 UDP/TLS/RTP/SAVPF 0\r\n", "max-message-size", "7");
+            assertEquals(without + "a=max-message-size:7\r\nm=audio 9 UDP/TLS/RTP/SAVPF 0\r\n", added);
+        }
+
+        @Test
+        @DisplayName("reads, removes and replaces candidates by the RFC 8839 grammar")
+        void candidates() {
+            var withCandidates = SDP + "a=candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host\r\n"
+                    + "a=candidate:2 1 tcp 1518280447 192.0.2.1 9 typ host tcptype active\r\n"
+                    + "a=end-of-candidates\r\n";
+            assertEquals(List.of(new Sdp.CandidateLine("udp", "192.0.2.1", 5000, "host"),
+                    new Sdp.CandidateLine("tcp", "192.0.2.1", 9, "host")), Sdp.candidates(withCandidates));
+            assertEquals(SDP + "a=end-of-candidates\r\n", Sdp.withoutCandidates(withCandidates));
+            var only = Sdp.withOnlyCandidate(withCandidates + "m=audio 9 UDP/TLS/RTP/SAVPF 0\r\n", "198.51.100.7",
+                    4242);
+            assertEquals(SDP + "a=end-of-candidates\r\na=candidate:1 1 udp 2130706431 198.51.100.7 4242 typ host\r\n"
+                    + "m=audio 9 UDP/TLS/RTP/SAVPF 0\r\n", only);
+            assertEquals(List.of(new Sdp.CandidateLine("udp", "198.51.100.7", 4242, "host")), Sdp.candidates(only));
+            var passive = SDP + "a=candidate:3 1 tcp 1518280447 192.0.2.1 6000 typ host tcptype passive\r\n";
+            assertEquals(SDP + "a=candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host\r\n"
+                            + "a=candidate:2 1 tcp 1518280447 192.0.2.1 9 typ host tcptype active\r\n",
+                    Sdp.withoutTcpCandidates(passive + "a=candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host\r\n"
+                            + "a=candidate:2 1 tcp 1518280447 192.0.2.1 9 typ host tcptype active\r\n",
+                            java.util.Set.of("passive", "so")));
+        }
+    }
+
+    @Nested
+    @DisplayName("reads SCTP and relays it")
+    class Sctp {
+        // A packet laid out by RFC 9260 sections 3.1 and 3.3.1 and RFC 3758 section 3.2: the common header (ports 5000
+        // and 5000, tag 0x0A0B0C0D, checksum left zero), a DATA chunk with flags B and E (TSN 0x01020304, stream 7,
+        // sequence 2, PPID 53, user data "abc", length 19 padded to 20), then a FORWARD TSN chunk (new cumulative TSN
+        // 0xFFFFFFF0, one stream and sequence pair, length 12)
+        private static final String PACKET = "13881388" + "0a0b0c0d" + "00000000"
+                + "0003" + "0013" + "01020304" + "0007" + "0002" + "00000035" + "616263" + "00"
+                + "c0" + "00" + "000c" + "fffffff0" + "0007" + "0002";
+
+        @Test
+        @DisplayName("splits a packet into its chunks and reads DATA and FORWARD TSN")
+        void chunks() {
+            var packet = HexFormat.of().parseHex(PACKET);
+            var chunks = SctpReading.chunks(packet);
+            assertEquals(List.of(SctpReading.DATA, SctpReading.FORWARD_TSN),
+                    chunks.stream().map(SctpReading.Chunk::type).toList());
+            var data = SctpReading.dataChunks(packet);
+            assertEquals(1, data.size());
+            var chunk = data.getFirst();
+            assertEquals(0x01020304L, chunk.tsn());
+            assertEquals(7, chunk.stream());
+            assertEquals(2L, chunk.sequence());
+            assertEquals(53L, chunk.ppid());
+            assertTrue(chunk.whole());
+            assertEquals("abc", new String(chunk.userData(), java.nio.charset.StandardCharsets.US_ASCII));
+            assertEquals(List.of(0xFFFFFFF0L), SctpReading.forwardTsns(packet));
+            assertFalse(chunk.interleaved());
+        }
+
+        @Test
+        @DisplayName("reads I-DATA and I-FORWARD-TSN as RFC 8260 lays them out")
+        void interleaved() {
+            // An I-DATA chunk with B and E (TSN 9, stream 3, reserved, MID 0x00010002, PPID 51, user data "hi",
+            // length 22 padded to 24), then an I-FORWARD-TSN (new cumulative TSN 12, stream 3, U clear, MID 4)
+            var packet = HexFormat.of().parseHex("13881388" + "0a0b0c0d" + "00000000"
+                    + "4003" + "0016" + "00000009" + "0003" + "0000" + "00010002" + "00000033" + "6869" + "0000"
+                    + "c200" + "0010" + "0000000c" + "0003" + "0000" + "00000004");
+            var chunk = SctpReading.dataChunks(packet).getFirst();
+            assertTrue(chunk.interleaved());
+            assertEquals(9L, chunk.tsn());
+            assertEquals(3, chunk.stream());
+            assertEquals(0x00010002L, chunk.sequence());
+            assertEquals(51L, chunk.ppid());
+            assertTrue(chunk.whole());
+            assertEquals("hi", new String(chunk.userData(), java.nio.charset.StandardCharsets.US_ASCII));
+            assertEquals(List.of(12L), SctpReading.forwardTsns(packet));
+            // A middle fragment carries its fragment sequence number where the first carries the PPID
+            var middle = HexFormat.of().parseHex("13881388" + "0a0b0c0d" + "00000000"
+                    + "4000" + "0015" + "00000009" + "0003" + "0000" + "00010002" + "00000005" + "68" + "000000");
+            var fragment = SctpReading.dataChunks(middle).getFirst();
+            assertEquals(-1L, fragment.ppid());
+            assertFalse(fragment.whole());
+        }
+
+        @Test
+        @DisplayName("refuses a chunk that runs past the packet or a packet shorter than its header")
+        void malformed() {
+            var packet = HexFormat.of().parseHex(PACKET);
+            packet[15] = 0x40;
+            assertThrows(AssertionError.class, () -> SctpReading.chunks(packet));
+            assertThrows(AssertionError.class, () -> SctpReading.chunks(new byte[11]));
+        }
+
+        @Test
+        @DisplayName("compares TSNs by serial number arithmetic across the 32-bit wrap")
+        void serial() {
+            assertTrue(SctpReading.atOrAfter(5, 5));
+            assertTrue(SctpReading.atOrAfter(6, 5));
+            assertFalse(SctpReading.atOrAfter(4, 5));
+            assertTrue(SctpReading.atOrAfter(2, 0xFFFFFFF0L));
+            assertFalse(SctpReading.atOrAfter(0xFFFFFFF0L, 2));
+        }
+
+        @Test
+        @DisplayName("forwards both ways, drops what its rule names and keeps a copy of each")
+        void relay() throws Exception {
+            var loopback = InetAddress.getLoopbackAddress();
+            try (var parley = new java.net.DatagramSocket(new InetSocketAddress(loopback, 0));
+                 var peer = new java.net.DatagramSocket(new InetSocketAddress(loopback, 0));
+                 var relay = SctpRelay.open((InetSocketAddress) parley.getLocalSocketAddress())) {
+                parley.setSoTimeout(5000);
+                peer.setSoTimeout(5000);
+                relay.peer((InetSocketAddress) peer.getLocalSocketAddress());
+                relay.rule((fromParley, packet) -> fromParley && packet[0] == 'x');
+                parley.send(new java.net.DatagramPacket(new byte[]{'x'}, 1, relay.parleyFacing()));
+                parley.send(new java.net.DatagramPacket(new byte[]{'a'}, 1, relay.parleyFacing()));
+                var buffer = new byte[16];
+                var received = new java.net.DatagramPacket(buffer, buffer.length);
+                peer.receive(received);
+                assertEquals('a', received.getData()[0], "the relay forwarded the dropped datagram");
+                assertEquals(relay.peerFacing(), received.getSocketAddress());
+                peer.send(new java.net.DatagramPacket(new byte[]{'x'}, 1, relay.peerFacing()));
+                parley.receive(received);
+                assertEquals('x', received.getData()[0], "the rule dropped a datagram of the other direction");
+                assertEquals(relay.parleyFacing(), received.getSocketAddress());
+                var seen = relay.datagrams();
+                assertEquals(List.of(true, true, false), seen.stream().map(SctpRelay.Datagram::fromParley).toList());
+                assertEquals(List.of(true, false, false), seen.stream().map(SctpRelay.Datagram::dropped).toList());
+            }
+        }
+    }
+
+    @Nested
+    @DisplayName("keeps the comparison table")
+    class Table {
+        @Test
+        @DisplayName("names the required comparisons a case did not make, a comparison it could not make included")
+        void missing() {
+            var table = new Comparisons("harness-test");
+            table.compared("a", "ice.role", "RFC 8445 6.1.1");
+            table.notCompared("a", "ice.selected-pair", "the stack does not report it");
+            table.compared("b", "dtls.role", "RFC 5763 5");
+            assertEquals(List.of("dtls.role", "ice.selected-pair"),
+                    table.missing("a", java.util.Set.of("ice.role", "ice.selected-pair", "dtls.role")));
+            assertEquals(List.of(), table.missing("b", java.util.Set.of("dtls.role")));
+        }
+
+        @Test
+        @DisplayName("reads the role a Binding request claims, from the RFC 5769 sample request")
+        void roleClaimed() {
+            var request = StunReading.parse(HexFormat.of().parseHex(Stun.SAMPLE_REQUEST)).orElseThrow();
+            // The RFC 5769 section 2.1 request carries ICE-CONTROLLED (0x8029) and no ICE-CONTROLLING
+            assertEquals("ICE-CONTROLLED", PeerStackInterop.roleClaimed(request));
+        }
+    }
+
+    @Nested
+    @DisplayName("reads consent checks")
+    class Consent {
+        private static final long SECOND = 1_000_000_000L;
+
+        private UdpTap.Seen seen(boolean toServer, long nanos, int port, int method, int messageClass,
+                                 String transaction, int... attributes) {
+            var list = new java.util.ArrayList<StunReading.Attribute>();
+            for (var type : attributes) {
+                list.add(new StunReading.Attribute(type, new byte[0]));
+            }
+            return new UdpTap.Seen(toServer, nanos, new InetSocketAddress(InetAddress.getLoopbackAddress(), port),
+                    new StunReading.Message(method, messageClass, transaction, list));
+        }
+
+        @Test
+        @DisplayName("as the client's Binding requests in the window, once per transaction, nominating ones included")
+        void times() {
+            var seen = List.of(
+                    seen(true, 0, 1, StunReading.BINDING, StunReading.REQUEST, "a"),
+                    seen(true, SECOND, 1, StunReading.BINDING, StunReading.REQUEST, "b"),
+                    seen(true, SECOND + 10, 1, StunReading.BINDING, StunReading.REQUEST, "b"),
+                    seen(false, 2 * SECOND, 1, StunReading.BINDING, StunReading.REQUEST, "c"),
+                    seen(true, 3 * SECOND, 2, StunReading.BINDING, StunReading.REQUEST, "d"),
+                    seen(true, 4 * SECOND, 1, StunReading.BINDING, StunReading.SUCCESS, "e"),
+                    seen(true, 5 * SECOND, 1, StunReading.BINDING, StunReading.REQUEST, "f", 0x0025),
+                    seen(true, 6 * SECOND, 1, StunReading.BINDING, StunReading.INDICATION, "g"),
+                    seen(true, 7 * SECOND, 1, StunReading.BINDING, StunReading.REQUEST, "h"),
+                    seen(true, 9 * SECOND, 1, StunReading.BINDING, StunReading.REQUEST, "i"));
+            // "f" carries USE-CANDIDATE (0x0025, RFC 8445 16.1): a nomination repeated on a consent check is counted
+            assertEquals(List.of(SECOND, 5 * SECOND, 7 * SECOND), ConsentChecks.times(seen, 1, SECOND, 8 * SECOND));
+        }
+
+        @Test
+        @DisplayName("finds the client ports that carried data in the window, leaving STUN out")
+        void dataPorts() {
+            var stun = HexFormat.of().parseHex(Stun.SAMPLE_REQUEST);
+            var dtls = new byte[]{23, (byte) 0xFE, (byte) 0xFD, 0, 1};
+            var client = new InetSocketAddress(InetAddress.getLoopbackAddress(), 7);
+            var other = new InetSocketAddress(InetAddress.getLoopbackAddress(), 8);
+            var datagrams = List.of(
+                    new UdpTap.Datagram(true, SECOND, client, dtls),
+                    new UdpTap.Datagram(true, 2 * SECOND, client, dtls),
+                    new UdpTap.Datagram(true, 2 * SECOND, other, stun),
+                    new UdpTap.Datagram(false, 2 * SECOND, other, dtls),
+                    new UdpTap.Datagram(true, 9 * SECOND, other, dtls));
+            assertEquals(java.util.Map.of(7, 2), ConsentChecks.dataPorts(datagrams, SECOND, 8 * SECOND));
+        }
+
+        @Test
+        @DisplayName("judges intervals by the 4 to 6 seconds of RFC 7675 section 5.1")
+        void judge() {
+            ConsentChecks.judge(List.of(0L, 4 * SECOND, 10 * SECOND, 15 * SECOND), 3, "fine");
+            assertThrows(AssertionError.class, () -> ConsentChecks.judge(List.of(0L, SECOND / 20, SECOND / 10), 3,
+                    "every 50 ms"));
+            assertThrows(AssertionError.class, () -> ConsentChecks.judge(List.of(0L, 7 * SECOND, 12 * SECOND), 3,
+                    "a gap"));
+            assertThrows(AssertionError.class, () -> ConsentChecks.judge(List.of(0L, 5 * SECOND), 3, "too few"));
         }
     }
 
@@ -182,6 +417,23 @@ class StackHarnessTest {
             }
             assertEquals(count, nonEmpty.size(), "two sequences share a non-empty message");
             assertEquals(Payload.generated(true, 0, 1), Payload.generated(true, 0, 2));
+        }
+
+        @Test
+        @DisplayName("of equal size and kind, differ for every salt of the ranges the cases use")
+        void distinctSalts() {
+            // The loss cases send thirty 200-byte messages from salts 1000 and 2000, the many-channels case 100-byte
+            // ones from 600, the pending case from 800: a message that equals another could be dropped, delivered or
+            // counted for the other
+            for (var text : List.of(false, true)) {
+                for (var size : List.of(100, 200)) {
+                    var seen = new HashSet<Payload>();
+                    for (var salt = 0; salt < 4096; salt++) {
+                        assertTrue(seen.add(Payload.generated(text, size, salt)), "salt " + salt + " repeats a "
+                                + size + "-byte payload");
+                    }
+                }
+            }
         }
     }
 
@@ -327,6 +579,24 @@ class StackHarnessTest {
                 assertTrue(payload.matches(lines.getFirst()));
                 assertFalse(Payload.generated(false, 300, 2).matches(lines.getFirst()));
             }
+        }
+
+        @Test
+        @DisplayName("keeps every line the driver wrote and every command it was sent, in order, beside its log")
+        void transcript(@TempDir Path directory) throws IOException {
+            Path transcript;
+            try (var driver = fake(directory)) {
+                driver.call("ping-done", "ping", "a", "1");
+                driver.send("echo", "label", StackDriver.text("y"), "len", "0");
+                driver.awaitAny("message", PeerStackInterop.labelled("y"), StackDriver.TIMEOUT);
+                transcript = driver.transcript();
+                assertEquals(driver.log().getFileName() + ".events", transcript.getFileName().toString());
+            }
+            var lines = Files.readAllLines(transcript).stream()
+                    .map(line -> line.replaceFirst("^\\+\\d+ ", "")).toList();
+            assertEquals(List.of("< ready stack=fake version=1", "> ping a=1", "< ping-done",
+                    "> echo label=" + StackDriver.text("y") + " len=0",
+                    "< message label=" + StackDriver.text("y") + " len=0", "> quit"), lines);
         }
 
         @Test

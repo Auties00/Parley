@@ -216,8 +216,25 @@ type peer struct {
 	channels map[string]*webrtc.DataChannel
 }
 
+// newLogger returns the logger of every pion scope: standard error, which the tests keep as the driver's log, at info
+// level at least, so a failure on pion's side leaves what pion saw; PION_LOG_DEBUG and PION_LOG_TRACE (pion/logging's
+// own variables, a comma-separated list of scopes or "all") raise it further.
+func newLogger() *logging.DefaultLoggerFactory {
+	logger := logging.NewDefaultLoggerFactory()
+	logger.Writer = os.Stderr
+	if logger.DefaultLogLevel < logging.LogLevelInfo {
+		logger.DefaultLogLevel = logging.LogLevelInfo
+	}
+	for scope, level := range logger.ScopeLevels {
+		if level < logging.LogLevelInfo {
+			logger.ScopeLevels[scope] = logging.LogLevelInfo
+		}
+	}
+	return logger
+}
+
 func runPeerConnection(lite, tcp, tcpPassive bool, tcpAddress string, loopback bool) error {
-	settings := webrtc.SettingEngine{}
+	settings := webrtc.SettingEngine{LoggerFactory: newLogger()}
 	settings.SetLite(lite)
 	settings.SetIncludeLoopbackCandidate(loopback)
 	if tcp {
@@ -432,7 +449,7 @@ func runAssociation(remote, role string) error {
 		return err
 	}
 	defer conn.Close()
-	logger := logging.NewDefaultLoggerFactory()
+	logger := newLogger()
 	session := &association{logger: logger, channels: map[string]*datachannel.DataChannel{}}
 	if role == "client" {
 		session.nextID = 0

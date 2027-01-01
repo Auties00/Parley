@@ -34,8 +34,10 @@ class LibdatachannelInteropTest extends PeerStackInterop {
 
     @Override
     void stackCases(List<DynamicTest> cases) {
-        cases.add(test("reset-crossing-data/parley-closes", id -> resetsCrossData(id, true)));
-        cases.add(test("reset-crossing-data/stack-closes", id -> resetsCrossData(id, false)));
+        cases.add(test("reset-crossing-data/parley-closes", java.util.Set.of("sctp.reset-crossing-data.parley-closes"),
+                id -> resetsCrossData(id, true)));
+        cases.add(test("reset-crossing-data/stack-closes", java.util.Set.of("sctp.reset-crossing-data.stack-closes"),
+                id -> resetsCrossData(id, false)));
     }
 
     /// Eight negotiated channels carry bursts both ways while one side closes all of them at once, so each reset
@@ -97,6 +99,19 @@ class LibdatachannelInteropTest extends PeerStackInterop {
                 session.driver().awaitAny("closed", labelled(label), CLOSE_BOUND);
                 assertTrue(old.get(index).awaitClosed(CLOSE_BOUND), label + " did not close on Parley's side");
             }
+            // Once every old channel closed and a quiet period passed, nothing more may have arrived on any of them
+            Thread.sleep(QUIET);
+            for (var index = 0; index < count; index++) {
+                var label = "old-" + index;
+                var stackGot = new ArrayList<Payload>();
+                for (var event : session.driver().lines("message", labelled(label))) {
+                    stackGot.add(identify(event, bursts.get(index)));
+                }
+                assertEquals(parleyCloses ? bursts.get(index) : List.of(), stackGot,
+                        "everything the stack received on " + label);
+                assertEquals(parleyCloses ? List.of() : bursts.get(index), session.parley().messages(label),
+                        "everything Parley received on " + label);
+            }
             for (var index = 0; index < count; index++) {
                 var kind = new Kind("negotiated", true, Optional.empty(), Optional.empty(), "",
                         Optional.of(20 + index));
@@ -116,7 +131,7 @@ class LibdatachannelInteropTest extends PeerStackInterop {
                 assertEquals(List.of(toParley), session.parley().awaitMessages(label, 1, ParleyEnd.TIMEOUT),
                         label + " carried another message to Parley");
             }
-            Thread.sleep(500);
+            Thread.sleep(QUIET);
             for (var index = 0; index < count; index++) {
                 var label = "new-" + index;
                 assertEquals(1, session.driver().lines("message", labelled(label)).size(), label

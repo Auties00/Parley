@@ -21,8 +21,9 @@ final class UdpTap implements AutoCloseable {
     ///
     /// @param toServer whether it went from the client to the server
     /// @param nanos    the [System#nanoTime()] at which the tap received it
+    /// @param client   the client's address, the sender of a datagram to the server and the receiver of one from it
     /// @param data     its bytes
-    record Datagram(boolean toServer, long nanos, byte[] data) {
+    record Datagram(boolean toServer, long nanos, InetSocketAddress client, byte[] data) {
     }
 
     private static final int MAX_DATAGRAM = 65_535;
@@ -59,7 +60,7 @@ final class UdpTap implements AutoCloseable {
         var result = new java.util.ArrayList<Seen>();
         for (var datagram : datagrams) {
             StunReading.parse(datagram.data()).ifPresent(message -> result.add(new Seen(datagram.toServer(),
-                    datagram.nanos(), message)));
+                    datagram.nanos(), datagram.client(), message)));
         }
         return result;
     }
@@ -68,8 +69,9 @@ final class UdpTap implements AutoCloseable {
     ///
     /// @param toServer whether it went from the client to the server
     /// @param nanos    when the tap received it
+    /// @param client   the client's address
     /// @param message  the message
-    record Seen(boolean toServer, long nanos, StunReading.Message message) {
+    record Seen(boolean toServer, long nanos, InetSocketAddress client, StunReading.Message message) {
     }
 
     private void frontLoop() {
@@ -81,7 +83,7 @@ final class UdpTap implements AutoCloseable {
                 var client = (InetSocketAddress) packet.getSocketAddress();
                 var data = Arrays.copyOfRange(packet.getData(), packet.getOffset(),
                         packet.getOffset() + packet.getLength());
-                datagrams.add(new Datagram(true, System.nanoTime(), data));
+                datagrams.add(new Datagram(true, System.nanoTime(), client, data));
                 upstreams.computeIfAbsent(client, this::openUpstream).send(new DatagramPacket(data, data.length,
                         target));
             } catch (IOException | RuntimeException exception) {
@@ -110,7 +112,7 @@ final class UdpTap implements AutoCloseable {
                 upstream.receive(packet);
                 var data = Arrays.copyOfRange(packet.getData(), packet.getOffset(),
                         packet.getOffset() + packet.getLength());
-                datagrams.add(new Datagram(false, System.nanoTime(), data));
+                datagrams.add(new Datagram(false, System.nanoTime(), client, data));
                 front.send(new DatagramPacket(data, data.length, client));
             } catch (IOException exception) {
                 if (closed) {

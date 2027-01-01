@@ -2,6 +2,7 @@ package com.github.auties00.parley.stacks;
 
 import com.github.auties00.parley.datachannel.DataChannel;
 import com.github.auties00.parley.datachannel.DataChannelInit;
+import com.github.auties00.parley.datachannel.DataChannelState;
 import com.github.auties00.parley.dtls.DtlsRole;
 import com.github.auties00.parley.dtls.DtlsState;
 import com.github.auties00.parley.dtls.DtlsVersion;
@@ -44,11 +45,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /// what the other stack was asked to send, or an RFC rule applied to the other stack's description (the DTLS role of
 /// RFC 5763 section 5 from the answer's `a=setup`, the stream-id parity of RFC 8832 section 6, the size limit of RFC
 /// 8841 section 6.1 from its `a=max-message-size`). Each case is accounted by a [CaseLedger], and every comparison it
-/// made is written to the [Comparisons] table of the check.
+/// made is written to the [Comparisons] table of the check. Each case names the comparisons it must make, and one it
+/// did not make fails it, so a case whose key comparison was skipped is never a pass; a comparison a stack cannot
+/// give (it does not report the value) is written to the table as not compared, with the reason.
+///
+/// The SCTP packets are encrypted by DTLS here, so partial reliability under loss, which needs the packets read, is
+/// judged by [PionSctpInteropTest] over plain SCTP; here every partially reliable case runs without loss. Cost and
+/// latency are not judged here: the loopback interface and the other stack's scheduling make a time bound either
+/// loose enough to miss a per-message cost or a source of false failures, so cost belongs to the harness's
+/// count-based cost check, and the bounds below only end a wait.
 ///
 /// Bounds that are not RFC values are liveness bounds on the loopback interface, where every step takes well under a
 /// second: [ParleyEnd#TIMEOUT] and [StackDriver#TIMEOUT] (30 s) for a state or an event, [#CLOSE_BOUND] for a close
-/// to finish on both sides, and [#LOSS_GRACE] for a partially reliable channel to deliver what it will.
+/// to finish on both sides, [#LOSS_GRACE] for a partially reliable channel to deliver what it will, [#QUIET] for a
+/// late duplicate or extra message to show itself once the expected ones arrived, and [#REFUSAL_HANDSHAKE_TIMEOUT]
+/// with [#REFUSAL_MARGIN] for a connection that must fail to do so.
 @Tag("stacks")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 abstract class PeerStackInterop {
@@ -57,12 +68,32 @@ abstract class PeerStackInterop {
     static final Duration CLOSE_BOUND = Duration.ofSeconds(20);
 
     /// How long a partially reliable channel is given to deliver, after which what arrived is judged. Nothing is lost
-    /// on the loopback interface, so the bound only ends the wait.
+    /// on the loopback interface, so the bound only ends the wait; loss is made and judged by the loss cases of
+    /// [PionSctpInteropTest].
     static final Duration LOSS_GRACE = Duration.ofSeconds(5);
+
+    /// How long a case waits after the messages it expects arrived, before it judges every message that arrived: a
+    /// duplicate or a message nobody sent that comes after the expected ones arrives within milliseconds on the
+    /// loopback interface, so a quiet period this long shows it.
+    static final Duration QUIET = Duration.ofMillis(500);
+
+    /// The handshake timeout of a case whose connection must fail: Parley gives up on ICE and DTLS only when its
+    /// handshake timeout runs out, so a case waits for that timeout plus [#REFUSAL_MARGIN] instead of racing
+    /// Parley's 30 s default with a wait of its own.
+    static final Duration REFUSAL_HANDSHAKE_TIMEOUT = Duration.ofSeconds(10);
+
+    /// How much longer than [#REFUSAL_HANDSHAKE_TIMEOUT] a case waits for the connection to fail: the timeout starts
+    /// when the description is applied, after the case's own wait began, and the failure is raised on another thread.
+    static final Duration REFUSAL_MARGIN = Duration.ofSeconds(20);
 
     /// The largest message a case sends: a peer may announce up to 2^32 - 1 bytes (`a=max-message-size`, RFC 8841),
     /// which no test can send whole.
     static final int LARGEST_SENT = 1 << 20;
+
+    /// The `a=max-message-size` the past-limit cases give the stack's description before Parley applies it: below the
+    /// 65536 RFC 8841 section 6.1 assumes without the attribute and below what every stack announces, so a sender
+    /// that ignores the peer's value, falling back to the default or to no limit, sends one byte more.
+    static final int LOWERED_MAX_MESSAGE_SIZE = 50000;
 
     /// The size RFC 8841 section 6.1 assumes when a description has no `a=max-message-size` attribute.
     static final long RFC_8841_DEFAULT_MAX_MESSAGE_SIZE = 65536;
@@ -80,6 +111,16 @@ abstract class PeerStackInterop {
 
     /// {@return whether the driver reports its selected candidate pair in `stats`}
     abstract boolean reportsSelectedPair();
+
+    /// {@return why the stack cannot run the tapped cases, or empty when it can}
+    ///
+    /// A tapped case ([#tapped(String, Offerer, TappedBody)]) gives Parley the stack's description with the tap's
+    /// address as its only candidate and the stack Parley's description with none, so the stack must learn Parley's
+    /// addresses from the checks it receives (peer-reflexive candidates, RFC 8445 section 7.3.1.3) and must not give
+    /// up on ICE before the first of them arrives.
+    Optional<String> untappable() {
+        return Optional.of(label() + " is not known to run ICE with no remote candidate until a check arrives");
+    }
 
     /// {@return the stack's name in the comparison table and messages}
     String label() {
@@ -209,6 +250,16 @@ abstract class PeerStackInterop {
         void run(String id) throws Exception;
     }
 
+    /// The signalling path between the two sides, which may alter a description on its way, as a tampering or
+    /// rewriting middlebox would.
+    ///
+    /// @param toStack  what happens to Parley's description on its way to the stack
+    /// @param toParley what happens to the stack's description on its way to Parley
+    record Signalling(UnaryOperator<String> toStack, UnaryOperator<String> toParley) {
+        /// The path that delivers both descriptions as written.
+        static final Signalling DIRECT = new Signalling(UnaryOperator.identity(), UnaryOperator.identity());
+    }
+
     private final CaseLedger ledger = new CaseLedger("stacks-" + stackName());
     private final Comparisons comparisons = new Comparisons(stackName());
 
@@ -226,9 +277,31 @@ abstract class PeerStackInterop {
         return ledger;
     }
 
-    /// {@return a planned case}
+    /// {@return a planned case that must make no comparison in particular}
     DynamicTest test(String id, Body body) {
-        return ledger.test(id, () -> body.run(id));
+        return test(id, Set.of(), body);
+    }
+
+    /// {@return a planned case that fails unless it made every comparison of `required`}
+    DynamicTest test(String id, Set<String> required, Body body) {
+        return ledger.test(id, () -> {
+            body.run(id);
+            var missing = comparisons.missing(id, required);
+            if (!missing.isEmpty()) {
+                throw new AssertionError("the case did not compare " + missing + ", which it must: it judged nothing "
+                        + "there");
+            }
+        });
+    }
+
+    /// Plans the tapped case `id`, or rejects it, with the reason, when the stack cannot run it.
+    void tappedCase(List<DynamicTest> cases, String id, Set<String> required, Body body) {
+        var reason = untappable();
+        if (reason.isPresent()) {
+            ledger.reject(id, reason.get());
+        } else {
+            cases.add(test(id, required, body));
+        }
     }
 
     /// Records a comparison of the running case.
@@ -240,29 +313,75 @@ abstract class PeerStackInterop {
     Stream<DynamicTest> scenarios() {
         var cases = new ArrayList<DynamicTest>();
         for (var offerer : Offerer.values()) {
-            cases.add(test("connect/" + offerer, id -> connect(id, offerer)));
+            cases.add(test("connect/" + offerer, connectRows(), id -> connect(id, offerer)));
         }
         for (var kind : Kind.all()) {
-            cases.add(test("channel/parley-creates/" + kind.name(), id -> parleyCreates(id, Offerer.PARLEY, kind)));
-            cases.add(test("channel/stack-creates/" + kind.name(), id -> stackCreates(id, Offerer.PARLEY, kind)));
+            cases.add(test("channel/parley-creates/" + kind.name(), channelRows(kind, "dcep.encode."),
+                    id -> parleyCreates(id, Offerer.PARLEY, kind)));
+            cases.add(test("channel/stack-creates/" + kind.name(), channelRows(kind, "dcep.decode."),
+                    id -> stackCreates(id, Offerer.PARLEY, kind)));
         }
         var reliable = Kind.all().getFirst();
-        cases.add(test("channel/parley-creates/reliable/stack-offers", id -> parleyCreates(id, Offerer.STACK, reliable)));
-        cases.add(test("channel/stack-creates/reliable/stack-offers", id -> stackCreates(id, Offerer.STACK, reliable)));
+        cases.add(test("channel/parley-creates/reliable/stack-offers", channelRows(reliable, "dcep.encode."),
+                id -> parleyCreates(id, Offerer.STACK, reliable)));
+        cases.add(test("channel/stack-creates/reliable/stack-offers", channelRows(reliable, "dcep.decode."),
+                id -> stackCreates(id, Offerer.STACK, reliable)));
         for (var closer : Offerer.values()) {
-            cases.add(test("close/" + closer + "-closes", id -> close(id, closer)));
-            cases.add(test("reopen/" + closer + "-closes", id -> reopen(id, closer)));
+            cases.add(test("close/" + closer + "-closes", Set.of("close." + closer + "-closes"),
+                    id -> close(id, closer)));
+            cases.add(test("reopen/" + closer + "-closes", Set.of("reopen." + closer + "-closes"),
+                    id -> reopen(id, closer)));
         }
-        cases.add(test("many-channels/parley-creates", id -> manyChannels(id, true)));
-        cases.add(test("many-channels/stack-creates", id -> manyChannels(id, false)));
-        cases.add(test("max-message-size/parley-sends", this::parleySendsLargest));
-        cases.add(test("max-message-size/stack-sends", this::stackSendsLargest));
+        cases.add(test("closing-stream/parley-creates", Set.of("dcep.closing-stream-not-reused",
+                "delivery.closing-stream"),
+                this::closingStreamNotReused));
+        cases.add(test("many-channels/parley-creates", Set.of("many-channels.parley-creates", "dcep.stream-id-parity"),
+                id -> manyChannels(id, true)));
+        cases.add(test("many-channels/stack-creates", Set.of("many-channels.stack-creates", "dcep.stream-id-parity"),
+                id -> manyChannels(id, false)));
+        cases.add(test("max-message-size/parley-sends", Set.of("max-message-size.at-limit"),
+                this::parleySendsLargest));
         for (var offerer : Offerer.values()) {
-            cases.add(test("fingerprint-mismatch/" + offerer + "-offers", id -> fingerprintMismatch(id, offerer)));
+            cases.add(test("max-message-size/past-limit/" + offerer + "-offers",
+                    Set.of("max-message-size.past-limit"), id -> parleySendsPastLimit(id, offerer)));
         }
-        cases.add(test("dtls-1.2-only", this::dtls12Only));
+        cases.add(test("max-message-size/stack-sends", Set.of("max-message-size.announced"),
+                this::stackSendsLargest));
+        for (var tamper : Sdp.Tamper.values()) {
+            for (var offerer : Offerer.values()) {
+                cases.add(test("fingerprint-mismatch/" + tamper + "/" + offerer + "-offers",
+                        Set.of("dtls.fingerprint-mismatch." + tamper), id -> fingerprintMismatch(id, offerer, tamper)));
+            }
+        }
+        cases.add(test("dtls-1.2-only", Set.of("dtls.version", "message.setup-channel"), this::dtls12Only));
+        for (var offerer : Offerer.values()) {
+            tappedCase(cases, "ice-role-on-the-wire/" + offerer + "-offers",
+                    Set.of("ice.role.wire", "ice.role-conflict", "ice.role", "dtls.role", "message.setup-channel"),
+                    id -> iceRoleOnTheWire(id, offerer));
+        }
         stackCases(cases);
         return cases.stream();
+    }
+
+    /// {@return the comparisons a connect case must make: the stack's selected pair only when it reports one}
+    Set<String> connectRows() {
+        var rows = new HashSet<>(Set.of("message.setup-channel", "dcep.stream-id-parity", "dtls.role", "ice.role"));
+        if (reportsSelectedPair()) {
+            rows.add("ice.selected-pair");
+        }
+        return Set.copyOf(rows);
+    }
+
+    /// {@return the comparisons a channel case of `kind` must make: its DCEP `decodePrefix` row and stream-id parity
+    /// for an in-band channel, and delivery both ways}
+    static Set<String> channelRows(Kind kind, String decodePrefix) {
+        var rows = new HashSet<>(Set.of("delivery." + kind.name() + ".parley-to-stack",
+                "delivery." + kind.name() + ".stack-to-parley"));
+        if (kind.negotiatedId().isEmpty()) {
+            rows.add(decodePrefix + kind.name());
+            rows.add("dcep.stream-id-parity");
+        }
+        return Set.copyOf(rows);
     }
 
     @AfterAll
@@ -282,10 +401,30 @@ abstract class PeerStackInterop {
         return Configuration.builder().tcpCandidates(false);
     }
 
+    /// {@return `builder` with the handshake timeout of a case whose connection must fail}
+    static Configuration.Builder refusing(Configuration.Builder builder) {
+        return builder.handshakeTimeout(REFUSAL_HANDSHAKE_TIMEOUT);
+    }
+
+    /// Waits until Parley's connection fails or connects, for the handshake timeout of [#refusing] and its margin.
+    static void awaitRefusalOutcome(ParleyEnd parley) throws InterruptedException {
+        parley.await(PeerConnectionEvent.ConnectionStateChanged.class,
+                event -> event.state() == PeerConnectionState.FAILED
+                        || event.state() == PeerConnectionState.CONNECTED,
+                REFUSAL_HANDSHAKE_TIMEOUT.plus(REFUSAL_MARGIN));
+    }
+
     /// Connects Parley and the stack, `offerer` creating the in-band channel `setup` before its offer (an offer needs
-    /// a data channel section), and waits until both report `connected`.
+    /// a data channel section); when the stack offers, Parley creates the in-band channel `early` before it applies
+    /// the offer, so both sides have a channel whose stream id waits for the DTLS role.
     Session open(String id, Offerer offerer, UnaryOperator<Configuration.Builder> configure, List<String> extra)
             throws Exception {
+        return open(id, offerer, configure, extra, Signalling.DIRECT);
+    }
+
+    /// Connects as [#open(String, Offerer, UnaryOperator, List)], the descriptions passing through `signalling`.
+    Session open(String id, Offerer offerer, UnaryOperator<Configuration.Builder> configure, List<String> extra,
+                 Signalling signalling) throws Exception {
         var arguments = new ArrayList<>(arguments());
         arguments.addAll(extra);
         var driver = StackDriver.start(stack(), id, arguments);
@@ -296,13 +435,15 @@ abstract class PeerStackInterop {
             String answer;
             if (offerer == Offerer.PARLEY) {
                 parley.createDataChannel("setup", DataChannelInit.reliable());
-                offer = parley.offer();
-                answer = driver.call("answer", "answer", "sdp", StackDriver.text(offer)).text("sdp");
+                offer = signalling.toStack().apply(parley.offer());
+                answer = signalling.toParley().apply(driver.call("answer", "answer", "sdp", StackDriver.text(offer))
+                        .text("sdp"));
                 parley.accept(answer);
             } else {
                 driver.call("created", "channel", Kind.all().getFirst().fields("setup"));
-                offer = driver.call("offer", "offer").text("sdp");
-                answer = parley.answer(offer);
+                offer = signalling.toParley().apply(driver.call("offer", "offer").text("sdp"));
+                parley.createDataChannel("early", DataChannelInit.reliable());
+                answer = signalling.toStack().apply(parley.answer(offer));
                 driver.call("accepted", "accept", "sdp", StackDriver.text(answer));
             }
             return new Session(id, driver, parley, offerer, offer, answer);
@@ -318,7 +459,13 @@ abstract class PeerStackInterop {
     /// Connects, as [#open(String, Offerer, UnaryOperator, List)], and waits for `connected` on both sides.
     Session connected(String id, Offerer offerer, UnaryOperator<Configuration.Builder> configure, List<String> extra)
             throws Exception {
-        var session = open(id, offerer, configure, extra);
+        return connected(id, offerer, configure, extra, Signalling.DIRECT);
+    }
+
+    /// Connects, as [#open(String, Offerer, UnaryOperator, List, Signalling)], and waits for `connected` on both sides.
+    Session connected(String id, Offerer offerer, UnaryOperator<Configuration.Builder> configure, List<String> extra,
+                      Signalling signalling) throws Exception {
+        var session = open(id, offerer, configure, extra, signalling);
         try {
             session.parley().awaitConnected();
             session.driver().awaitAny("state", event -> event.raw("pc").filter("connected"::equals).isPresent(),
@@ -346,21 +493,171 @@ abstract class PeerStackInterop {
         }
     }
 
-    /// Sends one message each way on `setup`, the channel created before the offer.
+    /// The body of a case run through [#tapped(String, Offerer, TappedBody)].
+    @FunctionalInterface
+    interface TappedBody {
+        void run(Session session, UdpTap tap) throws Exception;
+    }
+
+    /// Connects Parley to the stack, `offerer` offering, with every datagram between the two crossing a [UdpTap]: the
+    /// stack's only candidate reaches Parley as the tap's address, in front of the stack's own UDP host candidate,
+    /// and Parley's description reaches the stack without candidates, so the stack learns Parley's addresses from the
+    /// checks the tap forwards (peer-reflexive, RFC 8445 section 7.3.1.3) and cannot send a check before Parley's
+    /// first one crossed the tap. Checks that Parley's selected pair goes through the tap, sends one message each way
+    /// on `setup`, then runs `body`.
+    void tapped(String id, Offerer offerer, TappedBody body) throws Exception {
+        var tap = new java.util.concurrent.atomic.AtomicReference<UdpTap>();
+        var host = Hosts.requireHostAddress().getHostAddress();
+        var signalling = new Signalling(Sdp::withoutCandidates, description -> {
+            var candidates = Sdp.candidates(description).stream()
+                    .filter(candidate -> candidate.transport().equals("udp") && candidate.type().equals("host"))
+                    .toList();
+            var target = candidates.stream().filter(candidate -> candidate.address().equals(host)).findFirst()
+                    .or(() -> candidates.stream().filter(candidate -> !candidate.address().contains(":")).findFirst())
+                    .orElseThrow(() -> new AssertionError(label() + "'s description has no IPv4 UDP host candidate:\n"
+                            + description));
+            try {
+                tap.set(UdpTap.start(new java.net.InetSocketAddress(target.address(), target.port())));
+            } catch (java.net.SocketException failure) {
+                throw new AssertionError("the tap could not open", failure);
+            }
+            var front = tap.get().address();
+            return Sdp.withOnlyCandidate(description, front.getAddress().getHostAddress(), front.getPort());
+        });
+        try (var session = connected(id, offerer, UnaryOperator.identity(), List.of(), signalling)) {
+            exchangeOnSetup(session);
+            var front = tap.get().address();
+            var remote = session.parley().selectedCandidates()
+                    .orElseThrow(() -> new AssertionError("no selected pair")).get(1);
+            assertEquals(Optional.of(front.getAddress().getHostAddress()), remote.address(),
+                    "Parley's selected pair does not go through the tap");
+            assertEquals(front.getPort(), remote.port(), "Parley's selected pair does not go through the tap");
+            body.run(session, tap.get());
+        } finally {
+            if (tap.get() != null) {
+                tap.get().close();
+            }
+        }
+    }
+
+    /// The ICE role Parley takes from the start, read on the wire: through [#tapped(String, Offerer, TappedBody)],
+    /// the first Binding request Parley sends carries ICE-CONTROLLING when it offered and ICE-CONTROLLED when it
+    /// answered (RFC 8445 sections 6.1.1 and 7.1.3: the offerer controls when both agents are full), every later one
+    /// the same, the stack's requests the counterpart, and neither side answers a request with the 487 Role Conflict
+    /// of RFC 8445 section 7.3.1.1. A role checked only once connected cannot tell a right role from a wrong one that
+    /// a role conflict repaired.
+    void iceRoleOnTheWire(String id, Offerer offerer) throws Exception {
+        tapped(id, offerer, (session, tap) -> {
+            var expected = offerer == Offerer.PARLEY ? IceRole.CONTROLLING : IceRole.CONTROLLED;
+            checkRoles(session, expected, "RFC 8445 6.1.1: the offerer controls when both agents are full");
+            var seen = tap.messages();
+            var own = expected == IceRole.CONTROLLING ? StunReading.ICE_CONTROLLING : StunReading.ICE_CONTROLLED;
+            var other = expected == IceRole.CONTROLLING ? StunReading.ICE_CONTROLLED : StunReading.ICE_CONTROLLING;
+            var parleyRequests = seen.stream()
+                    .filter(each -> each.toServer() && each.message().is(StunReading.BINDING, StunReading.REQUEST))
+                    .toList();
+            assertFalse(parleyRequests.isEmpty(), "the tap saw no Binding request from Parley");
+            for (var index = 0; index < parleyRequests.size(); index++) {
+                var request = parleyRequests.get(index).message();
+                assertTrue(request.attribute(own).isPresent() && request.attribute(other).isEmpty(),
+                        "Parley's Binding request " + index + " of " + parleyRequests.size() + " claims "
+                                + roleClaimed(request) + ", not " + expected + " (RFC 8445 6.1.1, 7.1.3)");
+            }
+            compared(id, "ice.role.wire", "RFC 8445 6.1.1, 7.1.3: the role attribute of Parley's Binding requests, "
+                    + "read by the tap");
+            for (var each : seen) {
+                if (!each.toServer() && each.message().is(StunReading.BINDING, StunReading.REQUEST)) {
+                    assertTrue(each.message().attribute(other).isPresent(), label() + "'s Binding request claims "
+                            + roleClaimed(each.message()) + " while Parley is " + expected);
+                }
+            }
+            var conflicts = seen.stream()
+                    .filter(each -> each.message().is(StunReading.BINDING, StunReading.ERROR)
+                            && each.message().errorCode().orElse(0) == StunReading.ROLE_CONFLICT)
+                    .map(each -> (each.toServer() ? "from Parley" : "from " + label()))
+                    .toList();
+            assertTrue(conflicts.isEmpty(), "487 Role Conflict responses crossed the tap " + conflicts
+                    + " (RFC 8445 7.3.1.1): a side took the wrong role at first");
+            compared(id, "ice.role-conflict", "RFC 8445 7.3.1.1: no 487 on the wire, read by the tap");
+        });
+    }
+
+    /// {@return the role attributes a Binding request carries, for a failure message}
+    static String roleClaimed(StunReading.Message request) {
+        var claims = new ArrayList<String>();
+        if (request.attribute(StunReading.ICE_CONTROLLING).isPresent()) {
+            claims.add("ICE-CONTROLLING");
+        }
+        if (request.attribute(StunReading.ICE_CONTROLLED).isPresent()) {
+            claims.add("ICE-CONTROLLED");
+        }
+        return claims.isEmpty() ? "no role" : String.join(" and ", claims);
+    }
+
+    /// Sends one message each way on `setup`, the channel created before the offer, and checks the stream ids of the
+    /// channels created before the DTLS role was known: `setup` and, when the stack offered, Parley's `early`, each
+    /// of the parity RFC 8832 section 6 gives the role its creator ended up with.
     void exchangeOnSetup(Session session) throws Exception {
         var channel = session.parley().awaitChannel("setup");
         assertTrue(channel.awaitOpen(ParleyEnd.TIMEOUT), "setup did not open on Parley's side");
         awaitStackOpen(session, "setup");
+        checkEarlyParity(session);
         var toStack = Payload.generated(true, 32, 1);
         ParleyEnd.send(channel, toStack);
-        var reported = session.driver().awaitCount("message", labelled("setup"), 1, StackDriver.TIMEOUT).getFirst();
-        assertTrue(toStack.matches(reported), "the stack received " + reported.fields() + ", Parley sent " + toStack);
+        var reported = stackReceived(session, "setup", 1);
+        assertEquals(1, reported.size(), "the stack received " + reported.size() + " messages on setup, Parley sent 1");
+        assertTrue(toStack.matches(reported.getFirst()), "the stack received " + reported.getFirst().fields()
+                + ", Parley sent " + toStack);
         compared(session.id(), "message.setup-channel", label() + ": its receive");
         var toParley = Payload.generated(false, 32, 2);
         session.driver().call("sent", "send", concat(new String[]{"label", StackDriver.text("setup")},
                 toParley.fields()));
-        assertEquals(List.of(toParley), session.parley().awaitMessages("setup", 1, ParleyEnd.TIMEOUT));
+        assertEquals(List.of(toParley), parleyReceived(session, "setup", 1));
         compared(session.id(), "message.setup-channel", label() + ": what it was asked to send");
+    }
+
+    /// Checks the stream ids of the channels created before the description that fixed the DTLS role was applied.
+    void checkEarlyParity(Session session) throws Exception {
+        var stackRole = session.parleyRole() == DtlsRole.CLIENT ? DtlsRole.SERVER : DtlsRole.CLIENT;
+        if (session.offerer() == Offerer.PARLEY) {
+            checkParity(session.id(), stackSid(session, "setup"), session.parleyRole(),
+                    "Parley's setup channel, created before its offer, as the stack decoded it");
+            return;
+        }
+        var setup = session.parley().awaitChannel("setup").id()
+                .orElseThrow(() -> new AssertionError("Parley reports no stream id for setup"));
+        checkParity(session.id(), setup, stackRole, "the stack's setup channel, as Parley reports it");
+        var early = session.parley().awaitChannel("early");
+        assertTrue(early.awaitOpen(ParleyEnd.TIMEOUT), "early did not open on Parley's side");
+        awaitStackOpen(session, "early");
+        checkParity(session.id(), stackSid(session, "early"), session.parleyRole(),
+                "Parley's early channel, created before it applied the offer, as the stack decoded it");
+    }
+
+    /// {@return the stream id the stack reports for the channel `label` Parley opened: from its `datachannel` event,
+    /// or its `open` event when the former has none}
+    static int stackSid(Session session, String label) {
+        var announced = session.driver().awaitAny("datachannel", labelled(label), StackDriver.TIMEOUT).number("sid");
+        if (announced.isPresent()) {
+            return announced.get();
+        }
+        return session.driver().awaitAny("open", labelled(label), StackDriver.TIMEOUT).number("sid")
+                .orElseThrow(() -> new AssertionError("the stack reports no stream id for " + label));
+    }
+
+    /// {@return every message the stack reports on `label`, once at least `count` arrived and [#QUIET] passed after}
+    static List<StackDriver.Event> stackReceived(Session session, String label, int count)
+            throws InterruptedException {
+        session.driver().awaitCount("message", labelled(label), count, StackDriver.TIMEOUT);
+        Thread.sleep(QUIET);
+        return session.driver().lines("message", labelled(label));
+    }
+
+    /// {@return every message Parley received on `label`, once at least `count` arrived and [#QUIET] passed after}
+    static List<Payload> parleyReceived(Session session, String label, int count) throws InterruptedException {
+        session.parley().awaitMessages(label, count, ParleyEnd.TIMEOUT);
+        Thread.sleep(QUIET);
+        return session.parley().messages(label);
     }
 
     /// Checks Parley's DTLS role against the answer's `a=setup` and its ICE role against `expectedIce`, and the
@@ -379,6 +676,8 @@ abstract class PeerStackInterop {
             var counterpart = expectedIce == IceRole.CONTROLLING ? "controlled" : "controlling";
             assertEquals(counterpart, stackRole.toLowerCase(Locale.ROOT), "the stack's own ICE role");
             compared(session.id(), "ice.role", label() + ": its own role");
+        } else {
+            comparisons.notCompared(session.id(), "ice.role", label() + " does not report its ICE role");
         }
     }
 
@@ -386,6 +685,7 @@ abstract class PeerStackInterop {
     /// port and protocol are the other's remote ones.
     void checkSelectedPair(Session session) throws Exception {
         if (!reportsSelectedPair()) {
+            comparisons.notCompared(session.id(), "ice.selected-pair", label() + " does not report its selected pair");
             return;
         }
         var stats = session.driver().call("stats", "stats");
@@ -494,36 +794,37 @@ abstract class PeerStackInterop {
     /// Sends [#sequence(int)] both ways on an open channel and checks delivery by the kind's rules: a reliable
     /// ordered channel delivers the exact sequence, a reliable unordered one the same messages in any order, a
     /// partially reliable one a subset without duplicates, in order when ordered (RFC 8831 section 6.1, RFC 3758).
+    ///
+    /// Both directions are judged on every message that arrived by the end, once [#QUIET] passed after the expected
+    /// ones, so a duplicate or an extra that arrives after them is counted.
     void exchange(Session session, String label, DataChannel channel, Kind kind) throws Exception {
         var toStack = sequence(100);
         for (var payload : toStack) {
             ParleyEnd.send(channel, payload);
         }
-        List<StackDriver.Event> reported;
         if (kind.reliable()) {
-            reported = session.driver().awaitCount("message", labelled(label), toStack.size(), StackDriver.TIMEOUT);
+            session.driver().awaitCount("message", labelled(label), toStack.size(), StackDriver.TIMEOUT);
         } else {
             Thread.sleep(LOSS_GRACE);
-            reported = session.driver().lines("message", labelled(label));
         }
-        var stackGot = new ArrayList<Payload>();
-        for (var event : reported) {
-            stackGot.add(identify(event, toStack));
-        }
-        judgeDelivery(toStack, stackGot, kind, "the stack received");
-        compared(session.id(), "delivery." + kind.name() + ".parley-to-stack", label() + ": its receive");
         var toParley = sequence(200);
         for (var payload : toParley) {
             session.driver().call("sent", "send", concat(new String[]{"label", StackDriver.text(label)},
                     payload.fields()));
         }
-        List<Payload> parleyGot;
         if (kind.reliable()) {
-            parleyGot = session.parley().awaitMessages(label, toParley.size(), ParleyEnd.TIMEOUT);
+            session.parley().awaitMessages(label, toParley.size(), ParleyEnd.TIMEOUT);
         } else {
             Thread.sleep(LOSS_GRACE);
-            parleyGot = session.parley().messages(label);
         }
+        Thread.sleep(QUIET);
+        var stackGot = new ArrayList<Payload>();
+        for (var event : session.driver().lines("message", labelled(label))) {
+            stackGot.add(identify(event, toStack));
+        }
+        judgeDelivery(toStack, stackGot, kind, "the stack received");
+        compared(session.id(), "delivery." + kind.name() + ".parley-to-stack", label() + ": its receive");
+        var parleyGot = session.parley().messages(label);
         judgeDelivery(toParley, parleyGot, kind, "Parley received");
         compared(session.id(), "delivery." + kind.name() + ".stack-to-parley", label() + ": what it was asked to "
                 + "send");
@@ -602,6 +903,16 @@ abstract class PeerStackInterop {
                 session.driver().awaitAny("closed", labelled(label), CLOSE_BOUND);
             }
             assertTrue(channel.awaitClosed(CLOSE_BOUND), "Parley's channel did not close within " + CLOSE_BOUND);
+            // Once both sides closed and a quiet period passed, nothing more may have arrived either way
+            Thread.sleep(QUIET);
+            var stackGot = new ArrayList<Payload>();
+            for (var event : session.driver().lines("message", labelled(label))) {
+                stackGot.add(identify(event, burst));
+            }
+            assertEquals(closer == Offerer.PARLEY ? burst : List.of(), stackGot,
+                    "everything the stack received on the closed channel");
+            assertEquals(closer == Offerer.STACK ? burst : List.of(), session.parley().messages(label),
+                    "everything Parley received on the closed channel");
             compared(id, "close." + closer + "-closes", label() + ": its closed event and receive");
         }
     }
@@ -651,11 +962,61 @@ abstract class PeerStackInterop {
             assertEquals(fresh, stackGot, "the stack received on the reused stream");
             assertEquals(fresh, session.parley().awaitMessages("gen-2", fresh.size(), ParleyEnd.TIMEOUT),
                     "Parley received on the reused stream");
-            Thread.sleep(500);
+            Thread.sleep(QUIET);
             assertEquals(fresh.size(), session.driver().lines("message", labelled("gen-2")).size(),
                     "the stack received more on the reused stream than was sent on it");
             assertEquals(fresh, session.parley().messages("gen-2"), "Parley received more on the reused stream");
             compared(id, "reopen." + closer + "-closes", label() + ": its receive on the reused stream");
+        }
+    }
+
+    /// Parley closes an in-band channel it opened and at once, before the close is done, creates another: the new
+    /// channel must not take the stream id of the closing one, which is free again only once its reset is done both
+    /// ways (RFC 8831 section 6.7, RFC 6525), as the stack's own `datachannel` reports show, and neither channel may
+    /// deliver the other's messages. The case cannot judge, and is skipped with the reason, when the close was done
+    /// before the second channel was created.
+    void closingStreamNotReused(String id) throws Exception {
+        try (var session = connected(id, Offerer.PARLEY)) {
+            var first = session.parley().createDataChannel("closing-1", DataChannelInit.reliable());
+            var firstSid = stackSid(session, "closing-1");
+            assertTrue(first.awaitOpen(ParleyEnd.TIMEOUT), "closing-1 did not open on Parley's side");
+            awaitStackOpen(session, "closing-1");
+            var before = Payload.generated(false, 100, 850);
+            ParleyEnd.send(first, before);
+            awaitStackCount(session, "closing-1", 1);
+            first.close();
+            var second = session.parley().createDataChannel("closing-2", DataChannelInit.reliable());
+            var done = first.readyState() == DataChannelState.CLOSED
+                    || session.driver().saw("closed", labelled("closing-1"));
+            org.junit.jupiter.api.Assumptions.assumeFalse(done, "closing-1 was closed before closing-2 was created, "
+                    + "so its stream id was free again");
+            var secondSid = stackSid(session, "closing-2");
+            assertTrue(secondSid != firstSid, "closing-2 took stream id " + secondSid + " of closing-1 while closing-1 "
+                    + "was still closing (RFC 8831 6.7: a stream is reused once its reset is done), as "
+                    + label() + " decoded it");
+            compared(id, "dcep.closing-stream-not-reused", label() + ": the stream ids it decoded, RFC 8831 6.7");
+            assertTrue(second.awaitOpen(ParleyEnd.TIMEOUT), "closing-2 did not open on Parley's side");
+            awaitStackOpen(session, "closing-2");
+            var toStack = Payload.generated(false, 100, 851);
+            ParleyEnd.send(second, toStack);
+            var toParley = Payload.generated(false, 100, 852);
+            session.driver().call("sent", "send", concat(new String[]{"label", StackDriver.text("closing-2")},
+                    toParley.fields()));
+            awaitStackCount(session, "closing-2", 1);
+            session.parley().awaitMessages("closing-2", 1, ParleyEnd.TIMEOUT);
+            assertTrue(first.awaitClosed(CLOSE_BOUND), "closing-1 did not close on Parley's side");
+            session.driver().awaitAny("closed", labelled("closing-1"), CLOSE_BOUND);
+            Thread.sleep(QUIET);
+            var onFirst = session.driver().lines("message", labelled("closing-1"));
+            assertEquals(1, onFirst.size(), "the stack received " + onFirst.size() + " messages on closing-1, Parley "
+                    + "sent 1 before closing it");
+            assertTrue(before.matches(onFirst.getFirst()), "closing-1 delivered " + onFirst.getFirst().fields());
+            assertEquals(List.of(), session.parley().messages("closing-1"), "Parley received on closing-1");
+            var onSecond = session.driver().lines("message", labelled("closing-2"));
+            assertEquals(1, onSecond.size(), "the stack received " + onSecond.size() + " messages on closing-2");
+            assertTrue(toStack.matches(onSecond.getFirst()), "closing-2 delivered " + onSecond.getFirst().fields());
+            assertEquals(List.of(toParley), session.parley().messages("closing-2"), "Parley received on closing-2");
+            compared(id, "delivery.closing-stream", label() + ": its receive on both channels");
         }
     }
 
@@ -704,13 +1065,19 @@ abstract class PeerStackInterop {
                 assertTrue(Payload.generated(false, 100, 600 + index).matches(reported.getFirst()),
                         label + " delivered another channel's message: " + reported.getFirst().fields());
             }
+            Thread.sleep(QUIET);
+            for (var index = 0; index < count; index++) {
+                var label = "m-" + index;
+                assertEquals(1, session.driver().lines("message", labelled(label)).size(),
+                        label + " delivered more than one message");
+            }
             compared(id, "many-channels." + (parleyCreates ? "parley" : "stack") + "-creates",
                     label() + ": its channels and receive");
         }
     }
 
-    /// Parley sends a message of exactly the stack's `a=max-message-size` (RFC 8841 section 6.1: 65536 when absent),
-    /// which must arrive whole, and refuses one byte more, which it must not send.
+    /// Parley sends a message of exactly the stack's own `a=max-message-size` (RFC 8841 section 6.1: 65536 when
+    /// absent), capped at [#LARGEST_SENT], which must arrive whole.
     void parleySendsLargest(String id) throws Exception {
         try (var session = connected(id, Offerer.PARLEY)) {
             var limit = session.stackMaxMessageSize();
@@ -720,20 +1087,56 @@ abstract class PeerStackInterop {
             awaitStackOpen(session, "large");
             var largest = Payload.generated(false, size, 700);
             ParleyEnd.send(channel, largest);
-            var reported = session.driver().awaitCount("message", labelled("large"), 1, StackDriver.TIMEOUT);
+            var reported = stackReceived(session, "large", 1);
+            assertEquals(1, reported.size(), "the stack received " + reported.size() + " messages, Parley sent 1");
             assertTrue(largest.matches(reported.getFirst()), "the stack received " + reported.getFirst().fields()
                     + ", Parley sent " + largest);
             compared(id, "max-message-size.at-limit", label() + ": its receive of its own a=max-message-size");
-            if (limit.isPresent() && limit.getAsInt() <= LARGEST_SENT) {
-                var tooLarge = Payload.generated(false, limit.getAsInt() + 1, 701);
-                assertThrows(IllegalArgumentException.class, () -> ParleyEnd.send(channel, tooLarge),
-                        "Parley sent a message larger than the peer's a=max-message-size (RFC 8841 6.1)");
-                Thread.sleep(500);
-                assertEquals(1, session.driver().lines("message", labelled("large")).size(),
-                        "the stack received the refused message");
-                compared(id, "max-message-size.past-limit", "RFC 8841 6.1, the stack's a=max-message-size");
-            }
         }
+    }
+
+    /// The stack's description reaches Parley with its `a=max-message-size` lowered to at most
+    /// [#LOWERED_MAX_MESSAGE_SIZE]: Parley sends a message of exactly that size, which must arrive whole, and refuses
+    /// one byte more, which must never reach the stack (RFC 8841 section 6.1; the W3C `send()` throws a `TypeError`
+    /// for a message larger than the peer's maximum). The stack itself accepts more, so only Parley's own check keeps
+    /// the larger message off the wire.
+    void parleySendsPastLimit(String id, Offerer offerer) throws Exception {
+        var signalling = new Signalling(UnaryOperator.identity(), PeerStackInterop::lowerMaxMessageSize);
+        try (var session = connected(id, offerer, UnaryOperator.identity(), List.of(), signalling)) {
+            var limit = session.stackMaxMessageSize()
+                    .orElseThrow(() -> new AssertionError("the lowered description has no limit"));
+            assertTrue(limit > 0 && limit <= LOWERED_MAX_MESSAGE_SIZE, "the lowered a=max-message-size: " + limit);
+            var channel = session.parley().createDataChannel("large", DataChannelInit.reliable());
+            assertTrue(channel.awaitOpen(ParleyEnd.TIMEOUT), "the channel did not open on Parley's side");
+            awaitStackOpen(session, "large");
+            var largest = Payload.generated(false, limit, 703);
+            ParleyEnd.send(channel, largest);
+            awaitStackCount(session, "large", 1);
+            var tooLarge = Payload.generated(false, limit + 1, 704);
+            assertThrows(IllegalArgumentException.class, () -> ParleyEnd.send(channel, tooLarge),
+                    "Parley sent " + (limit + 1) + " bytes to a peer whose a=max-message-size is " + limit
+                            + " (RFC 8841 6.1)");
+            Thread.sleep(QUIET);
+            var reported = session.driver().lines("message", labelled("large"));
+            assertEquals(1, reported.size(), "the stack received " + reported.size() + " messages, of which Parley "
+                    + "was allowed to send 1");
+            assertTrue(largest.matches(reported.getFirst()), "the stack received " + reported.getFirst().fields()
+                    + ", Parley sent " + largest);
+            compared(id, "max-message-size.past-limit", "RFC 8841 6.1, the lowered a=max-message-size");
+        }
+    }
+
+    /// {@return `sdp` with its `a=max-message-size` lowered to at most [#LOWERED_MAX_MESSAGE_SIZE]: its own value
+    /// (65536 when absent, RFC 8841 section 6.1; `0`, no limit) when that is lower}
+    static String lowerMaxMessageSize(String sdp) {
+        var own = Sdp.attribute(sdp, "max-message-size").map(Long::parseLong).orElse(RFC_8841_DEFAULT_MAX_MESSAGE_SIZE);
+        var lowered = own == 0 ? LOWERED_MAX_MESSAGE_SIZE : Math.min(own, LOWERED_MAX_MESSAGE_SIZE);
+        return Sdp.withAttribute(sdp, "max-message-size", String.valueOf(lowered));
+    }
+
+    /// Waits until the stack reports at least `count` messages on `label`.
+    static void awaitStackCount(Session session, String label, int count) {
+        session.driver().awaitCount("message", labelled(label), count, StackDriver.TIMEOUT);
     }
 
     /// The stack sends a message of Parley's announced `a=max-message-size`, capped at [#LARGEST_SENT]: Parley must
@@ -749,43 +1152,60 @@ abstract class PeerStackInterop {
             var largest = Payload.generated(false, size, 702);
             session.driver().call("sent", "send", concat(new String[]{"label", StackDriver.text("large")},
                     largest.fields()));
-            assertEquals(List.of(largest), session.parley().awaitMessages("large", 1, ParleyEnd.TIMEOUT),
+            assertEquals(List.of(largest), parleyReceived(session, "large", 1),
                     "Parley received the largest message it announced");
             compared(id, "max-message-size.announced", "RFC 8841 6.1, Parley's own a=max-message-size");
         }
     }
 
-    /// The stack's description reaches Parley with its `a=fingerprint` altered in one byte: the certificate the stack
+    /// The stack's description reaches Parley with its `a=fingerprint` altered by `tamper`: the certificate the stack
     /// presents no longer matches, so Parley must end the DTLS handshake and never connect (RFC 5763 section 6.7.1,
-    /// RFC 8122 section 5), and the stack must never see a channel open.
-    void fingerprintMismatch(String id, Offerer offerer) throws Exception {
+    /// RFC 8122 section 5: the whole fingerprint, hash function and every byte, must match), and the stack must never
+    /// see a channel open.
+    ///
+    /// A fingerprint whose hash function or length changed may be refused with the description already, which
+    /// `setRemoteDescription` reports as the W3C `InvalidAccessError` or `OperationError`; one whose bytes changed is
+    /// well formed and must be accepted with it, since only the handshake can tell it from the right one.
+    void fingerprintMismatch(String id, Offerer offerer, Sdp.Tamper tamper) throws Exception {
         var driver = StackDriver.start(stack(), id, arguments());
-        try (driver; var parley = ParleyEnd.create(configuration().build())) {
+        try (driver; var parley = ParleyEnd.create(refusing(configuration()).build())) {
             DataChannel setup = null;
-            if (offerer == Offerer.PARLEY) {
-                setup = parley.createDataChannel("setup", DataChannelInit.reliable());
-                var offer = parley.offer();
-                var answer = driver.call("answer", "answer", "sdp", StackDriver.text(offer)).text("sdp");
-                parley.accept(Sdp.alterFingerprint(answer));
-            } else {
-                driver.call("created", "channel", Kind.all().getFirst().fields("setup"));
-                var offer = driver.call("offer", "offer").text("sdp");
-                var answer = parley.answer(Sdp.alterFingerprint(offer));
-                driver.call("accepted", "accept", "sdp", StackDriver.text(answer));
+            RuntimeException refusal = null;
+            try {
+                if (offerer == Offerer.PARLEY) {
+                    setup = parley.createDataChannel("setup", DataChannelInit.reliable());
+                    var offer = parley.offer();
+                    var answer = driver.call("answer", "answer", "sdp", StackDriver.text(offer)).text("sdp");
+                    parley.accept(Sdp.alterFingerprint(answer, tamper));
+                } else {
+                    driver.call("created", "channel", Kind.all().getFirst().fields("setup"));
+                    var offer = driver.call("offer", "offer").text("sdp");
+                    var answer = parley.answer(Sdp.alterFingerprint(offer, tamper));
+                    driver.call("accepted", "accept", "sdp", StackDriver.text(answer));
+                }
+            } catch (IllegalStateException | IllegalArgumentException refused) {
+                refusal = refused;
             }
-            parley.await(PeerConnectionEvent.ConnectionStateChanged.class,
-                    event -> event.state() == PeerConnectionState.FAILED
-                            || event.state() == PeerConnectionState.CONNECTED, ParleyEnd.TIMEOUT);
+            var wellFormed = tamper == Sdp.Tamper.FIRST_BYTE || tamper == Sdp.Tamper.MIDDLE_BYTE
+                    || tamper == Sdp.Tamper.LAST_BYTE;
+            if (refusal != null && wellFormed) {
+                throw new AssertionError("Parley refused a description whose fingerprint is well formed (" + tamper
+                        + "); only the handshake can tell it from the certificate's", refusal);
+            }
+            if (refusal == null) {
+                awaitRefusalOutcome(parley);
+            }
             assertFalse(parley.raised(PeerConnectionEvent.ConnectionStateChanged.class,
                     event -> event.state() == PeerConnectionState.CONNECTED),
-                    "Parley connected to a peer whose certificate does not match its a=fingerprint");
+                    "Parley connected to a peer whose certificate does not match its a=fingerprint (" + tamper + ")");
             if (setup != null) {
                 assertFalse(openedWithin(setup, Duration.ofSeconds(1)), "Parley's setup channel opened");
             }
             assertFalse(parley.raised(PeerConnectionEvent.RemoteDataChannel.class, event -> true),
                     "Parley saw the stack's channel");
             assertFalse(driver.saw("open", labelled("setup")), "the stack saw the setup channel open");
-            compared(id, "dtls.fingerprint-mismatch", "RFC 5763 6.7.1, RFC 8122 5");
+            compared(id, "dtls.fingerprint-mismatch." + tamper, refusal == null ? "RFC 5763 6.7.1, RFC 8122 5"
+                    : "RFC 8122 5, refused with the description");
         }
     }
 

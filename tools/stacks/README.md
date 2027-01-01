@@ -49,7 +49,10 @@ first line, which `install.sh` and the tests compare with the table.
 ## Driver protocol
 
 A driver reads commands on standard input and writes events on standard output, one per line; standard error is its
-log, which the tests keep under `target/stacks/`. A line is a verb and `key=value` fields. Text values (labels,
+log, which the tests keep under `target/stacks/`, beside a transcript (`<log>.events`) of every line the driver wrote
+and every command it was sent, each with the milliseconds since it started. The pion driver logs every pion scope
+(ICE, DTLS, SCTP, data channels) at info level at least; pion/logging's own `PION_LOG_DEBUG` and `PION_LOG_TRACE`
+(a comma-separated list of scopes, or `all`) raise it. A line is a verb and `key=value` fields. Text values (labels,
 protocols, descriptions, error messages) are Base64 of their UTF-8 bytes, message data is Base64, flags are `0` or
 `1`, and an absent number is `-`.
 

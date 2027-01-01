@@ -24,8 +24,10 @@ import java.util.function.Predicate;
 /// absent numbers `-`.
 ///
 /// The driver's standard output is read on a thread of its own into the list of [Event]s; its standard error goes to
-/// a log under `target/stacks/`, which a failing assertion names. [#close()] asks the driver to quit and destroys it
-/// if it has not exited a few seconds later.
+/// a log under `target/stacks/`, which a failing assertion names. Every line the driver wrote and every command it was
+/// sent is kept beside that log, in `<log>.events`, each with the milliseconds since the driver started and `<` for a
+/// line read or `>` for a command, so a failure in CI can be read from what the stack reported. [#close()] asks the
+/// driver to quit and destroys it if it has not exited a few seconds later.
 final class StackDriver implements AutoCloseable {
     /// How long a step waits for the driver's answer or event.
     static final Duration TIMEOUT = Duration.ofSeconds(30);
@@ -82,15 +84,20 @@ final class StackDriver implements AutoCloseable {
     private final Process process;
     private final BufferedWriter input;
     private final Path log;
+    private final Path transcript;
+    private final BufferedWriter transcriptWriter;
+    private final long startNanos = System.nanoTime();
     private final List<Event> events = new ArrayList<>();
     private final Object monitor = new Object();
     private Event ready;
     private boolean ended;
 
-    private StackDriver(String stack, Process process, Path log) {
+    private StackDriver(String stack, Process process, Path log, Path transcript) throws IOException {
         this.stack = stack;
         this.process = process;
         this.log = log;
+        this.transcript = transcript;
+        this.transcriptWriter = Files.newBufferedWriter(transcript, StandardCharsets.UTF_8);
         this.input = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));
         Thread.ofPlatform().daemon(true).name("stack-" + stack + "-out").start(this::read);
     }
@@ -129,8 +136,15 @@ final class StackDriver implements AutoCloseable {
         var directory = Path.of("target", "stacks");
         Files.createDirectories(directory);
         var log = directory.resolve(stack + "-" + name.replaceAll("[^A-Za-z0-9._-]", "_") + ".log");
+        var transcript = log.resolveSibling(log.getFileName() + ".events");
         var process = new ProcessBuilder(command).redirectError(log.toFile()).start();
-        var driver = new StackDriver(stack, process, log);
+        StackDriver driver;
+        try {
+            driver = new StackDriver(stack, process, log, transcript);
+        } catch (IOException | RuntimeException failure) {
+            process.destroyForcibly();
+            throw failure;
+        }
         try {
             driver.ready = driver.awaitAny("ready", event -> true, TIMEOUT);
         } catch (Throwable failure) {
@@ -150,6 +164,25 @@ final class StackDriver implements AutoCloseable {
         return log;
     }
 
+    /// {@return the transcript of every line the driver wrote and every command it was sent}
+    Path transcript() {
+        return transcript;
+    }
+
+    /// Appends one line to the transcript; a transcript that cannot be written loses the line, never the case.
+    private void transcribe(char direction, String line) {
+        synchronized (transcriptWriter) {
+            try {
+                var millis = (System.nanoTime() - startNanos) / 1_000_000;
+                transcriptWriter.write("+" + millis + " " + direction + " " + line);
+                transcriptWriter.newLine();
+                transcriptWriter.flush();
+            } catch (IOException closed) {
+                // the driver was closed; nothing more is recorded
+            }
+        }
+    }
+
     private void read() {
         try (var reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
@@ -157,6 +190,7 @@ final class StackDriver implements AutoCloseable {
                 if (line.isBlank()) {
                     continue;
                 }
+                transcribe('<', line.strip());
                 var words = line.strip().split(" ");
                 var fields = new LinkedHashMap<String, String>();
                 for (var index = 1; index < words.length; index++) {
@@ -190,6 +224,7 @@ final class StackDriver implements AutoCloseable {
         for (var index = 0; index + 1 < fields.length; index += 2) {
             line.append(' ').append(fields[index]).append('=').append(fields[index + 1]);
         }
+        transcribe('>', line.toString());
         synchronized (input) {
             input.write(line.append('\n').toString());
             input.flush();
@@ -342,6 +377,13 @@ final class StackDriver implements AutoCloseable {
         } catch (InterruptedException interrupted) {
             process.destroyForcibly();
             Thread.currentThread().interrupt();
+        }
+        synchronized (transcriptWriter) {
+            try {
+                transcriptWriter.close();
+            } catch (IOException ignored) {
+                // nothing more to record
+            }
         }
     }
 }
