@@ -1,0 +1,1 @@
+candidatU:2 1 UDP 1694498815 198.51.100.7 61665 typ sa=crflandx

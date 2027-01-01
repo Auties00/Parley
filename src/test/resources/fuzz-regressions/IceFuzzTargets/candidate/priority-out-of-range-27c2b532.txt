@@ -1,0 +1,1 @@
+candidat1Ce 1 UDP 5130706431 192.0.2.1 54321 typ host

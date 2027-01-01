@@ -1,0 +1,1 @@
+candidate:2 1 UDP :69448815 19!.51.100.7 61665 typ srflx raddr 192*0.2.1 rport 543||||21

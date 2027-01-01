@@ -1,0 +1,1 @@
+candidate:2 1 UDP 1694498815 198.50.100.7 61265 typ srflx raddv 192.0.2.0 rport 54!21
