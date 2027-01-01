@@ -931,9 +931,13 @@ abstract class PeerStackInterop {
             var old = sequence(400).stream().filter(payload -> payload.data().length > 0).limit(6).toList();
             for (var payload : old) {
                 ParleyEnd.send(first, payload);
-                session.driver().send("send", concat(new String[]{"label", StackDriver.text("gen-1")},
+                session.driver().call("sent", "send", concat(new String[]{"label", StackDriver.text("gen-1")},
                         payload.fields()));
             }
+            // Both sides hold the old stream's messages before it closes: a send the stack makes while the close
+            // crosses it may fail on its side, which is not what this case judges (the reset-crossing cases do)
+            awaitStackCount(session, "gen-1", old.size());
+            session.parley().awaitMessages("gen-1", old.size(), ParleyEnd.TIMEOUT);
             if (closer == Offerer.PARLEY) {
                 first.close();
             } else {
