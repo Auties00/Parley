@@ -71,6 +71,7 @@ which escape their targets as findings and are listed with the known bugs until 
 | `TraceFuzzTargets.icePair` | two ICE agents over the trace harness's network (structured) | the rules of `IcePairSubject`: a clean path connects (RFC 8445 6.1.4); a connected agent puts every accepted datagram on the wire once (RFC 8445 12.1); data arrives intact, at most as often as the network delivered it, at least as often as it delivered it to a connected receiver (RFC 8445 12), and at least once where nothing could lose it; consent outlasts outages shorter than 20 s (RFC 7675 5.1); closed agents leave no socket open and send nothing |
 | `TraceFuzzTargets.jsepPair` | two peer connections negotiating through a signaling channel the trace drives (structured): offers, answers, provisional answers, rollbacks, glare, replaced offers, ICE restarts and transceiver changes | the rules of `JsepSequenceSubject` and `JsepRules`, read on an independent SDP reading: RFC 3264 sections 6, 6.1, 8 and 8.3.2, RFC 8285 sections 5 and 7, RFC 8839 section 5.4, RFC 8842 sections 5.3 and 5.5, RFC 9143 sections 7.3, 7.5.3 and 9.1, RFC 9429 sections 4.2, 5.2.2, 5.3.1, 5.3.2, 5.4 to 5.7, the W3C negotiation-needed and signaling-state algorithms |
 | `TraceFuzzTargets.iceSequence` | two ICE agents behind RFC 4787 NATs with a STUN and TURN server, through restarts, handovers, rebindings, outages, role changes, TURN nonce and server restarts and closes (structured) | the ICE wire monitor (`harness.trace.ice.IceWireMonitor`: STUN layout, check and response integrity, pacing, retransmission, consent once, interval, randomization and expiry, role conflicts, bad ports, TURN auth, 401 and 438 retries, permissions, channels, lifetimes, deallocation on close, quiet after close) and the API rules of `IceSequenceSubject` (PAC, W3C states, candidate priorities and foundations, data intact, liveness on mirrored pairs where the NAT model gives a path) |
+| `TraceFuzzTargets.dtlsSrtp` | a DTLS association with SRTP over the trace harness's datagram pairs (structured): data, RTP across `2^16`, resends, index reuse, KeyUpdate, rekey, migration, restart, SSRC churn, close | the rules of `DtlsSrtpSubject`: delivered once or lost (RFC 6347 4.1.2.6, RFC 9147 8, RFC 3711 3.3.1 and Appendix A), no replay, both ends agree on keys and indexes, no keystream reuse (RFC 3711 9.1, RFC 7714 8.4), retired keys decrypt nothing, the handshake within twice the RFC 9147 5.8.2 timer bound |
 | `SFrameFuzzTargets.decrypt`, `header` | `SFrameContext.decrypt`, the RFC 9605 header codec | the RFC 9605 Appendix C.3 ciphertexts decrypt to its plaintext; a frame decrypts once; the header of section 4.3 read independently |
 
 A DTLS handshake message target does not replace the message outright. It runs a whole handshake between a Parley
@@ -130,6 +131,15 @@ mvn test -Dtest=TraceReplayTest -Dparley.trace.replay=target/trace/ice-pair/<che
 
 Copied to `src/test/resources/trace-regressions/<subject>/`, a trace file is replayed by every build (`TraceReplayTest`),
 and the text of a trace file is also an input of the subject's fuzz target.
+
+The subjects are `IcePairSubject` (two ICE agents), `IceSequenceSubject` (two ICE agents behind NATs, with or without a
+TURN server), `JsepSequenceSubject` (two peer connections negotiating) and `DtlsSrtpSubject` (a DTLS 1.2 or 1.3
+association with SRTP keyed by it, over datagram pairs a step can migrate between). The DTLS subject reads every
+datagram either side sends and receives with readings of its own (record headers by RFC 6347 4.1 and RFC 9147 4, the
+RTP header in the clear) and judges each arrival as the RFCs require: a record or packet must be delivered when its
+datagram arrives in time and in its window, must never be delivered twice, and keys and indexes must agree on both ends.
+Its campaign also writes `target/harness/trace-dtls-srtp-rules.tsv`, how many times each rule judged something, and
+fails when a rule judged nothing.
 
 The JSEP subject (`peer.JsepSequenceSubject`) goes on after a broken rule and reports every check its run broke as one
 failure, named by the checks joined with `+`, so that a known broken rule does not hide a new one: shrinking keeps the

@@ -17,9 +17,11 @@ import java.util.concurrent.atomic.AtomicReference;
 ///
 /// The run happens on a thread of its own inside the scenario's [TraceRandom] scope, so every thread the run creates
 /// draws Parley's randomness from the scenario's seed. The caller waits for it at most the budget, in real time: a
-/// run still going then is a `watchdog.hang` failure, or `watchdog.deadlock` when the JVM finds deadlocked threads, as
-/// the hang watchdog of the suite would report it, with a dump of every thread written to `target/trace/dumps`. The
-/// hung thread is interrupted and left behind. Deadlocked threads found after a run that ended are a failure too.
+/// run still going then is a `watchdog.hang` failure, or `watchdog.deadlock` when the JVM finds deadlocked threads
+/// within a second, as the hang watchdog of the suite would report it, with a dump of every thread written to
+/// `target/trace/dumps`; the message names where the deadlocked threads wait, or, for a hang, the threads that wait for
+/// a lock another thread holds, so a known-failure row can name the symptom without the dump. The hung thread is
+/// interrupted and left behind. Deadlocked threads found after a run that ended are a failure too.
 ///
 /// Left-behind threads pile up in the test JVM, so they are capped: while [#MAX_LEFT_BEHIND] of them are still alive, a
 /// run does not start and fails at once as `watchdog.left-behind`, naming them. Every scenario then still gets a
@@ -74,6 +76,8 @@ public final class TraceRunner {
             return new TraceResult(scenario, Optional.of(failure), new TraceLog(() -> 0), seeded, 0, 0);
         }
         var before = deadlocked();
+        var waitingBefore = java.util.Arrays.stream(lockWaiters(java.util.Set.of())).boxed()
+                .collect(java.util.stream.Collectors.toSet());
         var context = new AtomicReference<TraceContext>();
         var failure = new AtomicReference<TraceFailure>();
         var thread = Thread.ofPlatform().daemon().name("trace-" + subject.name() + "-" + RUNS.incrementAndGet())
@@ -82,10 +86,19 @@ public final class TraceRunner {
         thread.join(budget);
         if (thread.isAlive()) {
             var deadlocked = newlyDeadlocked(before);
+            // a cycle that closes as the budget ends, under a load that kept its threads busy until then, is found a
+            // moment later: look again for a second before calling the run a hang
+            for (var look = 0; deadlocked == null && look < 10; look++) {
+                Thread.sleep(100);
+                deadlocked = newlyDeadlocked(before);
+            }
+            var waiting = deadlocked == null ? lockWaiters(waitingBefore) : null;
             var dump = dump(subject.name());
             var check = deadlocked == null ? "watchdog.hang" : "watchdog.deadlock";
             failure.compareAndSet(null, new TraceFailure(check, "the run did not end within " + budget.toSeconds()
-                    + " s of real time" + (deadlocked == null ? "" : ", " + deadlocked.length + " threads deadlocked")
+                    + " s of real time" + (deadlocked != null ? ", " + deadlocked.length + " threads deadlocked"
+                    + waitSites(deadlocked) : waiting.length == 0 ? "" : ", " + waiting.length + " threads waiting"
+                    + " on locks other threads hold" + waitSites(waiting))
                     + "; thread dump " + dump, null));
             thread.interrupt();
             thread.join(Duration.ofSeconds(2));
@@ -98,7 +111,8 @@ public final class TraceRunner {
             var deadlocked = newlyDeadlocked(before);
             if (deadlocked != null) {
                 failure.set(new TraceFailure("watchdog.deadlock", deadlocked.length
-                        + " threads deadlocked after the run; thread dump " + dump(subject.name()), null));
+                        + " threads deadlocked after the run" + waitSites(deadlocked) + "; thread dump "
+                        + dump(subject.name()), null));
             }
         }
         var ran = context.get();
@@ -171,6 +185,52 @@ public final class TraceRunner {
         } catch (Throwable thrown) {
             failure.compareAndSet(null, TraceFailure.of(thrown));
         }
+    }
+
+    /// {@return the threads that wait in Parley's main code for a lock another thread holds, but those of
+    /// `before`}: in a hang the JVM finds no cycle in, they say where the run is stuck
+    private static long[] lockWaiters(java.util.Set<Long> before) {
+        var ids = new java.util.ArrayList<Long>();
+        for (var info : ManagementFactory.getThreadMXBean().dumpAllThreads(true, true)) {
+            if (info.getLockOwnerId() < 0 || before.contains(info.getThreadId())) {
+                continue;
+            }
+            for (var frame : info.getStackTrace()) {
+                var name = frame.getClassName();
+                if (name.startsWith("com.github.auties00.parley.")
+                        && !name.startsWith("com.github.auties00.parley.harness.")) {
+                    ids.add(info.getThreadId());
+                    break;
+                }
+            }
+        }
+        return ids.stream().mapToLong(Long::longValue).toArray();
+    }
+
+    /// {@return where deadlocked threads wait: the first frame of Parley's main code in each one's stack, outside
+    /// the harness, sorted and with a count, such as ` at DtlsConnection.onLowerPacket(DtlsConnection.java:1025) x2`},
+    /// so a known-failure row can name the cycle exactly
+    static String waitSites(long[] ids) {
+        var sites = new java.util.TreeMap<String, Integer>();
+        for (var info : ManagementFactory.getThreadMXBean().getThreadInfo(ids, Integer.MAX_VALUE)) {
+            if (info == null) {
+                continue;
+            }
+            for (var frame : info.getStackTrace()) {
+                var name = frame.getClassName();
+                if (name.startsWith("com.github.auties00.parley.")
+                        && !name.startsWith("com.github.auties00.parley.harness.")) {
+                    var simple = name.substring(name.lastIndexOf('.') + 1);
+                    sites.merge(simple + "." + frame.getMethodName() + "(" + frame.getFileName() + ":"
+                            + frame.getLineNumber() + ")", 1, Integer::sum);
+                    break;
+                }
+            }
+        }
+        var text = new StringBuilder();
+        sites.forEach((site, count) -> text.append(text.isEmpty() ? " at " : ", ").append(site).append(" x")
+                .append(count));
+        return text.toString();
     }
 
     /// {@return the file a dump of every thread was written to}

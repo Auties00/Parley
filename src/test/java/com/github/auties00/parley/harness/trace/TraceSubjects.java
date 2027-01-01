@@ -1,5 +1,6 @@
 package com.github.auties00.parley.harness.trace;
 
+import com.github.auties00.parley.harness.trace.subjects.DtlsSrtpSubject;
 import com.github.auties00.parley.harness.trace.subjects.IcePairSubject;
 import com.github.auties00.parley.harness.trace.subjects.IceSequenceSubject;
 import com.github.auties00.parley.peer.JsepSequenceSubject;
@@ -12,7 +13,7 @@ import java.util.Optional;
 public final class TraceSubjects {
     /// The subjects.
     public static final List<TraceSubject> ALL = List.of(new IcePairSubject(), new JsepSequenceSubject(),
-            IceSequenceSubject.sequence(), IceSequenceSubject.turnLong());
+            IceSequenceSubject.sequence(), IceSequenceSubject.turnLong(), new DtlsSrtpSubject());
 
     private TraceSubjects() {
         throw new AssertionError("TraceSubjects cannot be instantiated");
