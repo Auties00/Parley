@@ -111,7 +111,12 @@ final class IceSequenceDirected {
                         && config.natB() == MemoryNetworkStack.NatType.PORT_RESTRICTED_CONE && config.servers()
                         && config.goodPassword() && config.policyA() == IceTransportPolicy.ALL
                         && config.policyB() == IceTransportPolicy.ALL,
-                        List.of(step("wait", 0, 3_000), step("forge", 2, 5_000), step("wait", 0, 5_000))));
+                        List.of(step("wait", 0, 3_000), step("forge", 2, 5_000), step("wait", 0, 5_000))),
+                // the application turns the controlling agent controlled mid-call: its next check claims the new
+                // role, and the conflict with the controlled peer resolves
+                new Directed("role-change", config -> plain(config) && !config.servers() && config.natA() == null
+                        && config.natB() == null && config.badPorts().isEmpty(),
+                        List.of(step("wait", 0, 3_000), step("role-a", 0, 1_000), step("wait", 0, 5_000))));
     }
 
     /// {@return the directed scenarios of a subject as tests, and a last one that holds their account}

@@ -76,9 +76,9 @@ class IceTurnLongTraceTest {
         // a clean relayed call cannot build these situations: the right password is forced (no 401 to an
         // authenticated request), nothing is lost (no retransmission, no lost consent, no failure before the PAC
         // timer), the roles never conflict, a relay-only side has a single candidate to compare, and no attacker
-        // answers a check (IceSequenceTraceTest's forged-response scenarios judge that)
+        // answers a check or forges one (IceSequenceTraceTest's forged-response scenarios judge both)
         var exempt = Set.of("turn.401-unchanged", "ice.retransmission", "consent.lost-credentials", "ice.pac",
-                "ice.role-switch", "ice.candidates", "ice.forged-response");
+                "ice.role-switch", "ice.candidates", "ice.forged-response", "ice.forged-request");
         tests.add(DynamicTest.dynamicTest("every rule judged something", () -> tally.verify(exempt)));
         return tests.stream();
     }

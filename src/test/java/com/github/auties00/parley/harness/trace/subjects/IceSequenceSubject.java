@@ -8,6 +8,7 @@ import com.github.auties00.parley.harness.trace.TraceViolation;
 import com.github.auties00.parley.harness.trace.ice.IceWireMonitor;
 import com.github.auties00.parley.harness.trace.ice.RuleTally;
 import com.github.auties00.parley.harness.trace.ice.TraceForger;
+import com.github.auties00.parley.harness.trace.ice.TraceRequestForger;
 import com.github.auties00.parley.harness.trace.ice.TraceTurnServer;
 import com.github.auties00.parley.ice.IceAgent;
 import com.github.auties00.parley.ice.IceCandidate;
@@ -65,7 +66,10 @@ import java.util.function.BooleanSupplier;
 /// `argument` of the Fetch bad port list, in ascending order, modulo its length);
 /// `end-of-candidates` (signals the end of candidates when the configuration defers it); `forge` (an attacker,
 /// [TraceForger], takes an address no host has, and side A, side B or both, as `argument` modulo 3 is 0, 1 or 2, get
-/// it as a remote candidate of the highest priority: it answers every check with a success under the wrong key).
+/// it as a remote candidate of the highest priority: it answers every check with a success under the wrong key; and a
+/// second attacker, [TraceRequestForger], at another address of its own, sends the same sides every half second a
+/// Binding request as the peer, with the USERNAME and role of the peer's last check on the wire and USE-CANDIDATE,
+/// under the wrong key).
 ///
 /// Rules: every rule of [IceWireMonitor], and
 ///
@@ -75,26 +79,39 @@ import java.util.function.BooleanSupplier;
 ///   candidates of the generation reached the agent and its gathering completed (W3C `RTCIceTransportState`);
 /// - `ice.candidates`: the local candidates of a generation have distinct priorities, and two of them share a
 ///   foundation exactly when they share type, base address and protocol (RFC 8445 sections 5.1.2 and 5.1.1.3);
-/// - `ice.data-intact`: every datagram an agent's receiver gets is one the peer sent, byte for byte;
+/// - `ice.data-intact`: every datagram an agent's receiver gets is one the peer sent, byte for byte (an invariant: an
+///   agent creates no data);
 /// - `ice.data-once`: an agent's receiver gets a datagram at most as many times as the network delivered a copy of it
-///   toward the agent;
+///   toward the agent, and a `send` the agent accepted puts at most one copy on the wire (an invariant: one datagram
+///   sent, one datagram on the wire);
+/// - `ice.data-sent`: a `send` the agent accepted puts its datagram on the wire, directly or through the TURN server,
+///   before it returns (RFC 8445 section 12.1: data goes on the selected pair; the trace's paths are UDP, where a send
+///   is never queued);
+/// - `ice.send-accepted`: `send` is not refused while the agent is `connected` or `completed`, has a selected pair, is
+///   not closing, has had two network polls since its last handover, and received an authenticated response on that
+///   pair less than 30 s ago (RFC 7675 section 5.1: an agent ceases to send only 30 s after the last response; W3C
+///   `RTCIceTransportState` "connected");
 /// - `ice.data-delivered`: in a run with no loss and no disturbance, every copy of an application datagram the network
 ///   delivered toward an agent from a second after the last change of either agent's state or selected pair until the
-///   closes reaches the agent's receiver (`IceAgent`: anything that is not STUN from a known remote address goes to
-///   the receiver);
+///   closes reaches the agent's receiver (RFC 8445 section 12.2: an agent is prepared to receive data on any candidate
+///   of the last exchange; RFC 7983: a datagram whose first byte is 128 to 191 is RTP or RTCP, not STUN, DTLS or
+///   TURN);
 /// - `ice.forged-response`: a success the attacker forged makes no pair valid, nominated or selected, gives no agent a
 ///   peer-reflexive candidate at the address it names, and draws no data to the attacker (RFC 8489 section 9.1.3: a
 ///   response whose MESSAGE-INTEGRITY does not verify is processed as if it was never received);
-/// - `ice.receiver-after-close`: no receiver call after `close()` returned (`IceAgent.close` waits for the calls in
-///   progress);
-/// - `ice.close-returns`: `close()` returns (`IceAgent.close` waits at most a second for its threads and its TURN
-///   deletions);
+/// - `ice.forged-request`: a request the attacker forged draws no answer other than a 400 or 401, gives no agent a
+///   remote candidate at the attacker's address, no pair to it that succeeds, is nominated or selected, no check and no
+///   data (RFC 8489 section 9.1.3, RFC 8445 section 7.3);
+/// - `ice.receiver-after-close`: no receiver call after `close()` returned (W3C webrtc-pc, close the connection: the
+///   ICE agent is destroyed, ending any active ICE processing);
+/// - `ice.close-returns`: `close()` returns within ten virtual seconds (W3C webrtc-pc `close()` runs its steps
+///   synchronously and blocks on nothing);
 /// - `ice.reconnects`, `ice.mirrored`, `ice.roles-resolve`: when no direction loses datagrams, no outage is in force
 ///   at the end, no agent was closed and the NAT model of RFC 4787 says a path exists, both agents are `connected` or
 ///   `completed` on mirrored selected pairs, with opposite roles, at most 2 x 30 s of consent expiry plus 39.5 s of
-///   PAC after the last disturbance (RFC 7675 section 5.1, RFC 8863; `IceAgent`: a handover recovers without an ICE
-///   restart, a NAT rebinding resumes within seconds); a run that outlasts the relay's permissions on virtual time
-///   is judged only when a direct path survives on its own.
+///   PAC after the last disturbance (RFC 7675 section 5.1, RFC 8863; that a handover or a NAT rebinding recovers
+///   without an ICE restart is the agent's documented contract, pending the owner's approval as a source); a run that
+///   outlasts the relay's permissions on virtual time is judged only when a direct path survives on its own.
 ///
 /// The `ice-turn-long` subject ([#turnLong()]) forces a server, a right password and side A's relay-only policy, and
 /// runs a call of eleven more minutes before the checks, so the production refresh timers of permissions (300 s),
@@ -113,19 +130,37 @@ public final class IceSequenceSubject implements TraceSubject {
             Map.entry("ice.pac", "RFC 8863 3; W3C RTCIceTransportState failed"),
             Map.entry("ice.w3c-states", "W3C webrtc-pc RTCIceTransportState (closed, failed, completed)"),
             Map.entry("ice.candidates", "RFC 8445 5.1.2 (unique priorities), 5.1.1.3 (foundations)"),
-            Map.entry("ice.data-intact", "DatagramTransport (a datagram arrives whole or not at all)"),
-            Map.entry("ice.data-once", "DatagramTransport (a datagram arrives whole or not at all: no copy the network "
-                    + "did not deliver)"),
-            Map.entry("ice.data-delivered", "IceAgent (anything that is not STUN from a known remote address goes to the "
-                    + "receiver)"),
+            Map.entry("ice.data-intact", "invariant: an agent creates no data (every datagram received is one the peer "
+                    + "sent, byte for byte)"),
+            Map.entry("ice.data-once", "invariant: a receiver gets no copy the network did not deliver, and one send "
+                    + "puts at most one datagram on the wire"),
+            Map.entry("ice.data-sent", "RFC 8445 12.1 (data goes on the selected pair); over UDP an accepted send is "
+                    + "on the wire when it returns"),
+            Map.entry("ice.send-accepted", "RFC 7675 5.1 (sending ceases only 30 s after the last authenticated "
+                    + "response); W3C RTCIceTransportState connected, completed"),
+            Map.entry("ice.data-delivered", "RFC 8445 12.2 (an agent is prepared to receive data on any candidate of "
+                    + "the last exchange); RFC 7983 (a first byte of 128 to 191 is RTP or RTCP)"),
             Map.entry("ice.forged-response", "RFC 8489 9.1.3 (a response whose MESSAGE-INTEGRITY does not verify is "
                     + "processed as if never received); RFC 8445 7.2.5.3.1, 8.1.1"),
-            Map.entry("ice.receiver-after-close", "IceAgent.close (waits for the receivers' calls in progress)"),
-            Map.entry("ice.close-returns", "IceAgent.close (waits at most a second for its threads)"),
-            Map.entry("ice.reconnects", "RFC 7675 5.1, RFC 8863; IceAgent (handover and rebinding recover without "
-                    + "restart)"),
+            Map.entry("ice.forged-request", "RFC 8489 9.1.3 (a request whose MESSAGE-INTEGRITY does not verify is "
+                    + "answered 401, a malformed one 400); RFC 8445 7.3 (nothing else of it is processed: no "
+                    + "peer-reflexive candidate, triggered check or nomination)"),
+            Map.entry("ice.receiver-after-close", "W3C webrtc-pc, close the connection (the ICE agent is destroyed, "
+                    + "ending any active ICE processing)"),
+            Map.entry("ice.close-returns", "W3C webrtc-pc close() (synchronous steps, no wait)"),
+            Map.entry("ice.reconnects", "RFC 7675 5.1, RFC 8863; documented contract, pending the owner's approval: "
+                    + "a handover or a NAT rebinding recovers without an ICE restart"),
             Map.entry("ice.mirrored", "RFC 8445 8.1.1 (both agents select the same pair)"),
             Map.entry("ice.roles-resolve", "RFC 8445 7.3.1.1 (a role conflict ends with one agent of each role)"));
+
+    /// The consent expiry of RFC 7675 section 5.1: 30 s.
+    static final Duration CONSENT_EXPIRY = Duration.ofSeconds(30);
+
+    /// The interval at which the agents poll their network interfaces.
+    static final Duration NETWORK_POLL = Duration.ofSeconds(1);
+
+    /// The interval at which an impostor sends its forged requests.
+    static final Duration IMPOSTOR_INTERVAL = Duration.ofMillis(500);
 
     /// The PAC timer, RFC 8863 section 3 (the 39.5 s transaction timeout of RFC 8445 section 14.3).
     static final Duration PAC = Duration.ofMillis(39_500);
@@ -311,6 +346,12 @@ public final class IceSequenceSubject implements TraceSubject {
         private final List<IceCandidatePair> forgedSelections = new ArrayList<>();
         /// The attackers whose address the agent got as a remote candidate.
         private final List<TraceForger> forgers = new ArrayList<>();
+        /// The attackers that send the agent requests as its peer.
+        private final List<TraceRequestForger> impostors = new ArrayList<>();
+        /// Whether the subject started closing the agent, from which its sends are not judged.
+        private volatile boolean closing;
+        /// The virtual time of the side's last handover, or `null` for none.
+        private Long handoverAt;
         private boolean endSent;
         private boolean outage;
         private long outageSince;
@@ -448,13 +489,14 @@ public final class IceSequenceSubject implements TraceSubject {
                     .iceServers(servers)
                     .transportPolicy(policy)
                     .nomination(config.aggressive() ? Nomination.AGGRESSIVE : Nomination.REGULAR)
-                    .networkPollInterval(Duration.ofSeconds(1))
+                    .networkPollInterval(NETWORK_POLL)
                     .tcpCandidates(false)
                     .receiver((packet, _) -> received(party, packet))
                     .eventListener(event -> event(party, event))
                     .build());
             party.parameters = party.agent.localParameters();
             monitor.credentials(party.side, party.parameters.usernameFragment(), party.parameters.password());
+            monitor.roleSet(party.side, role.value());
         }
 
         private Party other(Party party) {
@@ -514,6 +556,7 @@ public final class IceSequenceSubject implements TraceSubject {
                     synchronized (party.candidatesGathered) {
                         party.candidatesGathered.add(at);
                     }
+                    localCandidate(party, candidate);
                     var ufrag = currentUfrag(party);
                     if (candidate.usernameFragment().isPresent() && !candidate.usernameFragment().get().equals(ufrag)) {
                         return;
@@ -535,6 +578,26 @@ public final class IceSequenceSubject implements TraceSubject {
                 }
                 default -> {
                 }
+            }
+        }
+
+        /// Tells the monitor the transport address a gathered UDP candidate's checks leave from: its own for a host or
+        /// relayed candidate, its related address (its base) for a reflexive one.
+        private void localCandidate(Party party, IceCandidate candidate) {
+            if (candidate.protocol() != IceProtocol.UDP) {
+                return;
+            }
+            try {
+                var base = switch (candidate.type()) {
+                    case HOST, RELAY -> new InetSocketAddress(InetAddress.ofLiteral(candidate.address()),
+                            candidate.port());
+                    case SERVER_REFLEXIVE, PEER_REFLEXIVE -> candidate.relatedAddress().orElse(null);
+                };
+                if (base != null) {
+                    monitor.localCandidate(party.side, candidate.type().value(), base, candidate.priority());
+                }
+            } catch (IllegalArgumentException notLiteral) {
+                context.note(party.side + " gathered a candidate at " + candidate.address() + ", no literal address");
             }
         }
 
@@ -624,7 +687,8 @@ public final class IceSequenceSubject implements TraceSubject {
         }
 
         private void send(Party party, int argument) throws IOException {
-            if (party.closedAt != null || party.agent.selectedPair().isEmpty()) {
+            var selected = party.agent.selectedPair();
+            if (party.closedAt != null || selected.isEmpty()) {
                 return;
             }
             var datagram = new byte[argument + 1];
@@ -634,15 +698,61 @@ public final class IceSequenceSubject implements TraceSubject {
             for (var index = 1; index < datagram.length; index++) {
                 datagram[index] = (byte) (tag * 31 + index + (party.side == Side.A ? 0 : 7));
             }
+            var consented = consented(party, selected.get());
+            var before = monitor.dataOnWire(party.side, datagram);
             try {
                 party.agent.send(ByteBuffer.wrap(datagram));
-                synchronized (party.sent) {
-                    party.sent.add(datagram);
-                }
             } catch (IOException refused) {
                 // an IceException without a selected pair, or a closed agent while another thread closes it
                 context.note(party.side + " send refused: " + refused.getMessage());
+                if (consented != null) {
+                    api("ice.send-accepted", false, () -> party.side + " refused a send (" + refused.getMessage()
+                            + ") while " + consented);
+                }
+                return;
             }
+            if (consented != null) {
+                api("ice.send-accepted", true, null);
+            }
+            synchronized (party.sent) {
+                party.sent.add(datagram);
+            }
+            var copies = monitor.dataOnWire(party.side, datagram) - before;
+            api("ice.data-sent", copies >= 1, () -> party.side + "'s agent accepted a send of " + datagram.length
+                    + " bytes on " + selected.get() + " and put no copy of it on the wire");
+            api("ice.data-once", copies <= 1, () -> party.side + "'s agent accepted a send of " + datagram.length
+                    + " bytes on " + selected.get() + " and put " + copies + " copies of it on the wire");
+        }
+
+        /// {@return why a send on the selected pair must not be refused now, or `null` when it may be: the agent is
+        /// `connected` or `completed`, not closing, polled its network twice since its last handover, and an
+        /// authenticated response to its checks on the pair reached
+        /// it less than 30 s ago (RFC 7675 section 5.1), with a millisecond for the order of one instant's tasks}
+        private String consented(Party party, IceCandidatePair pair) {
+            var state = party.agent.state();
+            if (party.closing || state != IceTransportState.CONNECTED && state != IceTransportState.COMPLETED) {
+                return null;
+            }
+            // the agent learns that its address moved only at its next network poll
+            if (party.handoverAt != null && now() - party.handoverAt < 2 * NETWORK_POLL.toNanos()) {
+                return null;
+            }
+            InetSocketAddress local;
+            InetSocketAddress remote;
+            try {
+                local = pair.local().type() == IceCandidateType.RELAY ? new InetSocketAddress(InetAddress.ofLiteral(
+                        pair.local().address()), pair.local().port()) : null;
+                remote = new InetSocketAddress(InetAddress.ofLiteral(pair.remote().address()), pair.remote().port());
+            } catch (IllegalArgumentException notLiteral) {
+                return null;
+            }
+            var last = monitor.lastConsent(party.side, local, remote);
+            var now = now();
+            if (last.isEmpty() || now - last.getAsLong() >= CONSENT_EXPIRY.toNanos() - 1_000_000L) {
+                return null;
+            }
+            return "the agent is " + state.value() + " on " + pair + ", whose last authenticated response reached it "
+                    + (now - last.getAsLong()) / 1_000_000 + " ms before";
         }
 
         @Override
@@ -754,6 +864,30 @@ public final class IceSequenceSubject implements TraceSubject {
             } catch (IllegalArgumentException | IllegalStateException refused) {
                 context.note(party.side + " refused the attacker's candidate: " + refused.getMessage());
             }
+            var impostor = context.closeLater(new TraceRequestForger(attackerStack, new InetSocketAddress(ATTACKER,
+                    30_000 + forgeries)));
+            synchronized (party.impostors) {
+                party.impostors.add(impostor);
+            }
+            impersonate(party, impostor, 0);
+        }
+
+        /// Sends `party` a request as its peer, from `impostor`, with the USERNAME and role of the peer's last check
+        /// the wire showed, then again every [#IMPOSTOR_INTERVAL] until the party starts closing.
+        private void impersonate(Party party, TraceRequestForger impostor, int sequence) {
+            if (party.closing) {
+                return;
+            }
+            monitor.lastCheck(party.side.other()).ifPresent(check -> impostor.forge(check.target(), check.username(),
+                    check.role(), check.tieBreaker(), sequence));
+            context.scheduler().schedule(IMPOSTOR_INTERVAL.toNanos(), () -> impersonate(party, impostor,
+                    sequence + 1));
+        }
+
+        /// {@return whether a candidate is at the address of an impostor}
+        private static boolean impostorAddress(IceCandidate candidate, TraceRequestForger impostor) {
+            return candidate.address().equals(impostor.address().getAddress().getHostAddress())
+                    && candidate.port() == impostor.address().getPort();
         }
 
         /// {@return whether a candidate is at the address of an attacker or the address its successes name}
@@ -766,7 +900,11 @@ public final class IceSequenceSubject implements TraceSubject {
         /// valid, nominated or selected, and no local candidate is at the forged mapped address.
         private void judgeForged() {
             for (var party : parties.values()) {
-                if (party.closedAt != null || forged(party) == 0) {
+                if (party.closedAt != null) {
+                    continue;
+                }
+                judgeImpostors(party);
+                if (forged(party) == 0) {
                     continue;
                 }
                 var statistics = party.agent.statistics();
@@ -779,6 +917,31 @@ public final class IceSequenceSubject implements TraceSubject {
                         + accepted.stream().map(pair -> pair.pair() + " " + pair.state().value()
                         + (pair.nominated() ? " nominated" : "") + (pair.selected() ? " selected" : "")).toList())
                         + (learned.isEmpty() ? "" : " local candidates " + learned));
+            }
+        }
+
+        /// Judges `ice.forged-request` on an open agent its impostors sent requests to: no remote candidate at an
+        /// impostor's address, and no pair to one that succeeded, is nominated or selected.
+        private void judgeImpostors(Party party) {
+            List<TraceRequestForger> impostors;
+            synchronized (party.impostors) {
+                impostors = List.copyOf(party.impostors);
+            }
+            for (var impostor : impostors) {
+                if (impostor.sent() == 0) {
+                    continue;
+                }
+                var statistics = party.agent.statistics();
+                var learned = statistics.remoteCandidates().stream()
+                        .filter(candidate -> impostorAddress(candidate, impostor)).toList();
+                var accepted = statistics.pairs().stream().filter(pair -> impostorAddress(pair.pair().remote(),
+                        impostor) && (pair.state() == IceCandidatePairState.SUCCEEDED || pair.nominated()
+                        || pair.selected())).toList();
+                api("ice.forged-request", learned.isEmpty() && accepted.isEmpty(), () -> party.side + " took "
+                        + impostor.sent() + " forged requests from " + impostor.address() + " for real: "
+                        + (learned.isEmpty() ? "" : "remote candidates " + learned) + (accepted.isEmpty() ? ""
+                        : " pairs " + accepted.stream().map(pair -> pair.pair() + " " + pair.state().value()
+                        + (pair.nominated() ? " nominated" : "") + (pair.selected() ? " selected" : "")).toList()));
             }
         }
 
@@ -852,6 +1015,7 @@ public final class IceSequenceSubject implements TraceSubject {
             changes.add(new Change(party.side, true, open));
             monitor.epoch(party.side);
             party.addressIndex++;
+            party.handoverAt = now();
             var prefix = party.nat == null ? party.side == Side.A ? "192.0.2." : "198.51.100."
                     : party.side == Side.A ? "10.0.0." : "10.1.0.";
             var base = party.nat == null && party.side == Side.B ? 8 : 0;
@@ -864,6 +1028,7 @@ public final class IceSequenceSubject implements TraceSubject {
         private void close(Party party) throws InterruptedException {
             disturb("close-" + party.side);
             closedAny = true;
+            party.closing = true;
             var closer = Thread.ofPlatform().daemon().name("trace-close-" + party.side).start(party.agent::close);
             var returned = drive(() -> !closer.isAlive(), Duration.ofSeconds(10));
             api("ice.close-returns", returned, () -> party.side + "'s close() did not return within 10 virtual "
@@ -1237,6 +1402,20 @@ public final class IceSequenceSubject implements TraceSubject {
 
         /// Judges what the attackers of a side saw: no data, and no selected pair of theirs.
         private void checkAttackers(Party party) {
+            List<TraceRequestForger> impostors;
+            synchronized (party.impostors) {
+                impostors = List.copyOf(party.impostors);
+            }
+            for (var impostor : impostors) {
+                if (impostor.sent() == 0) {
+                    continue;
+                }
+                api("ice.forged-request", impostor.successes() == 0 && impostor.otherErrors().isEmpty()
+                        && impostor.requests() == 0 && impostor.data() == 0, () -> party.side + " answered "
+                        + impostor.sent() + " requests forged from " + impostor.address() + " with "
+                        + impostor.successes() + " successes, errors " + impostor.otherErrors() + " other than 400 "
+                        + "and 401, " + impostor.requests() + " checks and " + impostor.data() + " datagrams of data");
+            }
             List<TraceForger> forgers;
             synchronized (party.forgers) {
                 forgers = List.copyOf(party.forgers);

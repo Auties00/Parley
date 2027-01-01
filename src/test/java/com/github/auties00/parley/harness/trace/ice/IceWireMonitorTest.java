@@ -163,10 +163,16 @@ class IceWireMonitorTest {
 
     /// A check from A to B as controlling, or from B to A as controlled.
     private static byte[] check(Side from, int transaction, String role, String tieBreaker, boolean useCandidate) {
+        return check(from, transaction, role, tieBreaker, useCandidate, 0x6E0001FFL);
+    }
+
+    /// A check with the given PRIORITY.
+    private static byte[] check(Side from, int transaction, String role, String tieBreaker, boolean useCandidate,
+                                long priority) {
         var username = from == Side.A ? UFRAG_B + ":" + UFRAG_A : UFRAG_A + ":" + UFRAG_B;
         var key = StunWire.shortTermKey(from == Side.A ? PASSWORD_B : PASSWORD_A);
         var writer = new StunWire.Writer(StunWire.REQUEST, StunWire.BINDING, tx(transaction))
-                .text(StunWire.USERNAME, username).u32(StunWire.PRIORITY, 0x6E0001FFL)
+                .text(StunWire.USERNAME, username).u32(StunWire.PRIORITY, priority)
                 .add(role.equals("controlling") ? StunWire.ICE_CONTROLLING : StunWire.ICE_CONTROLLED,
                         HexFormat.of().parseHex(tieBreaker));
         if (useCandidate) {
@@ -506,6 +512,163 @@ class IceWireMonitorTest {
             assertEquals(1, harness.monitor.counts().get(IceWireMonitor.Rule.ROLE_SWITCH)[0]);
         }
 
+        /// RFC 8445 5.1.2.1: priority = 2^24 * type preference + 2^8 * local preference + (256 - component).
+        private static long priority(int typePreference, int localPreference, int component) {
+            return (long) typePreference << 24 | (long) localPreference << 8 | 256 - component;
+        }
+
+        @Test
+        @DisplayName("ice.check-priority holds for the peer-reflexive priority of the local candidate the check "
+                + "leaves from")
+        void rightPriority() {
+            var harness = new Harness();
+            harness.monitor.localCandidate(Side.A, "host", A, priority(126, 65_535, 1));
+            harness.monitor.localCandidate(Side.A, "srflx", A, priority(100, 65_535, 1));
+            harness.both(A, B, check(Side.A, 1, "controlling", TIE_A, false, priority(110, 65_535, 1)));
+            harness.clean();
+            assertEquals(1, harness.monitor.counts().get(IceWireMonitor.Rule.CHECK_PRIORITY)[0]);
+        }
+
+        @Test
+        @DisplayName("ice.check-priority: a check carrying its host candidate's own priority")
+        void hostPriority() {
+            var harness = new Harness();
+            harness.monitor.localCandidate(Side.A, "host", A, priority(126, 65_535, 1));
+            harness.both(A, B, check(Side.A, 1, "controlling", TIE_A, false, priority(126, 65_535, 1)));
+            harness.expect(IceWireMonitor.Rule.CHECK_PRIORITY);
+        }
+
+        @Test
+        @DisplayName("ice.check-priority: another local preference, a type preference below the server-reflexive "
+                + "one, and one that changes between checks")
+        void wrongPriorities() {
+            var otherLocal = new Harness();
+            otherLocal.monitor.localCandidate(Side.A, "host", A, priority(126, 65_535, 1));
+            otherLocal.both(A, B, check(Side.A, 1, "controlling", TIE_A, false, priority(110, 1_000, 1)));
+            otherLocal.expect(IceWireMonitor.Rule.CHECK_PRIORITY);
+            var belowReflexive = new Harness();
+            belowReflexive.monitor.localCandidate(Side.A, "host", A, priority(126, 65_535, 1));
+            belowReflexive.monitor.localCandidate(Side.A, "srflx", A, priority(100, 65_535, 1));
+            belowReflexive.both(A, B, check(Side.A, 1, "controlling", TIE_A, false, priority(90, 65_535, 1)));
+            belowReflexive.expect(IceWireMonitor.Rule.CHECK_PRIORITY);
+            var changing = new Harness();
+            changing.monitor.localCandidate(Side.A, "host", A, priority(126, 65_535, 1));
+            changing.both(A, B, check(Side.A, 1, "controlling", TIE_A, false, priority(110, 65_535, 1)));
+            changing.at(100);
+            changing.both(A, B, check(Side.A, 2, "controlling", TIE_A, false, priority(111, 65_535, 1)));
+            changing.expect(IceWireMonitor.Rule.CHECK_PRIORITY);
+        }
+
+        @Test
+        @DisplayName("ice.check-priority judges nothing from an address with no local candidate it knows")
+        void unknownBase() {
+            var harness = new Harness();
+            harness.both(A, B, check(Side.A, 1, "controlling", TIE_A, false, priority(126, 65_535, 1)));
+            harness.clean();
+            assertEquals(0, harness.monitor.counts().get(IceWireMonitor.Rule.CHECK_PRIORITY)[0]);
+        }
+
+        @Test
+        @DisplayName("ice.role-applied: the first check after the application set controlled still claims "
+                + "controlling")
+        void roleNotApplied() {
+            var harness = new Harness();
+            harness.both(A, B, check(Side.A, 1, "controlling", TIE_A, false));
+            harness.at(1_000);
+            harness.monitor.roleSet(Side.A, "controlled");
+            harness.at(1_050);
+            harness.both(A, B, check(Side.A, 2, "controlling", TIE_A, false));
+            harness.expect(IceWireMonitor.Rule.ROLE_APPLIED);
+        }
+
+        @Test
+        @DisplayName("ice.role-applied holds for the new role, skips a check of the same instant, and judges "
+                + "nothing after a 487")
+        void roleApplied() {
+            var harness = new Harness();
+            harness.monitor.roleSet(Side.A, "controlled");
+            harness.both(A, B, check(Side.A, 1, "controlling", TIE_A, false));
+            harness.at(50);
+            harness.both(A, B, check(Side.A, 2, "controlled", TIE_A, false));
+            harness.clean();
+            assertEquals(1, harness.monitor.counts().get(IceWireMonitor.Rule.ROLE_APPLIED)[0]);
+            var conflict = new Harness();
+            conflict.monitor.roleSet(Side.A, "controlling");
+            conflict.at(50);
+            conflict.both(A, B, check(Side.A, 1, "controlling", "0000000000000001", false));
+            conflict.monitor.roleSet(Side.A, "controlling");
+            conflict.at(60);
+            conflict.both(B, A, roleConflict(Side.A, 1));
+            conflict.at(100);
+            conflict.both(A, B, check(Side.A, 2, "controlled", "0000000000000003", false));
+            conflict.finish();
+            assertEquals(1, conflict.monitor.counts().get(IceWireMonitor.Rule.ROLE_APPLIED)[0]);
+            assertEquals(0, conflict.monitor.counts().get(IceWireMonitor.Rule.ROLE_APPLIED)[1]);
+        }
+
+        @Test
+        @DisplayName("consent.spread: 25 consent intervals randomized over 0.95 to 1.05 times 5 s")
+        void narrowJitter() {
+            var random = new java.util.SplittableRandom(0x5EED);
+            var harness = new Harness();
+            connect(harness);
+            var time = 3_000L;
+            for (var i = 0; i < 26; i++) {
+                time += 4_750 + random.nextInt(501);
+                harness.at(time);
+                harness.both(A, B, check(Side.A, 100 + i));
+                harness.both(B, A, success(Side.A, 100 + i, A));
+                harness.both(A, B, media());
+            }
+            harness.expect(IceWireMonitor.Rule.CONSENT_SPREAD);
+            assertEquals(0, harness.monitor.counts().get(IceWireMonitor.Rule.CONSENT_RANDOMIZED)[1]);
+        }
+
+        @Test
+        @DisplayName("consent.spread holds for 200 runs of 20 intervals drawn uniformly from 4 to 6 s")
+        void uniformSpread() {
+            var random = new java.util.SplittableRandom(0x5EED);
+            for (var run = 0; run < 200; run++) {
+                var harness = new Harness();
+                connect(harness);
+                var time = 3_000L;
+                for (var i = 0; i < 21; i++) {
+                    time += 4_000 + random.nextInt(2_001);
+                    harness.at(time);
+                    harness.both(A, B, check(Side.A, 100 + i));
+                    harness.both(B, A, success(Side.A, 100 + i, A));
+                    harness.both(A, B, media());
+                }
+                harness.clean();
+                assertEquals(1, harness.monitor.counts().get(IceWireMonitor.Rule.CONSENT_SPREAD)[0]);
+            }
+        }
+
+        @Test
+        @DisplayName("counts the application datagrams a side put on the wire, not the STUN, and tells the last "
+                + "consent and the last check")
+        void wireAccounts() {
+            var harness = new Harness();
+            connect(harness);
+            harness.sentOnly(A, B, media());
+            assertEquals(2, harness.monitor.dataOnWire(Side.A, media()));
+            assertEquals(0, harness.monitor.dataOnWire(Side.B, media()));
+            assertEquals(java.util.OptionalLong.of(0), harness.monitor.lastConsent(Side.A, null, B));
+            assertEquals(java.util.OptionalLong.empty(), harness.monitor.lastConsent(Side.A, null, A));
+            assertEquals(java.util.OptionalLong.empty(), harness.monitor.lastConsent(Side.B, null, A));
+            var last = harness.monitor.lastCheck(Side.A).orElseThrow();
+            assertEquals(UFRAG_B + ":" + UFRAG_A, last.username());
+            assertEquals(B, last.target());
+            assertEquals("controlling", last.role());
+            assertEquals(TIE_A, last.tieBreaker());
+            assertTrue(harness.monitor.lastCheck(Side.B).isEmpty());
+            // a check to an address of no side, an attacker's candidate, is not one an impostor may copy
+            harness.at(100);
+            harness.both(A, new InetSocketAddress(InetAddress.ofLiteral("203.0.113.66"), 20_000),
+                    check(Side.A, 2));
+            assertEquals(B, harness.monitor.lastCheck(Side.A).orElseThrow().target());
+        }
+
         @Test
         @DisplayName("ice.close-quiet: a datagram after close returned")
         void closeQuiet() {
@@ -567,6 +730,60 @@ class IceWireMonitorTest {
                 assertEquals(1, forger.data());
             } finally {
                 client.close();
+            }
+        }
+    }
+
+    @Nested
+    @DisplayName("the impostor")
+    class Impostor {
+        @Test
+        @DisplayName("sends a check as the peer, with its USERNAME, role and USE-CANDIDATE, signed under no agent's "
+                + "password, and counts what comes back")
+        void impersonates() throws Exception {
+            var network = new MemoryNetworkStack.Network();
+            var impostorAddress = new InetSocketAddress(InetAddress.ofLiteral("203.0.113.66"), 30_000);
+            var stack = new MemoryNetworkStack(network, List.of(new NetworkInterfaceAddress("eth0",
+                    impostorAddress.getAddress(), 24, false, false, false)));
+            var victim = new MemoryNetworkStack(network, List.of(new NetworkInterfaceAddress("eth0", A.getAddress(),
+                    24, false, false, false))).bindUdp(A);
+            try (var impostor = new TraceRequestForger(stack, impostorAddress)) {
+                impostor.forge(A, UFRAG_A + ":" + UFRAG_B, "controlling", TIE_B, 1);
+                var buffer = java.nio.ByteBuffer.allocate(2048);
+                var from = victim.receive(buffer);
+                buffer.flip();
+                var bytes = new byte[buffer.remaining()];
+                buffer.get(bytes);
+                assertEquals(impostorAddress, from);
+                var request = StunWire.decode(bytes);
+                assertEquals(StunWire.REQUEST, request.messageClass());
+                assertEquals(java.util.Optional.of(UFRAG_A + ":" + UFRAG_B), request.text(StunWire.USERNAME));
+                assertTrue(request.has(StunWire.USE_CANDIDATE));
+                assertEquals(java.util.Optional.of(TIE_B), request.tieBreaker(StunWire.ICE_CONTROLLING));
+                assertEquals(java.util.Optional.of(false), StunWire.integrityValid(request,
+                        StunWire.shortTermKey(PASSWORD_A)));
+                assertEquals(java.util.Optional.of(true), StunWire.fingerprintValid(request));
+                // a 401 is a refusal, a success and a 487 are not, a check to it is a triggered check
+                victim.send(java.nio.ByteBuffer.wrap(new StunWire.Writer(StunWire.ERROR, StunWire.BINDING,
+                        request.transactionId()).error(401, "Unauthenticated").encode(null)), impostorAddress);
+                victim.send(java.nio.ByteBuffer.wrap(new StunWire.Writer(StunWire.SUCCESS, StunWire.BINDING,
+                        request.transactionId()).xor(StunWire.XOR_MAPPED_ADDRESS, impostorAddress)
+                        .encode(StunWire.shortTermKey(PASSWORD_A))), impostorAddress);
+                victim.send(java.nio.ByteBuffer.wrap(new StunWire.Writer(StunWire.ERROR, StunWire.BINDING,
+                        request.transactionId()).error(487, "Role Conflict").encode(null)), impostorAddress);
+                victim.send(java.nio.ByteBuffer.wrap(check(Side.A, 5)), impostorAddress);
+                victim.send(java.nio.ByteBuffer.wrap(media()), impostorAddress);
+                for (var wait = 0; wait < 200 && impostor.data() == 0; wait++) {
+                    Thread.sleep(5);
+                }
+                assertEquals(1, impostor.sent());
+                assertEquals(1, impostor.refusals());
+                assertEquals(1, impostor.successes());
+                assertEquals(List.of(487), impostor.otherErrors());
+                assertEquals(1, impostor.requests());
+                assertEquals(1, impostor.data());
+            } finally {
+                victim.close();
             }
         }
     }
@@ -656,6 +873,19 @@ class IceWireMonitorTest {
             assertEquals(1, delivered.get(java.nio.ByteBuffer.wrap(first)).size(), String.valueOf(delivered));
             assertEquals(1, delivered.get(java.nio.ByteBuffer.wrap(second)).size(), String.valueOf(delivered));
             assertEquals(2, delivered.size());
+        }
+
+        @Test
+        @DisplayName("counts what a Send indication and a ChannelData to the server carry as data A put on the wire")
+        void relayedDataOnWire() {
+            var harness = allocated();
+            var first = new byte[]{(byte) 0x80, 0x60, 1, 1};
+            var second = new byte[]{(byte) 0x80, 0x60, 2, 2};
+            harness.sentOnly(A, TURN, sendIndication(first));
+            harness.sentOnly(A, TURN, StunWire.channelData(0x4001, second));
+            harness.sentOnly(A, TURN, sendIndication(check(Side.A, 1)));
+            assertEquals(1, harness.monitor.dataOnWire(Side.A, first));
+            assertEquals(1, harness.monitor.dataOnWire(Side.A, second));
         }
 
         @Test

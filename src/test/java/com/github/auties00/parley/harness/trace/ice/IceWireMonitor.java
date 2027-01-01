@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Function;
@@ -33,26 +34,37 @@ import java.util.function.LongSupplier;
 ///
 /// Every rule is a [Rule] with its source; [#check()] fails with the first rule broken, and [#table()] lists how many
 /// times each rule judged something and how many times it was broken. The monitor is told what only the API knows:
-/// the credentials of each ICE generation ([#credentials(Side, String, String)]), the operations that disturb the
-/// network ([#disturbance(String)]), a role set through the API ([#roleSet(Side, String)]), an agent that closed
-/// ([#closed(Side)]), a regathering ([#epoch(Side)]), a restart of the TURN server ([#serverRestarted()]).
+/// the credentials of each ICE generation ([#credentials(Side, String, String)]), the local candidates each agent
+/// gathered ([#localCandidate(Side, String, InetSocketAddress, long)]), the operations that disturb the network
+/// ([#disturbance(String)]), a role set through the API ([#roleSet(Side, String)]), an agent that closed
+/// ([#closed(Side)]), a regathering ([#epoch(Side)]), a restart of the TURN server ([#serverRestarted()]). It tells
+/// the API's judges what the wire shows: the application datagrams each side put on it
+/// ([#dataOnWire(Side, byte\[\])]), the freshest consent a side holds on a 5-tuple
+/// ([#lastConsent(Side, InetSocketAddress, InetSocketAddress)]) and the last check a side sent, which an attacker on
+/// the path reads ([#lastCheck(Side)]).
 public final class IceWireMonitor {
     /// A rule the monitor judges.
     public enum Rule {
         STUN_DECODES("stun.decodes", "RFC 8489 5, 14.5, 14.7; RFC 8656 12.4, 12.5"),
         CHECK_AUTH("ice.check-auth", "RFC 8445 7.1.1, 7.1.3, 7.2.2, 7.2.4 (USERNAME RFRAG:LFRAG, MESSAGE-INTEGRITY "
                 + "under the peer's password, PRIORITY, one role attribute, FINGERPRINT)"),
+        CHECK_PRIORITY("ice.check-priority", "RFC 8445 7.1.1 (PRIORITY is the priority of the local candidate computed "
+                + "with the peer-reflexive type preference), 5.1.2.2 (that type preference is one for every "
+                + "peer-reflexive candidate, differs from the host, server-reflexive and relayed ones and is higher "
+                + "than the server-reflexive one)"),
         RESPONSE_AUTH("ice.response-auth", "RFC 8445 7.3, 7.3.1.2; RFC 8489 9.1.3 (MESSAGE-INTEGRITY under the "
                 + "request's key, FINGERPRINT, XOR-MAPPED-ADDRESS equal to the request's source as seen)"),
         SYMMETRIC("ice.symmetric", "RFC 8445 7.2.5.2.1 (a response leaves from where the request was sent)"),
-        PACING("ice.pacing", "RFC 8445 6.1.4.2, 14.2; IceAgent: one check every Ta of 50 ms"),
+        PACING("ice.pacing", "RFC 8445 6.1.4.2, 14.2 (a new check every Ta; the default Ta, which an agent SHOULD "
+                + "use, is 50 ms)"),
         RETRANSMISSION("ice.retransmission", "RFC 8445 14.3 (RTO at least 500 ms); RFC 8489 6.2.1 (doubling, at most "
                 + "Rc = 7 requests)"),
         CONSENT_ONCE("consent.once", "RFC 7675 5.1 (each consent request is transmitted once only)"),
-        CONSENT_INTERVAL("consent.interval", "RFC 7675 5.1 (4 to 6 s, never less than 4 s); IceAgent: a consent check "
-                + "every four to six seconds"),
+        CONSENT_INTERVAL("consent.interval", "RFC 7675 5.1 (4 to 6 s, never less than 4 s)"),
         CONSENT_RANDOMIZED("consent.randomized", "RFC 7675 5.1 (each interval MUST be randomized from 0.8 to 1.2 times "
                 + "the 5 s period: not all within 2 % of their median)"),
+        CONSENT_SPREAD("consent.spread", "RFC 7675 5.1 (each interval MUST be randomized from 0.8 to 1.2 times the "
+                + "5 s period: 20 or more intervals span at least 0.8 s of the 2 s range)"),
         CONSENT_DATA("consent.data", "RFC 7675 5.1 (no data before consent; cease 30 s after the last response)"),
         CONSENT_LOST("consent.lost-credentials", "RFC 7675 5.1 (after consent is lost the same credentials are never "
                 + "used on the 5-tuple again)"),
@@ -60,8 +72,11 @@ public final class IceWireMonitor {
                 + "tie-breakers)"),
         ROLE_SWITCH("ice.role-switch", "RFC 8445 7.2.5.1 (after a 487 the agent switches role and changes its "
                 + "tie-breaker)"),
-        BAD_PORT("ice.bad-port", "Fetch Standard, port blocking; IceAgent: a candidate on a bad port is never "
-                + "checked"),
+        ROLE_APPLIED("ice.role-applied", "RFC 8445 7.1.3 (a check carries ICE-CONTROLLING when the agent is "
+                + "controlling, ICE-CONTROLLED when it is controlled): the first check after the application set a "
+                + "role, with no role conflict between, claims that role"),
+        BAD_PORT("ice.bad-port", "Fetch Standard, port blocking (documented contract: IceAgent checks no candidate on "
+                + "a bad port, pending the owner's approval)"),
         TURN_AUTH("turn.auth", "RFC 8489 9.2.4, 9.2.5 (USERNAME, REALM, a NONCE the server issued, "
                 + "MESSAGE-INTEGRITY under the long-term key)"),
         TURN_401("turn.401-unchanged", "RFC 8489 9.2.5 (no retry after a 401 without changing the credentials)"),
@@ -71,9 +86,11 @@ public final class IceWireMonitor {
         TURN_CHANNEL("turn.channel", "RFC 8656 12, 12.5 (ChannelData only on a bound channel, 0x4000-0x4FFF, "
                 + "bound for 600 s)"),
         TURN_LIFETIME("turn.allocation-lifetime", "RFC 8656 8 (refresh an allocation before it expires)"),
-        TURN_DEALLOCATE("turn.close-deallocates", "IceAgent.close (deletes its TURN allocations); RFC 8656 8 "
-                + "(Refresh with LIFETIME 0)"),
-        CLOSE_QUIET("ice.close-quiet", "IceAgent.close (every socket closes)");
+        TURN_DEALLOCATE("turn.close-deallocates", "W3C webrtc-pc, close the connection (destroy the ICE agent, "
+                + "releasing any relevant resources such as TURN permissions); RFC 8656 8 (a Refresh with "
+                + "LIFETIME 0 deletes the allocation)"),
+        CLOSE_QUIET("ice.close-quiet", "W3C webrtc-pc, close the connection (destroy the ICE agent, abruptly ending "
+                + "any active ICE processing)");
 
         private final String id;
         private final String source;
@@ -147,6 +164,16 @@ public final class IceWireMonitor {
     /// randomized: 2 %, room for the rounding of a timer that fires on a coarse clock.
     static final double FIXED_SPREAD = 0.02;
 
+    /// The fewest judged consent intervals of a run whose spread [Rule#CONSENT_SPREAD] judges: twenty.
+    static final int SPREAD_SAMPLE = 20;
+
+    /// The smallest spread, the longest judged interval less the shortest, that [#SPREAD_SAMPLE] or more consent
+    /// intervals randomized over RFC 7675's 0.8 to 1.2 times 5 s must reach: 0.8 s, 0.4 of the 2 s range. For `n`
+    /// intervals drawn uniformly over the range, the spread stays below 0.4 of it with probability
+    /// `n * 0.4^(n-1) - (n-1) * 0.4^n`: `3.4e-7` at `n = 20`, less for more. A timer randomized over 0.95 to 1.05
+    /// times the period spans at most 0.5 s, and any narrower than 0.92 to 1.08 times it less than 0.8 s.
+    static final long SPREAD_NANOS = 800_000_000L;
+
     private final LongSupplier clock;
     private final Function<InetSocketAddress, Side> sides;
     private final InetAddress server;
@@ -201,6 +228,19 @@ public final class IceWireMonitor {
     /// Data indications and ChannelData, by content, with the time of each copy.
     private final Map<Side, Map<ByteBuffer, List<Long>>> dataDelivered = new EnumMap<>(Side.class);
 
+    /// The application datagrams each side put on the wire, by content, with how many times: sent directly, or carried
+    /// in a Send indication or ChannelData to the TURN server.
+    private final Map<Side, Map<ByteBuffer, Long>> dataOnWire = new EnumMap<>(Side.class);
+    /// The priorities of each side's local candidates, by the transport address their checks leave from: the base of
+    /// a host or reflexive candidate, the relayed address of a relayed one.
+    private final Map<Side, Map<InetSocketAddress, Set<Long>>> localPriorities = new EnumMap<>(Side.class);
+    /// The type preferences of each side's host, server-reflexive and relayed candidates, by type.
+    private final Map<Side, Map<String, Set<Integer>>> typePreferences = new EnumMap<>(Side.class);
+    /// The type preference of the first PRIORITY each side's checks carried, which RFC 8445 5.1.2.2 makes one value.
+    private final Map<Side, Integer> checkTypePreference = new EnumMap<>(Side.class);
+    /// The last new check each side sent directly to an address of the other, as the wire shows it.
+    private final Map<Side, ObservedCheck> lastChecks = new EnumMap<>(Side.class);
+
     /// The TURN requests by transaction id.
     private final Map<String, TurnRequest> turnRequests = new HashMap<>();
     /// The allocations by the client's local address.
@@ -243,6 +283,9 @@ public final class IceWireMonitor {
             roles.put(side, new RoleModel());
             epochs.put(side, 0);
             dataDelivered.put(side, new HashMap<>());
+            dataOnWire.put(side, new HashMap<>());
+            localPriorities.put(side, new HashMap<>());
+            typePreferences.put(side, new HashMap<>());
         }
     }
 
@@ -278,12 +321,74 @@ public final class IceWireMonitor {
         disturbances.add(now());
     }
 
-    /// Records a role the application gave a side's agent.
+    /// Records a role the application gave a side's agent, at its build or through `setRole`, once the call returned:
+    /// the side's first new check at a later instant claims it, unless a role conflict came between
+    /// ([Rule#ROLE_APPLIED]).
+    ///
+    /// @param side the side
+    /// @param role `controlling` or `controlled`
     public synchronized void roleSet(Side side, String role) {
         var model = roles.get(side);
         model.role = role;
         model.tieBreaker = null;
         model.pending = null;
+        model.applied = new Applied(role, now());
+    }
+
+    /// Records a local candidate a side's agent gathered, from which the PRIORITY of its checks derives.
+    ///
+    /// @param side     the side
+    /// @param type     the candidate's type as SDP names it: `host`, `srflx`, `prflx` or `relay`
+    /// @param base     the transport address its checks leave from: its own for a host or relayed candidate, its base
+    ///                 (the related address) for a reflexive one
+    /// @param priority its priority
+    public synchronized void localCandidate(Side side, String type, InetSocketAddress base, long priority) {
+        localPriorities.get(side).computeIfAbsent(base, _ -> new HashSet<>()).add(priority);
+        if (!type.equals("prflx")) {
+            typePreferences.get(side).computeIfAbsent(type, _ -> new HashSet<>()).add((int) (priority >>> 24));
+        }
+    }
+
+    /// {@return how many times a side put an application datagram of this content on the wire, directly or through
+    /// the TURN server}
+    ///
+    /// @param side    the sending side
+    /// @param content the datagram
+    public synchronized long dataOnWire(Side side, byte[] content) {
+        return dataOnWire.get(side).getOrDefault(ByteBuffer.wrap(content), 0L);
+    }
+
+    /// {@return the last time, strictly before now, an authenticated success to a check of a side on a 5-tuple reached
+    /// it: the freshest consent the side holds on the tuple (RFC 7675 section 5.1)}
+    ///
+    /// @param side   the side
+    /// @param local  the tuple's local address, the relayed address of a relayed candidate, or `null` for any local
+    ///               address that is not the TURN server's
+    /// @param remote the tuple's remote address
+    public synchronized OptionalLong lastConsent(Side side, InetSocketAddress local, InetSocketAddress remote) {
+        var now = now();
+        var best = -1L;
+        for (var entry : credits.entrySet()) {
+            var tuple = entry.getKey();
+            if (tuple.side() != side || !tuple.remote().equals(remote) || (local != null
+                    ? !tuple.local().equals(local) : tuple.local().getAddress().equals(server))) {
+                continue;
+            }
+            for (var time : entry.getValue()) {
+                if (time < now && time > best) {
+                    best = time;
+                }
+            }
+        }
+        return best < 0 ? OptionalLong.empty() : OptionalLong.of(best);
+    }
+
+    /// {@return the last new check a side sent directly to an address of the other side (its own, or its NAT's), with
+    /// its plaintext USERNAME and role attribute, which anyone on the path reads}
+    ///
+    /// @param sender the side that sent it
+    public synchronized Optional<ObservedCheck> lastCheck(Side sender) {
+        return Optional.ofNullable(lastChecks.get(sender));
     }
 
     /// Records that a side regathers (an ICE restart, a network change): a new attempt at its TURN servers.
@@ -337,6 +442,7 @@ public final class IceWireMonitor {
         var closed = closedAt.get(side);
         judge(Rule.CLOSE_QUIET, closed == null, () -> side + " sent " + sent.bytes().length + " bytes from "
                 + sent.from() + " to " + sent.to() + " " + millis(now - closed) + " ms after its agent closed");
+        countData(side, sent.to(), sent.bytes());
         if (sent.to().getAddress().equals(server) && sent.to().getPort() == TraceTurnServer.PORT) {
             toServer(side, sent.from(), sent.bytes(), now);
         } else {
@@ -412,6 +518,8 @@ public final class IceWireMonitor {
         } else if (message.errorCode() == 487 && check.roleAttribute != null) {
             conflicts.put(check.tuple, now);
             var model = roles.get(check.side);
+            // the conflict may switch the role the application set, which ice.role-switch judges from here
+            model.applied = null;
             // RFC 8445 7.2.5.1: the agent ends in the role opposite to the one its request claimed; one that still
             // held that role switches now and changes its tie-breaker, one that already switched keeps it
             var switching = model.role != null && model.role.equals(check.roleAttribute);
@@ -422,6 +530,35 @@ public final class IceWireMonitor {
                 model.tieBreaker = null;
             }
         }
+    }
+
+    /// Counts the application datagram a side put on the wire, directly or in a Send indication or ChannelData to the
+    /// TURN server, whatever the state of the allocation.
+    private void countData(Side side, InetSocketAddress to, byte[] bytes) {
+        var payload = bytes;
+        if (to.getAddress().equals(server) && to.getPort() == TraceTurnServer.PORT) {
+            try {
+                if (StunWire.isChannelRange(bytes)) {
+                    payload = StunWire.channelPayload(bytes);
+                } else if (StunWire.isStunRange(bytes)) {
+                    var message = StunWire.decode(bytes);
+                    var data = message.first(StunWire.DATA_ATTRIBUTE);
+                    if (message.messageClass() != StunWire.INDICATION || message.method() != StunWire.SEND
+                            || data.isEmpty()) {
+                        return;
+                    }
+                    payload = data.get().value();
+                } else {
+                    return;
+                }
+            } catch (StunWire.Malformed malformed) {
+                return;
+            }
+        }
+        if (payload.length == 0 || StunWire.isStunRange(payload) || StunWire.isChannelRange(payload)) {
+            return;
+        }
+        dataOnWire.get(side).merge(ByteBuffer.wrap(payload.clone()), 1L, Long::sum);
     }
 
     /// Journals a datagram that is STUN or ChannelData: its kind, addresses and a summary of the message.
@@ -825,6 +962,17 @@ public final class IceWireMonitor {
                         + (integrity ? "" : ", no MESSAGE-INTEGRITY that verifies under the peer's password")
                         + (message.u32(StunWire.PRIORITY).isPresent() ? "" : ", no PRIORITY")
                         + (roleAttribute != null && tieBreaker != null ? "" : ", not exactly one role attribute"));
+        var priority = message.u32(StunWire.PRIORITY);
+        var bases = localPriorities.get(side).get(tuple.local());
+        if (priority.isPresent() && bases != null) {
+            judgePriority(side, transaction, tuple, priority.get(), bases);
+        }
+        // only a check that reaches an address of the other side: one to an attacker's candidate would have the
+        // impostor ask the attacker, which answers anything
+        if (sender == side && receiver == side.other() && roleAttribute != null
+                && sides.apply(tuple.remote()) == receiver) {
+            lastChecks.put(side, new ObservedCheck(username, tuple.remote(), roleAttribute, tieBreaker));
+        }
         var useCandidate = message.has(StunWire.USE_CANDIDATE);
         var validatedAt = validated.get(Arrays.asList(side, tuple.local(), tuple.remote(), username));
         var preValidation = validatedAt == null || validatedAt >= now;
@@ -844,6 +992,14 @@ public final class IceWireMonitor {
         }
         var model = roles.get(side);
         if (roleAttribute != null) {
+            var applied = model.applied;
+            if (applied != null && now > applied.since()) {
+                judge(Rule.ROLE_APPLIED, roleAttribute.equals(applied.role()), () -> side + " sent check "
+                        + transaction + " as " + roleAttribute + ", its first new check since the application set "
+                        + "its role to " + applied.role() + " at " + millis(applied.since()) + " ms, with no role "
+                        + "conflict between");
+                model.applied = null;
+            }
             var pending = model.pending;
             if (pending != null && pending.since < now) {
                 judge(Rule.ROLE_SWITCH, roleAttribute.equals(pending.role) && (pending.oldTieBreaker == null
@@ -862,12 +1018,41 @@ public final class IceWireMonitor {
         }
     }
 
+    /// Judges the PRIORITY of a check by RFC 8445: its low 24 bits, local preference and component, are those of a
+    /// local candidate whose checks leave from the check's source, and its type preference is the one value of the
+    /// side's checks, none of the host, server-reflexive or relayed ones, and above the server-reflexive one.
+    private void judgePriority(Side side, String transaction, Tuple tuple, long value, Set<Long> bases) {
+        var typePreference = (int) (value >>> 24);
+        var low = value & 0xFFFFFFL;
+        var matches = bases.stream().anyMatch(priority -> (priority & 0xFFFFFFL) == low);
+        var clash = typePreferences.get(side).entrySet().stream()
+                .filter(entry -> entry.getValue().contains(typePreference)).map(Map.Entry::getKey).findFirst();
+        var reflexive = typePreferences.get(side).getOrDefault("srflx", Set.of()).stream()
+                .mapToInt(Integer::intValue).max();
+        var belowReflexive = reflexive.isPresent() && typePreference <= reflexive.getAsInt();
+        var first = checkTypePreference.putIfAbsent(side, typePreference);
+        var constant = first == null || first == typePreference;
+        judge(Rule.CHECK_PRIORITY, matches && clash.isEmpty() && !belowReflexive && constant, () -> side
+                + " sent check " + transaction + " from " + tuple.local() + " with PRIORITY " + value
+                + " (type preference " + typePreference + ")" + (matches ? "" : ", whose local preference and "
+                + "component are those of no local candidate there (priorities " + bases + ")")
+                + clash.map(type -> ", the type preference of its " + type + " candidates").orElse("")
+                + (belowReflexive ? ", not above its server-reflexive type preference " + reflexive.getAsInt() : "")
+                + (constant ? "" : ", not the type preference " + first + " of its first check"));
+    }
+
     private void response(Side side, Tuple tuple, StunWire.Message message, boolean fingerprint, long now) {
         var check = checks.get(message.transaction());
         if (check == null || check.side == side) {
             return;
         }
         var success = message.messageClass() == StunWire.SUCCESS;
+        var responder = roles.get(side);
+        if (success && responder.applied != null && responder.applied.role().equals(check.roleAttribute)) {
+            // a success to a peer claiming the role the application set is a conflict the responder resolved by
+            // switching (RFC 8445 7.3.1.1), which ice.role-conflict judges
+            responder.applied = null;
+        }
         var code = success ? 0 : message.errorCode();
         if (success || code == 487) {
             var integrity = StunWire.integrityValid(message, check.key).orElse(false);
@@ -977,6 +1162,13 @@ public final class IceWireMonitor {
             }
         }
         consentIntervals.addAll(judged);
+        if (judged.size() >= SPREAD_SAMPLE) {
+            var shortest = judged.stream().mapToLong(Long::longValue).min().orElseThrow();
+            var longest = judged.stream().mapToLong(Long::longValue).max().orElseThrow();
+            judge(Rule.CONSENT_SPREAD, longest - shortest >= SPREAD_NANOS, () -> "the " + judged.size()
+                    + " consent intervals judged span " + millis(longest - shortest) + " ms, from " + millis(shortest)
+                    + " to " + millis(longest) + " ms, less than 0.8 s of the 4 to 6 s range");
+        }
         if (judged.size() >= RANDOMIZED_SAMPLE) {
             var median = median(judged);
             var fixed = judged.stream().allMatch(gap -> Math.abs(gap - median) <= FIXED_SPREAD * median);
@@ -1173,6 +1365,21 @@ public final class IceWireMonitor {
         private String role;
         private String tieBreaker;
         private PendingSwitch pending;
+        /// The role the application set, until the first new check after it or a role conflict.
+        private Applied applied;
+    }
+
+    /// A role the application set, and when.
+    private record Applied(String role, long since) {
+    }
+
+    /// A check as the wire shows it to anyone on the path.
+    ///
+    /// @param username   its USERNAME, `RFRAG:LFRAG`
+    /// @param target     where it was sent, an address of the other side
+    /// @param role       `controlling` or `controlled`, as its role attribute claims
+    /// @param tieBreaker its tie-breaker, as hex
+    public record ObservedCheck(String username, InetSocketAddress target, String role, String tieBreaker) {
     }
 
     /// A role switch a delivered 487 asked for.
