@@ -36,12 +36,20 @@ final class BrowserDifferences {
     }
 
     /// Runs `body`, then fails a required run, or skips a developer run, when it met an unapproved difference
-    /// through [#accept]; a body that throws has those differences attached as suppressed failures.
+    /// through [#accept]; a body that fails has those differences added to its message, each after a line of its
+    /// own, so a failure that matches a known bug cannot carry an unapproved difference unseen.
     static void within(Body body) throws Exception {
         var pending = new ArrayList<String>();
         PENDING.set(pending);
         try {
             body.run();
+        } catch (AssertionError failure) {
+            if (pending.isEmpty()) {
+                throw failure;
+            }
+            var all = new AssertionError(failure.getMessage() + "\n--- and " + pending.size()
+                    + " unapproved differences:\n" + String.join("\n", pending), failure);
+            throw all;
         } catch (Throwable failure) {
             pending.forEach(message -> failure.addSuppressed(new AssertionError(message)));
             throw failure;

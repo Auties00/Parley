@@ -622,12 +622,18 @@ abstract class BrowserInterop {
         }
     }
 
-    /// Throws the first of `failures` with the others suppressed in it, if there is one.
+    /// Throws the failure of `failures` if there is one; several are thrown as one whose message holds every
+    /// message, each after a line of its own, with the failures suppressed in it, so a failure that matches a known
+    /// bug cannot carry another unseen.
     private static void throwAll(List<AssertionError> failures) {
+        if (failures.size() == 1) {
+            throw failures.getFirst();
+        }
         if (!failures.isEmpty()) {
-            var first = failures.getFirst();
-            failures.subList(1, failures.size()).forEach(first::addSuppressed);
-            throw first;
+            var all = new AssertionError(failures.size() + " judgements failed:\n" + failures.stream()
+                    .map(failure -> "--- " + failure.getMessage()).collect(Collectors.joining("\n")));
+            failures.forEach(all::addSuppressed);
+            throw all;
         }
     }
 

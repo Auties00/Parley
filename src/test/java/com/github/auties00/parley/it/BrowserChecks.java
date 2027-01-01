@@ -690,7 +690,8 @@ final class BrowserChecks {
     private static void compare(List<String> mismatches, List<String> agreements, long expected, long actual,
                                 String what) {
         if (expected != actual) {
-            mismatches.add(what + ": expected " + expected + " but was " + actual);
+            mismatches.add(what + ": expected " + expected + " but was " + actual + ", " + (expected - actual)
+                    + " apart");
         } else {
             agreements.add(what + ": both " + expected);
         }
@@ -1151,7 +1152,8 @@ final class BrowserChecks {
                     + "timestamp");
         }
         // Frames with equal bytes (silent audio) make the first match ambiguous, so every alignment is walked and
-        // the first one that holds is kept; with none, the first one's failure is reported
+        // the first one that holds is kept; with none, the failure of the one that matched the most of Parley's
+        // frames is reported, the alignment a wrong start cannot explain
         var candidates = new ArrayList<int[]>();
         for (var index = 0; index < sent.size(); index++) {
             if (sent.get(index).hash().equals(received.getFirst().hash())) {
@@ -1167,9 +1169,11 @@ final class BrowserChecks {
                 + sent.size() + " frames, starting " + sent.subList(0, Math.min(5, sent.size())) + ", Parley received "
                 + received.size() + ", starting " + received.subList(0, Math.min(5, received.size())));
         String failure = null;
+        var furthest = -1;
         for (var candidate : candidates) {
             var checked = received.subList(candidate[1], received.size());
-            var outcome = walk(what, sent, candidate[0], checked, excused, timestamps);
+            var reached = new int[1];
+            var outcome = walk(what, sent, candidate[0], checked, excused, timestamps, reached);
             if (outcome.startsWith("ok ")) {
                 assertTrue(checked.size() >= minimum, what + ": only " + checked.size() + " of Parley's frames fall "
                         + "within the browser's record, fewer than " + minimum);
@@ -1179,7 +1183,8 @@ final class BrowserChecks {
                 return checked.size() + " frames agreed, " + outcome.substring(3) + " missing, each late or absent "
                         + "on the wire, " + candidate[1] + " received before the browser's record began";
             }
-            if (failure == null) {
+            if (reached[0] > furthest) {
+                furthest = reached[0];
                 failure = outcome;
             }
         }
@@ -1607,13 +1612,16 @@ final class BrowserChecks {
     /// {@return `"ok <missing>"` when `checked` is the run of `sent` from `start` to its end, by bytes, length,
     /// key frame flag and RTP timestamp step, each sent frame missing from it `excused` by its RTP timestamp as
     /// Parley received it; otherwise the failure}
+    ///
+    /// @param reached set to how many of `checked` matched before the walk stopped, all of them past the last
     private static String walk(String what, List<FrameEntry> sent, int start, List<FrameEntry> checked,
-                               java.util.function.LongPredicate excused, boolean timestamps) {
+                               java.util.function.LongPredicate excused, boolean timestamps, int[] reached) {
         var origin = sent.get(start).timestamp();
         var base = checked.getFirst().timestamp();
         var at = start;
         var missing = 0;
         for (var index = 0; index < checked.size(); index++) {
+            reached[0] = index;
             var actual = checked.get(index);
             if (timestamps) {
                 // The browser's transform may see the timestamp before the stream's random offset is added, so the
@@ -1654,6 +1662,7 @@ final class BrowserChecks {
             }
             at++;
         }
+        reached[0] = checked.size();
         for (; at < sent.size(); at++) {
             if (!timestamps) {
                 return what + ": the browser sent " + sent.size() + " frames; Parley received " + checked.size()
