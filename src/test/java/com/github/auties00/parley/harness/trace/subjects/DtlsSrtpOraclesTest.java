@@ -11,12 +11,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import javax.crypto.KeyAgreement;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.security.spec.ECGenParameterSpec;
+import java.security.spec.NamedParameterSpec;
+import java.security.spec.XECPublicKeySpec;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -235,6 +243,166 @@ class DtlsSrtpOraclesTest {
             assertArrayEquals(Arrays.copyOfRange(material, 46, 60), keys.serverSalt());
             assertArrayEquals(new int[]{16, 14}, DtlsSrtpOracles.srtpMasterLengths("SRTP_AES128_CM_HMAC_SHA1_80"));
             assertArrayEquals(new int[]{32, 12}, DtlsSrtpOracles.srtpMasterLengths("SRTP_AEAD_AES_256_GCM"));
+        }
+    }
+
+    @Nested
+    @DisplayName("key schedules")
+    class Schedules {
+        private static byte[] hex(String value) {
+            return HexFormat.of().parseHex(value.replace(" ", ""));
+        }
+
+        @Test
+        @DisplayName("derives the handshake, traffic, master and exporter secrets of RFC 8448 section 3 (RFC 8446 7.1)")
+        void rfc8448() {
+            var mac = "HmacSHA256";
+            var shared = hex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d");
+            var handshake = DtlsSrtpOracles.handshakeSecret13(mac, "tls13 ", shared);
+            assertArrayEquals(hex("1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"), handshake);
+            var helloHash = hex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8");
+            var clientHandshake = DtlsSrtpOracles.deriveSecret(mac, "tls13 ", handshake, "c hs traffic", helloHash);
+            assertArrayEquals(hex("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21"),
+                    clientHandshake);
+            var serverHandshake = DtlsSrtpOracles.deriveSecret(mac, "tls13 ", handshake, "s hs traffic", helloHash);
+            assertArrayEquals(hex("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"),
+                    serverHandshake);
+            assertArrayEquals(hex("3fce516009c21727d0f2e4e86ee403bc"),
+                    DtlsSrtpOracles.trafficKey(mac, "tls13 ", serverHandshake, 16));
+            assertArrayEquals(hex("5d313eb2671276ee13000b30"), DtlsSrtpOracles.trafficIv(mac, "tls13 ",
+                    serverHandshake));
+            assertArrayEquals(hex("dbfaa693d1762c5b666af5d950258d01"),
+                    DtlsSrtpOracles.trafficKey(mac, "tls13 ", clientHandshake, 16));
+            assertArrayEquals(hex("5bd3c71b836e0b76bb73265f"), DtlsSrtpOracles.trafficIv(mac, "tls13 ",
+                    clientHandshake));
+            var master = DtlsSrtpOracles.masterSecret13(mac, "tls13 ", handshake);
+            assertArrayEquals(hex("18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919"), master);
+            var finishedHash = hex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13");
+            assertArrayEquals(hex("9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5"),
+                    DtlsSrtpOracles.deriveSecret(mac, "tls13 ", master, "c ap traffic", finishedHash));
+            assertArrayEquals(hex("a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643"),
+                    DtlsSrtpOracles.deriveSecret(mac, "tls13 ", master, "s ap traffic", finishedHash));
+            assertArrayEquals(hex("fe22f881176eda18eb8f44529e6792c50c9a3f89452f68d8ae311b4309d3cf50"),
+                    DtlsSrtpOracles.deriveSecret(mac, "tls13 ", master, "exp master", finishedHash));
+        }
+
+        @Test
+        @DisplayName("opens the client's Finished record of RFC 8448 section 3: AEAD, nonce, header (RFC 8446 5.2)")
+        void openRecord() {
+            var record = hex("1703030035 75ec4dc238cce60b298044 a71e219c56cc77b0517fe9b93c7a4bfc"
+                    + "44d87f38f80338ac98fc46deb384bd1c aeacab6867d726c40546");
+            var header = Arrays.copyOf(record, 5);
+            var ciphertext = Arrays.copyOfRange(record, 5, record.length);
+            var key = hex("dbfaa693d1762c5b666af5d950258d01");
+            var iv = hex("5bd3c71b836e0b76bb73265f");
+            var inner = DtlsSrtpOracles.open13(0x1301, key, iv, header, 0, ciphertext);
+            assertEquals(22, inner.type());
+            assertArrayEquals(hex("14000020a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61"),
+                    inner.content());
+            assertNull(DtlsSrtpOracles.open13(0x1301, key, iv, header, 1, ciphertext), "another sequence number");
+            header[4] ^= 1;
+            assertNull(DtlsSrtpOracles.open13(0x1301, key, iv, header, 0, ciphertext), "another header");
+        }
+
+        @Test
+        @DisplayName("forms the nonce from the 64-bit sequence number alone, XORed into the IV's end (RFC 8446 5.3)")
+        void nonce() {
+            var iv = hex("000102030405060708090a0b");
+            assertArrayEquals(hex("00010203 0405060708090a0b"), DtlsSrtpOracles.nonce13(iv, 0));
+            assertArrayEquals(hex("00010203 0405060708090b0a"), DtlsSrtpOracles.nonce13(iv, 0x0101));
+            assertArrayEquals(hex("00010203 fb050607 08090a0b"), DtlsSrtpOracles.nonce13(iv, 0xFF00000000000000L));
+        }
+
+        @Test
+        @DisplayName("takes the DTLS 1.2 master secret over the session hash only when extended (RFC 7627 4)")
+        void masterSecret12() {
+            var preMaster = hex("0102030405060708090a0b0c0d0e0f10");
+            var hash = hex("aa".repeat(32));
+            var clientRandom = hex("11".repeat(32));
+            var serverRandom = hex("22".repeat(32));
+            assertArrayEquals(DtlsSrtpOracles.prf("HmacSHA256", preMaster, "extended master secret", hash, 48),
+                    DtlsSrtpOracles.masterSecret12("HmacSHA256", preMaster, true, hash, clientRandom, serverRandom));
+            var randoms = Arrays.copyOf(clientRandom, 64);
+            System.arraycopy(serverRandom, 0, randoms, 32, 32);
+            assertArrayEquals(DtlsSrtpOracles.prf("HmacSHA256", preMaster, "master secret", randoms, 48),
+                    DtlsSrtpOracles.masterSecret12("HmacSHA256", preMaster, false, hash, clientRandom, serverRandom));
+        }
+
+        @Test
+        @DisplayName("reassembles a message from overlapping fragments, and refuses one whose copies differ")
+        void reassemble() {
+            var messages = new DtlsSrtpOracles.Messages();
+            messages.add(new DtlsSrtpOracles.Fragment(11, 6, 3, 0, hex("010203")));
+            assertTrue(messages.complete().isEmpty());
+            messages.add(new DtlsSrtpOracles.Fragment(11, 6, 3, 2, hex("030405")));
+            messages.add(new DtlsSrtpOracles.Fragment(11, 6, 3, 5, hex("06")));
+            var complete = messages.complete();
+            assertEquals(1, complete.size());
+            assertArrayEquals(hex("010203040506"), complete.getFirst().body());
+            assertArrayEquals(hex("0b000006 0003 000000 000006 010203040506"),
+                    DtlsSrtpOracles.dtlsMessage(complete.getFirst()));
+            assertArrayEquals(hex("0b000006 010203040506"), DtlsSrtpOracles.tlsMessage(11, hex("010203040506")));
+            messages.add(new DtlsSrtpOracles.Fragment(11, 6, 3, 1, hex("ff")));
+            assertTrue(messages.complete().isEmpty());
+        }
+
+        @Test
+        @DisplayName("reads the extensions and key shares of hand-built hellos (RFC 6347 4.2.1, RFC 8446 4.1.2, 4.2.8)")
+        void hellos() {
+            var random = "33".repeat(32);
+            // version, random, session id of 1 byte, cookie of 2 bytes, 2 suites, 1 compression method, extensions:
+            // extended_master_secret (empty) and key_share with one X25519 share of 2 bytes
+            var clientHello = hex("fefd" + random + "01aa" + "02bbcc" + "0004c02b1301" + "0100"
+                    + "0010" + "00170000" + "0033" + "0008" + "0006" + "001d0002abcd");
+            var extensions = DtlsSrtpOracles.helloExtensions(DtlsSrtpOracles.CLIENT_HELLO, clientHello);
+            assertEquals(List.of(23, 51), List.copyOf(extensions.keySet()));
+            var shares = DtlsSrtpOracles.clientKeyShares(extensions.get(51));
+            assertEquals(1, shares.size());
+            assertEquals(0x1d, shares.getFirst().group());
+            assertArrayEquals(hex("abcd"), shares.getFirst().key());
+            var serverHello = hex("fefd" + random + "00" + "1301" + "00" + "000a" + "0033" + "0006" + "001d0002ef01");
+            var share = DtlsSrtpOracles.serverKeyShare(DtlsSrtpOracles.helloExtensions(DtlsSrtpOracles.SERVER_HELLO,
+                    serverHello).get(51));
+            assertEquals(0x1d, share.group());
+            assertArrayEquals(hex("ef01"), share.key());
+            assertNull(DtlsSrtpOracles.helloExtensions(DtlsSrtpOracles.SERVER_HELLO, Arrays.copyOf(serverHello,
+                    serverHello.length - 1)));
+            assertArrayEquals(hex("0401"), DtlsSrtpOracles.serverKeyExchangePoint(hex("030017020401" + "0403")));
+            assertArrayEquals(hex("0401"), DtlsSrtpOracles.clientKeyExchangePoint(hex("020401")));
+            assertNull(DtlsSrtpOracles.clientKeyExchangePoint(hex("030401")));
+        }
+
+        @Test
+        @DisplayName("records the key pairs the JDK generates and agrees on the secret the JDK computes (RFC 7748 6.1)")
+        void recordedKeyPairs() throws Exception {
+            RecordedKeyPairs.install();
+            for (var algorithm : new String[]{"XDH", "EC"}) {
+                var generator = KeyPairGenerator.getInstance(algorithm);
+                assertEquals(RecordedKeyPairs.PROVIDER, generator.getProvider().getName());
+                if (algorithm.equals("XDH")) {
+                    generator.initialize(NamedParameterSpec.X25519);
+                } else {
+                    generator.initialize(new ECGenParameterSpec("secp256r1"));
+                }
+                var first = generator.generateKeyPair();
+                var second = generator.generateKeyPair();
+                var agreement = KeyAgreement.getInstance(algorithm.equals("EC") ? "ECDH" : "XDH");
+                agreement.init(first.getPrivate());
+                agreement.doPhase(second.getPublic(), true);
+                assertArrayEquals(agreement.generateSecret(), RecordedKeyPairs.agree(
+                        RecordedKeyPairs.wire(first.getPublic()), RecordedKeyPairs.wire(second.getPublic())));
+                assertEquals(algorithm.equals("EC") ? 65 : 32, RecordedKeyPairs.wire(first.getPublic()).length);
+            }
+            assertNull(RecordedKeyPairs.agree(new byte[32], new byte[32]));
+            // RFC 7748 section 6.1: Alice's public key, little-endian on the wire
+            var wire = hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+            var bigEndian = new byte[32];
+            for (var i = 0; i < 32; i++) {
+                bigEndian[i] = wire[31 - i];
+            }
+            var key = KeyFactory.getInstance("XDH").generatePublic(new XECPublicKeySpec(
+                    NamedParameterSpec.X25519, new BigInteger(1, bigEndian)));
+            assertArrayEquals(wire, RecordedKeyPairs.wire(key));
         }
     }
 

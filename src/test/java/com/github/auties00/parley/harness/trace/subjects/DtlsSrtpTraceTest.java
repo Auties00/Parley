@@ -13,14 +13,16 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 /// The random traces of a DTLS association with SRTP over adversarial paths that every build runs ([TraceCampaign],
 /// [DtlsSrtpSubject]), and two checks of what the campaign's own scenarios judged, over the first run of each: every
-/// rule judged at least its minimum, and few handshakes went untimed. The table of each rule's definition of right,
-/// judgments, skipped verdicts and minimum is written to `target/harness/trace-dtls-srtp-rules.tsv`.
+/// rule judged at least its minimum, and the rules that may skip a verdict skipped few. The table of each rule's
+/// definition of right, judgments, skipped verdicts and minimum is written to
+/// `target/harness/trace-dtls-srtp-rules.tsv`.
 @DisplayName("trace harness: DTLS and SRTP over adversarial paths")
 class DtlsSrtpTraceTest {
     /// The scenarios of a campaign, before `parley.fuzz.scale`.
@@ -30,16 +32,32 @@ class DtlsSrtpTraceTest {
     /// must judge something. A quarter of the scenarios are clean both ways (each direction is clean with probability
     /// 1/2), and a third run DTLS 1.2 alone: `close-answered` and `auth-clean` are judged in every clean scenario
     /// (once and twice), `key-update-12` in every DTLS 1.2 one, so in 50 scenarios each count falls below its minimum
-    /// with a probability under 10^-4 (binomial tails of 50 draws at 1/4 and 1/3).
+    /// with a probability under 10^-4 (binomial tails of 50 draws at 1/4 and 1/3). `srtp.rollover` is judged by every
+    /// `wrap-a` or `wrap-b` step a keyed side takes: 2 of the 26 operations, so a scenario of 24 steps holds one with
+    /// probability `1 - (24/26)^24`, above 0.85, and its side is keyed with probability above 1/2 (the handshake
+    /// completes in all but the rare scenario, and a close or restart can take the keys away only for the steps after
+    /// it); with at least 0.4 of the scenarios judging it, 50 scenarios judge it fewer than 8 times with a probability
+    /// under 10^-4.
     private static final Map<String, Integer> MINIMUMS = Map.of(
             "dtls.close-answered", 3,
             "dtls.auth-clean", 6,
-            "dtls.key-update-12", 4);
+            "dtls.key-update-12", 4,
+            "srtp.rollover", 8);
 
-    /// The largest share of handshakes a campaign may leave untimed, because a settle gave up waiting for a thread:
-    /// past it, a host too loaded for the settle's limit, or a product thread that never comes to rest, has turned
-    /// off the timing rules.
-    private static final double UNTIMED_CEILING = 0.10;
+    /// The largest share of its verdicts a rule judged once per handshake may skip in a campaign: `handshake-time`
+    /// skips the handshakes during which a settle gave up waiting for a thread, and past a tenth a host too loaded for
+    /// the settle's limit, or a product thread that never comes to rest, has turned the timer rules off;
+    /// `keys-derived` skips an association whose handshake it cannot read off the wire, which happens in none while
+    /// the reading works.
+    private static final Map<String, Double> SKIP_CEILINGS = Map.of(
+            "dtls.handshake-time", 0.10,
+            "dtls.keys-derived", 0.10);
+
+    /// The timer rules judged per handshake message or fragment, which skip only the verdicts of a handshake that
+    /// `handshake-time` leaves untimed, so its ceiling bounds theirs: a skip of theirs in a campaign in which no
+    /// handshake went untimed is a failure.
+    private static final List<String> UNTIMED_ONLY = List.of("dtls.retransmit-backoff",
+            "dtls.retransmit-once");
 
     @TestFactory
     @Timeout(value = 30, unit = TimeUnit.MINUTES)
@@ -49,7 +67,8 @@ class DtlsSrtpTraceTest {
         var total = FuzzInputs.iterations(SCENARIOS);
         return Stream.concat(TraceCampaign.cases(subject, 0xD715_0000L, SCENARIOS, 24), Stream.of(
                 DynamicTest.dynamicTest("every rule judged at least its minimum", () -> rules(subject, total)),
-                DynamicTest.dynamicTest("at most a tenth of the handshakes went untimed", () -> timed(subject))));
+                DynamicTest.dynamicTest("the timer and key derivation rules skipped at most a tenth of the handshakes",
+                        () -> skips(subject))));
     }
 
     private static long minimum(String rule, int total) {
@@ -81,18 +100,40 @@ class DtlsSrtpTraceTest {
         }
     }
 
-    private static void timed(DtlsSrtpSubject subject) {
-        var timed = subject.judged().get("dtls.handshake-time");
-        var untimed = subject.skipped().get("dtls.handshake-time");
-        if (timed + untimed == 0) {
-            throw new AssertionError("the campaign judged no handshake");
+    private static void skips(DtlsSrtpSubject subject) {
+        var judged = subject.judged();
+        var skipped = subject.skipped();
+        for (var rule : UNTIMED_ONLY) {
+            if (skipped.get(rule) > 0 && skipped.get("dtls.handshake-time") == 0) {
+                throw new AssertionError(rule + " skipped " + skipped.get(rule) + " verdicts although no handshake"
+                        + " went untimed");
+            }
         }
-        var share = untimed / (double) (timed + untimed);
-        if (share <= UNTIMED_CEILING) {
+        // each side puts at least one plaintext handshake fragment on the wire in every handshake it takes part in
+        // (the ClientHello; the ServerHello, HelloVerifyRequest or HelloRetryRequest), and handshake-time judges each
+        // side of each timed handshake once
+        if (judged.get("dtls.retransmit-once") < judged.get("dtls.handshake-time")) {
+            throw new AssertionError("dtls.retransmit-once judged " + judged.get("dtls.retransmit-once")
+                    + " fragments in " + judged.get("dtls.handshake-time") + " timed handshake sides, at least one"
+                    + " each");
+        }
+        var above = new ArrayList<String>();
+        for (var rule : SKIP_CEILINGS.keySet().stream().sorted().toList()) {
+            var done = judged.get(rule);
+            var left = skipped.get(rule);
+            if (done + left == 0) {
+                throw new AssertionError("the campaign reached no verdict of " + rule);
+            }
+            var ceiling = SKIP_CEILINGS.get(rule);
+            if (left / (double) (done + left) > ceiling) {
+                above.add(rule + " skipped " + left + " of " + (done + left) + " verdicts, past the ceiling of "
+                        + (int) Math.round(ceiling * 100) + "%");
+            }
+        }
+        if (above.isEmpty()) {
             return;
         }
-        var message = untimed + " of " + (timed + untimed) + " handshake verdicts went untimed, because a settle gave"
-                + " up waiting for a thread, past the ceiling of " + (int) (UNTIMED_CEILING * 100) + "%";
+        var message = String.join("; ", above);
         if (System.getenv("CI") != null) {
             throw new AssertionError("in CI: " + message);
         }

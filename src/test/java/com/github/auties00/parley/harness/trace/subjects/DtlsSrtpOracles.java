@@ -1,8 +1,11 @@
 package com.github.auties00.parley.harness.trace.subjects;
 
+import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
 import javax.crypto.spec.ChaCha20ParameterSpec;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -11,7 +14,10 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 /// The readings of the wire and the RFC rules [DtlsSrtpSubject] judges Parley by, written from the RFCs and never from
 /// Parley's own code: the DTLS record headers of a datagram (RFC 6347 section 4.1, RFC 9147 section 4), the handshake
@@ -47,6 +53,31 @@ final class DtlsSrtpOracles {
 
     /// The handshake type of a `ServerHello` (RFC 5246 section 7.4, RFC 8446 appendix B.3).
     static final int SERVER_HELLO = 2;
+
+    /// The handshake type of a `HelloVerifyRequest` (RFC 6347 section 4.2.1).
+    static final int HELLO_VERIFY_REQUEST = 3;
+
+    /// The handshake type of a `ServerKeyExchange` (RFC 5246 section 7.4).
+    static final int SERVER_KEY_EXCHANGE = 12;
+
+    /// The handshake type of a `ClientKeyExchange` (RFC 5246 section 7.4).
+    static final int CLIENT_KEY_EXCHANGE = 16;
+
+    /// The handshake type of a `Finished` (RFC 5246 section 7.4, RFC 8446 appendix B.3).
+    static final int FINISHED = 20;
+
+    /// The handshake type of the synthetic `message_hash` that replaces the first `ClientHello` in the transcript
+    /// after a `HelloRetryRequest` (RFC 8446 section 4.4.1).
+    static final int MESSAGE_HASH = 254;
+
+    /// The `extended_master_secret` extension (RFC 7627 section 5.1).
+    static final int EXTENDED_MASTER_SECRET = 23;
+
+    /// The `key_share` extension (RFC 8446 section 4.2.8).
+    static final int KEY_SHARE = 51;
+
+    /// The content type of handshake records (RFC 5246 section 6.2.1).
+    static final int HANDSHAKE = 22;
 
     private DtlsSrtpOracles() {
         throw new AssertionError("DtlsSrtpOracles cannot be instantiated");
@@ -189,21 +220,33 @@ final class DtlsSrtpOracles {
             if (header.unified() || header.type() != 22 || header.epoch() != 0) {
                 continue;
             }
-            var at = span.body();
-            var end = span.body() + span.length();
-            while (end - at >= HANDSHAKE_HEADER) {
-                var type = datagram[at] & 0xFF;
-                var length = u24(datagram, at + 1);
-                var sequence = (datagram[at + 4] & 0xFF) << 8 | datagram[at + 5] & 0xFF;
-                var offset = u24(datagram, at + 6);
-                var fragmentLength = u24(datagram, at + 9);
-                if (at + HANDSHAKE_HEADER + fragmentLength > end) {
-                    break;
-                }
-                fragments.add(new Fragment(type, length, sequence, offset, Arrays.copyOfRange(datagram,
-                        at + HANDSHAKE_HEADER, at + HANDSHAKE_HEADER + fragmentLength)));
-                at += HANDSHAKE_HEADER + fragmentLength;
+            fragments.addAll(fragments(datagram, span.body(), span.body() + span.length()));
+        }
+        return fragments;
+    }
+
+    /// {@return the handshake fragments in the bytes `from` to `to` of `data`, the content of one handshake record}:
+    /// each after a 12-byte header (RFC 6347 section 4.2.2, RFC 9147 section 5.2); a fragment that runs past `to`
+    /// ends the reading
+    ///
+    /// @param data the bytes
+    /// @param from the first byte of the content
+    /// @param to   the byte after the content
+    static List<Fragment> fragments(byte[] data, int from, int to) {
+        var fragments = new ArrayList<Fragment>();
+        var at = from;
+        while (to - at >= HANDSHAKE_HEADER) {
+            var type = data[at] & 0xFF;
+            var length = u24(data, at + 1);
+            var sequence = (data[at + 4] & 0xFF) << 8 | data[at + 5] & 0xFF;
+            var offset = u24(data, at + 6);
+            var fragmentLength = u24(data, at + 9);
+            if (at + HANDSHAKE_HEADER + fragmentLength > to) {
+                break;
             }
+            fragments.add(new Fragment(type, length, sequence, offset, Arrays.copyOfRange(data,
+                    at + HANDSHAKE_HEADER, at + HANDSHAKE_HEADER + fragmentLength)));
+            at += HANDSHAKE_HEADER + fragmentLength;
         }
         return fragments;
     }
@@ -553,5 +596,388 @@ final class DtlsSrtpOracles {
             }
         }
         return 2 * (trips * oneWayNanos + waits);
+    }
+
+    /// One handshake message, reassembled from the fragments its sender sent.
+    ///
+    /// @param type     the handshake type
+    /// @param sequence its `message_seq`
+    /// @param body     the message body, without the handshake header
+    record Message(int type, int sequence, byte[] body) {
+    }
+
+    /// The handshake messages one sender sent in one association, reassembled from every copy of their fragments: the
+    /// bytes of a message are those its fragments carry at their offsets (RFC 6347 section 4.2.3, RFC 9147 section
+    /// 5.5); a fragment whose type or length differs from the first of its `message_seq`, or that runs past the length,
+    /// marks the message as inconsistent, and it is then never complete.
+    static final class Messages {
+        private final Map<Integer, Partial> partials = new TreeMap<>();
+
+        private static final class Partial {
+            final int type;
+            final byte[] body;
+            final boolean[] covered;
+            int missing;
+            boolean inconsistent;
+
+            Partial(int type, int length) {
+                this.type = type;
+                this.body = new byte[length];
+                this.covered = new boolean[length];
+                this.missing = length;
+            }
+        }
+
+        /// Adds the bytes of one fragment.
+        ///
+        /// @param fragment the fragment
+        void add(Fragment fragment) {
+            var partial = partials.computeIfAbsent(fragment.sequence(), _ -> new Partial(fragment.type(),
+                    fragment.length()));
+            var bytes = fragment.bytes();
+            if (partial.type != fragment.type() || partial.body.length != fragment.length()
+                    || fragment.offset() + bytes.length > partial.body.length) {
+                partial.inconsistent = true;
+                return;
+            }
+            for (var i = 0; i < bytes.length; i++) {
+                var at = fragment.offset() + i;
+                if (!partial.covered[at]) {
+                    partial.covered[at] = true;
+                    partial.body[at] = bytes[i];
+                    partial.missing--;
+                } else if (partial.body[at] != bytes[i]) {
+                    partial.inconsistent = true;
+                }
+            }
+        }
+
+        /// {@return the messages every byte of which arrived consistently, in `message_seq` order}
+        List<Message> complete() {
+            var messages = new ArrayList<Message>();
+            partials.forEach((sequence, partial) -> {
+                if (partial.missing == 0 && !partial.inconsistent) {
+                    messages.add(new Message(partial.type, sequence, partial.body.clone()));
+                }
+            });
+            return messages;
+        }
+    }
+
+    /// {@return a message as the DTLS 1.2 handshake hash takes it: as if sent in one fragment, with its `message_seq`,
+    /// a fragment offset of 0 and a fragment length equal to its length (RFC 6347 section 4.2.6)}
+    ///
+    /// @param message the message
+    static byte[] dtlsMessage(Message message) {
+        var body = message.body();
+        var out = new ByteArrayOutputStream();
+        out.write(message.type());
+        writeU24(out, body.length);
+        out.write(message.sequence() >>> 8);
+        out.write(message.sequence());
+        writeU24(out, 0);
+        writeU24(out, body.length);
+        out.writeBytes(body);
+        return out.toByteArray();
+    }
+
+    /// {@return a message as the DTLS 1.3 transcript takes it: the TLS 1.3 handshake header of type and 24-bit length,
+    /// without `message_seq`, fragment offset and fragment length (RFC 9147 section 5.2, RFC 8446 section 4)}
+    ///
+    /// @param type the handshake type
+    /// @param body the body
+    static byte[] tlsMessage(int type, byte[] body) {
+        var out = new ByteArrayOutputStream();
+        out.write(type);
+        writeU24(out, body.length);
+        out.writeBytes(body);
+        return out.toByteArray();
+    }
+
+    private static void writeU24(ByteArrayOutputStream out, int value) {
+        out.write(value >>> 16);
+        out.write(value >>> 8);
+        out.write(value);
+    }
+
+    /// {@return the extensions of a DTLS `ClientHello` or `ServerHello` body by type, in order, or `null` when the body
+    /// does not parse}: a `ClientHello` is a version, the random, a session id, a cookie (DTLS 1.2) or `legacy_cookie`
+    /// (DTLS 1.3), the cipher suites, the compression methods and the extensions (RFC 6347 section 4.2.1, RFC 9147
+    /// section 5.3); a `ServerHello` a version, the random, a session id, the suite, the compression method and the
+    /// extensions (RFC 5246 section 7.4.1.3, RFC 8446 section 4.1.3)
+    ///
+    /// @param type the handshake type, [#CLIENT_HELLO] or [#SERVER_HELLO]
+    /// @param body the body
+    static Map<Integer, byte[]> helloExtensions(int type, byte[] body) {
+        var at = 34;
+        if (at >= body.length) {
+            return null;
+        }
+        at += 1 + (body[at] & 0xFF);
+        if (type == CLIENT_HELLO) {
+            if (at >= body.length) {
+                return null;
+            }
+            at += 1 + (body[at] & 0xFF);
+            if (at + 2 > body.length) {
+                return null;
+            }
+            at += 2 + u16(body, at);
+            if (at >= body.length) {
+                return null;
+            }
+            at += 1 + (body[at] & 0xFF);
+        } else {
+            at += 3;
+        }
+        var extensions = new LinkedHashMap<Integer, byte[]>();
+        if (at == body.length) {
+            return extensions;
+        }
+        if (at + 2 > body.length || at + 2 + u16(body, at) != body.length) {
+            return null;
+        }
+        at += 2;
+        while (at < body.length) {
+            if (at + 4 > body.length) {
+                return null;
+            }
+            var extension = u16(body, at);
+            var length = u16(body, at + 2);
+            if (at + 4 + length > body.length) {
+                return null;
+            }
+            extensions.put(extension, Arrays.copyOfRange(body, at + 4, at + 4 + length));
+            at += 4 + length;
+        }
+        return extensions;
+    }
+
+    /// One key share: a group and its public key.
+    ///
+    /// @param group the group's IANA number
+    /// @param key   the public key as the wire carries it
+    record KeyShare(int group, byte[] key) {
+    }
+
+    /// {@return the key shares of a `ClientHello`'s `key_share` extension, or `null` when it does not parse}: a vector
+    /// of a 16-bit length of entries, each a group and a key of a 16-bit length (RFC 8446 section 4.2.8)
+    ///
+    /// @param extension the extension's data
+    static List<KeyShare> clientKeyShares(byte[] extension) {
+        if (extension.length < 2 || 2 + u16(extension, 0) != extension.length) {
+            return null;
+        }
+        var shares = new ArrayList<KeyShare>();
+        var at = 2;
+        while (at < extension.length) {
+            if (at + 4 > extension.length) {
+                return null;
+            }
+            var length = u16(extension, at + 2);
+            if (at + 4 + length > extension.length) {
+                return null;
+            }
+            shares.add(new KeyShare(u16(extension, at), Arrays.copyOfRange(extension, at + 4, at + 4 + length)));
+            at += 4 + length;
+        }
+        return shares;
+    }
+
+    /// {@return the key share of a `ServerHello`'s `key_share` extension, one entry of a group and a key, or `null`
+    /// when it does not parse (RFC 8446 section 4.2.8)}
+    ///
+    /// @param extension the extension's data
+    static KeyShare serverKeyShare(byte[] extension) {
+        if (extension.length < 4 || 4 + u16(extension, 2) != extension.length) {
+            return null;
+        }
+        return new KeyShare(u16(extension, 0), Arrays.copyOfRange(extension, 4, extension.length));
+    }
+
+    /// {@return the ephemeral public key of an ECDHE `ServerKeyExchange`, or `null` when it is no named curve's}: the
+    /// curve type 3 (`named_curve`), the curve and the point of an 8-bit length, then the signature (RFC 8422 section
+    /// 5.4)
+    ///
+    /// @param body the body
+    static byte[] serverKeyExchangePoint(byte[] body) {
+        if (body.length < 4 || (body[0] & 0xFF) != 3 || 4 + (body[3] & 0xFF) > body.length) {
+            return null;
+        }
+        return Arrays.copyOfRange(body, 4, 4 + (body[3] & 0xFF));
+    }
+
+    /// {@return the ephemeral public key of an ECDHE `ClientKeyExchange`, a point of an 8-bit length, or `null` when
+    /// the body is not one (RFC 8422 section 5.7)}
+    ///
+    /// @param body the body
+    static byte[] clientKeyExchangePoint(byte[] body) {
+        if (body.length < 1 || 1 + (body[0] & 0xFF) != body.length) {
+            return null;
+        }
+        return Arrays.copyOfRange(body, 1, body.length);
+    }
+
+    /// {@return the DTLS 1.2 master secret: `PRF(pre_master_secret, "extended master secret", session_hash)` when the
+    /// extended master secret was negotiated (RFC 7627 section 4), else `PRF(pre_master_secret, "master secret",
+    /// client_random || server_random)` (RFC 5246 section 8.1), 48 bytes}
+    ///
+    /// @param mac          the JCA name of the HMAC of the suite's PRF
+    /// @param preMaster    the premaster secret, the ECDHE shared secret (RFC 8422 section 5.10)
+    /// @param extended     whether both hellos carried `extended_master_secret`
+    /// @param sessionHash  the hash of the handshake messages up to the `ClientKeyExchange`
+    /// @param clientRandom the client random
+    /// @param serverRandom the server random
+    static byte[] masterSecret12(String mac, byte[] preMaster, boolean extended, byte[] sessionHash,
+                                 byte[] clientRandom, byte[] serverRandom) {
+        return extended ? prf(mac, preMaster, "extended master secret", sessionHash, 48)
+                : prf(mac, preMaster, "master secret", concat(clientRandom, serverRandom), 48);
+    }
+
+    /// {@return `HKDF-Extract(salt, ikm)`, a salt of no bytes standing for a hash length of zeros (RFC 5869 section
+    /// 2.2)}
+    ///
+    /// @param mac  the JCA name of the HMAC
+    /// @param salt the salt
+    /// @param ikm  the input keying material
+    static byte[] hkdfExtract(String mac, byte[] salt, byte[] ikm) {
+        return hmac(mac, salt.length == 0 ? new byte[hashLength(mac)] : salt).doFinal(ikm);
+    }
+
+    /// {@return `Derive-Secret(secret, label, messages)`: `HKDF-Expand-Label(secret, label, Hash(messages),
+    /// Hash.length)`, given the transcript hash (RFC 8446 section 7.1)}
+    ///
+    /// @param mac            the JCA name of the HMAC of the suite's hash
+    /// @param prefix         the label prefix ([#DTLS13], or `tls13 ` for TLS 1.3)
+    /// @param secret         the secret
+    /// @param label          the label
+    /// @param transcriptHash the hash of the messages
+    static byte[] deriveSecret(String mac, String prefix, byte[] secret, String label, byte[] transcriptHash) {
+        return expandLabel(mac, prefix, secret, label, transcriptHash, hashLength(mac));
+    }
+
+    /// {@return the TLS 1.3 handshake secret of a full handshake with no PSK: `HKDF-Extract(Derive-Secret(
+    /// HKDF-Extract(0, 0), "derived", ""), (EC)DHE)` (RFC 8446 section 7.1)}
+    ///
+    /// @param mac    the JCA name of the HMAC of the suite's hash
+    /// @param prefix the label prefix
+    /// @param shared the (EC)DHE shared secret
+    static byte[] handshakeSecret13(String mac, String prefix, byte[] shared) {
+        var early = hkdfExtract(mac, new byte[0], new byte[hashLength(mac)]);
+        var derived = deriveSecret(mac, prefix, early, "derived", digest(mac, new byte[0]));
+        return hkdfExtract(mac, derived, shared);
+    }
+
+    /// {@return the TLS 1.3 master secret: `HKDF-Extract(Derive-Secret(handshake_secret, "derived", ""), 0)` (RFC 8446
+    /// section 7.1)}
+    ///
+    /// @param mac             the JCA name of the HMAC of the suite's hash
+    /// @param prefix          the label prefix
+    /// @param handshakeSecret the handshake secret
+    static byte[] masterSecret13(String mac, String prefix, byte[] handshakeSecret) {
+        var derived = deriveSecret(mac, prefix, handshakeSecret, "derived", digest(mac, new byte[0]));
+        return hkdfExtract(mac, derived, new byte[hashLength(mac)]);
+    }
+
+    /// {@return a label's exporter secret, `Derive-Secret(exporter_master_secret, label, "")` (RFC 8446 section 7.5)}
+    ///
+    /// @param mac            the JCA name of the HMAC of the suite's hash
+    /// @param exporterMaster the exporter master secret
+    /// @param label          the exporter label
+    static byte[] exporterSecret13(String mac, byte[] exporterMaster, String label) {
+        return deriveSecret(mac, DTLS13, exporterMaster, label, digest(mac, new byte[0]));
+    }
+
+    /// {@return the write key of a traffic secret, `HKDF-Expand-Label(secret, "key", "", key_length)` (RFC 8446
+    /// section 7.3)}
+    ///
+    /// @param mac       the JCA name of the HMAC of the suite's hash
+    /// @param prefix    the label prefix
+    /// @param secret    the traffic secret
+    /// @param keyLength the AEAD key length
+    static byte[] trafficKey(String mac, String prefix, byte[] secret, int keyLength) {
+        return expandLabel(mac, prefix, secret, "key", new byte[0], keyLength);
+    }
+
+    /// {@return the write IV of a traffic secret, `HKDF-Expand-Label(secret, "iv", "", 12)` (RFC 8446 section 7.3)}
+    ///
+    /// @param mac    the JCA name of the HMAC of the suite's hash
+    /// @param prefix the label prefix
+    /// @param secret the traffic secret
+    static byte[] trafficIv(String mac, String prefix, byte[] secret) {
+        return expandLabel(mac, prefix, secret, "iv", new byte[0], 12);
+    }
+
+    /// {@return the per-record nonce: the 64-bit record sequence number, left-padded to the IV's length, XORed with the
+    /// IV (RFC 8446 section 5.3); in DTLS 1.3 the epoch is not part of it (RFC 9147 section 4)}
+    ///
+    /// @param iv       the write IV
+    /// @param sequence the record's sequence number
+    static byte[] nonce13(byte[] iv, long sequence) {
+        var nonce = iv.clone();
+        for (var i = 0; i < 8; i++) {
+            nonce[nonce.length - 1 - i] ^= (byte) (sequence >>> (8 * i));
+        }
+        return nonce;
+    }
+
+    /// The content of an opened DTLS 1.3 record.
+    ///
+    /// @param type    the true content type, the last non-zero byte of the `DTLSInnerPlaintext`
+    /// @param content the content before it
+    record Inner(int type, byte[] content) {
+    }
+
+    /// {@return the `DTLSInnerPlaintext` of a DTLS 1.3 record opened with a suite's AEAD, or `null` when it does not
+    /// authenticate or holds no content type}: the additional data is the unified header with the record number in the
+    /// clear (RFC 9147 section 4), the nonce [#nonce13(byte\[\], long)]; AES-GCM for `TLS_AES_128_GCM_SHA256` and
+    /// `TLS_AES_256_GCM_SHA384`, ChaCha20-Poly1305 for `TLS_CHACHA20_POLY1305_SHA256` (RFC 8446 section 5.2 and
+    /// appendix B.4)
+    ///
+    /// @param suite      the suite's IANA number
+    /// @param key        the write key
+    /// @param iv         the write IV
+    /// @param header     the unified header, with the record number unmasked
+    /// @param sequence   the full record sequence number
+    /// @param ciphertext the record's ciphertext, tag included
+    static Inner open13(int suite, byte[] key, byte[] iv, byte[] header, long sequence, byte[] ciphertext) {
+        byte[] plain;
+        try {
+            var nonce = nonce13(iv, sequence);
+            Cipher cipher;
+            if (suite == 0x1303) {
+                cipher = Cipher.getInstance("ChaCha20-Poly1305");
+                cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "ChaCha20"), new IvParameterSpec(nonce));
+            } else {
+                cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
+            }
+            cipher.updateAAD(header);
+            plain = cipher.doFinal(ciphertext);
+        } catch (AEADBadTagException failed) {
+            return null;
+        } catch (GeneralSecurityException exception) {
+            throw new AssertionError("the JDK refused the AEAD of suite " + suite, exception);
+        }
+        var end = plain.length;
+        while (end > 0 && plain[end - 1] == 0) {
+            end--;
+        }
+        if (end == 0) {
+            return null;
+        }
+        return new Inner(plain[end - 1] & 0xFF, Arrays.copyOf(plain, end - 1));
+    }
+
+    /// {@return the hash of the suite's HMAC over `data`: SHA-384 for `HmacSHA384`, SHA-256 otherwise}
+    ///
+    /// @param mac  the JCA name of the HMAC
+    /// @param data the data
+    static byte[] digest(String mac, byte[] data) {
+        return hash(mac, data);
+    }
+
+    private static int u16(byte[] bytes, int at) {
+        return (bytes[at] & 0xFF) << 8 | bytes[at + 1] & 0xFF;
     }
 }
