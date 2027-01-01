@@ -55,24 +55,6 @@ sealed interface Browser permits Browser.Chrome, Browser.Firefox, Browser.Safari
         return true;
     }
 
-    /// {@return whether the browser must offer Opus in RED (RFC 2198) for sending and receiving, so a required run
-    /// fails rather than skips when it does not}
-    default boolean hasOpusRed() {
-        return false;
-    }
-
-    /// {@return whether the browser must receive flexfec-03 when launched with the field trials that advertise it, so
-    /// a required run fails rather than skips when it does not}
-    default boolean receivesFlexfec03() {
-        return false;
-    }
-
-    /// {@return whether the browser must offer the video layers allocation header extension once the page turns it
-    /// on, so a required run fails rather than skips when it does not}
-    default boolean offersLayersAllocation() {
-        return false;
-    }
-
     /// Starts the browser on `url`.
     ///
     /// @param executable the executable from [#executable()]
@@ -98,7 +80,10 @@ sealed interface Browser permits Browser.Chrome, Browser.Firefox, Browser.Safari
     ///                 candidates are plain addresses
     /// @param fieldTrials  the WebRTC field trials to enable, such as `WebRTC-FlexFEC-03`; ignored by a browser that
     ///                     has none
-    record LaunchOptions(Optional<DtlsVersion> dtls, boolean loopback, boolean mdns, List<String> fieldTrials) {
+    /// @param bothDtlsVersions whether the browser offers DTLS 1.2 and 1.3 whatever its defaults, when `dtls` names no
+    ///                     version; a browser that offers both by default ignores it
+    record LaunchOptions(Optional<DtlsVersion> dtls, boolean loopback, boolean mdns, List<String> fieldTrials,
+                         boolean bothDtlsVersions) {
         /// The browser's defaults, with host candidates as plain addresses.
         static final LaunchOptions DEFAULT = new LaunchOptions(Optional.empty(), false, false);
 
@@ -107,16 +92,21 @@ sealed interface Browser permits Browser.Chrome, Browser.Firefox, Browser.Safari
             fieldTrials = List.copyOf(fieldTrials);
         }
 
-        /// Creates options that enable no field trial.
+        /// Creates options that enable no field trial and leave the DTLS versions to `dtls`.
         LaunchOptions(Optional<DtlsVersion> dtls, boolean loopback, boolean mdns) {
-            this(dtls, loopback, mdns, List.of());
+            this(dtls, loopback, mdns, List.of(), false);
         }
 
         /// {@return these options with `trials` enabled as well}
         LaunchOptions withFieldTrials(String... trials) {
             var all = new ArrayList<>(fieldTrials);
             all.addAll(List.of(trials));
-            return new LaunchOptions(dtls, loopback, mdns, all);
+            return new LaunchOptions(dtls, loopback, mdns, all, bothDtlsVersions);
+        }
+
+        /// {@return the browser's defaults with DTLS 1.2 and 1.3 both offered}
+        static LaunchOptions offeringBothDtlsVersions() {
+            return new LaunchOptions(Optional.empty(), false, false, List.of(), true);
         }
     }
 
@@ -138,24 +128,6 @@ sealed interface Browser permits Browser.Chrome, Browser.Firefox, Browser.Safari
         @Override
         public String name() {
             return "chrome";
-        }
-
-        /// Chrome offers `audio/red` without a field trial.
-        @Override
-        public boolean hasOpusRed() {
-            return true;
-        }
-
-        /// Chrome receives flexfec-03 under the `WebRTC-FlexFEC-03-Advertised` field trial.
-        @Override
-        public boolean receivesFlexfec03() {
-            return true;
-        }
-
-        /// Chrome offers `video-layers-allocation00` once `setHeaderExtensionsToNegotiate` turns it on.
-        @Override
-        public boolean offersLayersAllocation() {
-            return true;
         }
 
         @Override
@@ -274,6 +246,10 @@ sealed interface Browser permits Browser.Chrome, Browser.Firefox, Browser.Safari
                 prefs.addAll(List.of("media.peerconnection.dtls.version.min", number,
                         "media.peerconnection.dtls.version.max", number));
             });
+            if (options.dtls().isEmpty() && options.bothDtlsVersions()) {
+                prefs.addAll(List.of("media.peerconnection.dtls.version.min", "771",
+                        "media.peerconnection.dtls.version.max", "772"));
+            }
             var userJs = new StringBuilder();
             for (var index = 0; index < prefs.size(); index += 2) {
                 userJs.append("user_pref(\"").append(prefs.get(index)).append("\", ").append(prefs.get(index + 1))

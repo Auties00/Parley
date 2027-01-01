@@ -426,6 +426,85 @@ class CoverTest(unittest.TestCase):
         self.assertEqual(0, code, output)
         self.assertIn("approved, skipped in every job (linux): a.B.t(): no runner has the device", output)
 
+    def differences(self, approved, *rows):
+        path = os.path.join(self.directory, "differences.tsv")
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("# id\tbrowser\ttests\tapproved\treason\n"
+                       "codec.audio-red\tfirefox\topusRed\t%s\tno audio/red\n" % approved)
+            file.writelines(row + "\n" for row in rows)
+        return path
+
+    def test_approved_browser_difference_skip_passes(self):
+        cls = "com.github.auties00.parley.it.FirefoxInteropTest"
+        firefox = self.write("firefox.tsv", outcome("firefox", cls, "opusRed(Offerer, TestInfo, TestReporter)[1]",
+                                                    "aborted", "approved browser difference codec.audio-red "
+                                                               "(firefox): no audio/red; reason"))
+        code, output = run("cover", "--jobs", "firefox", "--differences", self.differences("yes"), firefox)
+        self.assertEqual(0, code, output)
+        self.assertIn("approved browser difference codec.audio-red, skipped in every job (firefox)", output)
+
+    def test_unapproved_browser_difference_skip_fails(self):
+        cls = "com.github.auties00.parley.it.FirefoxInteropTest"
+        firefox = self.write("firefox.tsv", outcome("firefox", cls, "opusRed(Offerer, TestInfo, TestReporter)[1]",
+                                                    "aborted", "firefox differs (no audio/red) through the row "
+                                                               "codec.audio-red"))
+        code, output = run("cover", "--jobs", "firefox", "--differences", self.differences("no"), firefox)
+        self.assertNotEqual(0, code)
+        self.assertEqual(1, len(errors(output)), output)
+
+    def test_browser_difference_skips_only_its_browser(self):
+        cls = "com.github.auties00.parley.it.ChromeInteropTest"
+        chrome = self.write("chrome.tsv", outcome("chrome", cls, "opusRed(Offerer, TestInfo, TestReporter)[1]",
+                                                  "aborted", "approved browser difference codec.audio-red "
+                                                             "(firefox): no audio/red"))
+        code, output = run("cover", "--jobs", "chrome", "--differences", self.differences("yes"), chrome)
+        self.assertNotEqual(0, code)
+        self.assertEqual(1, len(errors(output)), output)
+
+    def test_approved_row_without_tests_covers_the_scenario_it_skipped(self):
+        # The negotiation rows skip no method by name: BrowserDifferences.skip aborts the case itself
+        cls = "com.github.auties00.parley.it.ChromeInteropTest"
+        reason = ("approved browser difference negotiation.profile.AES128_CM_HMAC_SHA1_32 (chrome): no connection: "
+                  "no ConnectionStateChanged event; Chrome leaves the profile off")
+        jobs = [self.write("chrome-%s.tsv" % system, outcome("chrome-" + system, cls,
+                                                             "negotiation(DtlsCase, TestInfo)[4]", "aborted", reason))
+                for system in ("ubuntu-latest", "windows-latest")]
+        differences = self.differences("yes", "negotiation.profile.AES128_CM_HMAC_SHA1_32\tchrome\t-\tyes\t"
+                                              "Chrome leaves the profile off")
+        code, output = run("cover", "--jobs", "chrome-ubuntu-latest,chrome-windows-latest", "--differences",
+                           differences, *jobs)
+        self.assertEqual(0, code, output)
+        self.assertIn("approved browser difference negotiation.profile.AES128_CM_HMAC_SHA1_32, skipped in every job",
+                      output)
+
+    def test_skip_for_another_reason_is_not_covered_by_an_approved_row(self):
+        cls = "com.github.auties00.parley.it.FirefoxInteropTest"
+        firefox = self.write("firefox.tsv", outcome("firefox", cls, "opusRed(Offerer, TestInfo, TestReporter)[1]",
+                                                    "aborted", "firefox is not configured"))
+        code, output = run("cover", "--jobs", "firefox", "--differences", self.differences("yes"), firefox)
+        self.assertNotEqual(0, code)
+        self.assertEqual(1, len(errors(output)), output)
+        self.assertNotIn("approved browser difference codec.audio-red, skipped", output)
+
+    def test_skip_naming_another_row_is_not_covered_by_the_method_glob(self):
+        cls = "com.github.auties00.parley.it.FirefoxInteropTest"
+        firefox = self.write("firefox.tsv", outcome("firefox", cls, "opusRed(Offerer, TestInfo, TestReporter)[1]",
+                                                    "aborted", "approved browser difference codec.other "
+                                                               "(firefox): something else"))
+        code, output = run("cover", "--jobs", "firefox", "--differences", self.differences("yes"), firefox)
+        self.assertNotEqual(0, code)
+        self.assertEqual(1, len(errors(output)), output)
+
+    def test_one_unapproved_reason_among_the_jobs_is_not_covered(self):
+        cls = "com.github.auties00.parley.it.FirefoxInteropTest"
+        name = "opusRed(Offerer, TestInfo, TestReporter)[1]"
+        approved = self.write("a.tsv", outcome("a", cls, name, "aborted", "approved browser difference "
+                                                                          "codec.audio-red (firefox): no audio/red"))
+        other = self.write("b.tsv", outcome("b", cls, name, "aborted", "firefox is not configured"))
+        code, output = run("cover", "--jobs", "a,b", "--differences", self.differences("yes"), approved, other)
+        self.assertNotEqual(0, code)
+        self.assertEqual(1, len(errors(output)), output)
+
     def test_approved_row_without_approval_is_refused(self):
         linux = self.write("linux.tsv", outcome("linux", "a.B", "t()", "aborted"))
         approved = os.path.join(self.directory, "approved.tsv")
