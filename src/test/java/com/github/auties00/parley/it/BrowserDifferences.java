@@ -108,12 +108,12 @@ final class BrowserDifferences {
         if (row.isPresent() && row.get().approved()) {
             System.out.println("[interop] approved browser difference " + id + " (" + browser.name() + "): "
                     + observed);
-            BrowserChecks.judged(browser, id, "browser-differences.tsv", "approved difference: " + observed);
+            BrowserChecks.difference(id, true, observed);
             return;
         }
         var pending = PENDING.get();
         if (pending != null) {
-            BrowserChecks.judged(browser, id, "browser-differences.tsv", "unapproved difference: " + observed);
+            BrowserChecks.difference(id, false, observed);
             pending.add(message(browser, id, observed, row));
             return;
         }

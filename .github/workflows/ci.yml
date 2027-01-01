@@ -69,6 +69,11 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python3 .github/scripts/test-accounting.test.py
 
+      # The browser check ledgers' own check, against hand-written ledgers
+      - name: Test the browser check ledger
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 .github/scripts/browser-ledger.test.py
+
       # The tests of real-time pacing skip themselves on a host whose short sleeps overshoot (the macOS runners)
       # On Ubuntu the coverage profile also measures the suite with JaCoCo and fails below the pom's floors
       - name: Test
@@ -318,7 +323,7 @@ jobs:
         env:
           PARLEY_CHROME: ${{ steps.chrome.outputs.chrome-path }}
         # windows-exclusive-bind adds a surefire execution of untagged tests, which -Dgroups=chrome leaves empty
-        run: mvn -B -ntp test -Dgroups=chrome '-P!windows-exclusive-bind' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1200 2>&1 | tee maven-test.log
+        run: mvn -B -ntp test '-Dgroups=chrome & !browser-matrix' '-P!windows-exclusive-bind' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1200 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -327,6 +332,14 @@ jobs:
         run: |
           python="$(command -v python3 || command -v python)"
           "$python" .github/scripts/test-accounting.py check --job "chrome-${{ matrix.os }}" --log maven-test.log --out "target/test-outcomes/chrome-${{ matrix.os }}.tsv"
+
+      # Every judgement a browser scenario planned (BrowserChecks) has exactly one outcome: agreed, let through by
+      # an approved difference, failed, skipped or not reached; the totals are in the job summary
+      - name: Check the browser check ledger
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/browser-ledger.py check --require chrome target/browser-checks
 
       # The surefire reports and the diagnostics a failed interop test writes (thread dump, Parley's statistics,
       # the page's log and report, the browser's log)
@@ -363,6 +376,105 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: thread-dumps-chrome-${{ matrix.os }}
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The DTLS restriction matrix of the Chrome scenarios (tagged browser-matrix: every SRTP profile, cipher suite and
+  # group Parley is restricted to, and Parley restricted to DTLS 1.2 against a browser that offers 1.3), split off the
+  # chrome job so each fits its fork deadline: locally the browser-judged scenarios added with the matrix took 805 s
+  # against Chrome, most of it the matrix's 21 cases, on top of the chrome job's earlier 60 tests. The deadlines are not
+  # yet timed on a runner. The matrix does not depend on the system, so it runs on Linux only
+  chrome-matrix:
+    name: Chrome DTLS matrix on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+          cache: maven
+
+      # srtp and sctp at the -SNAPSHOT versions pom.xml pins, which Maven Central does not serve, built from the
+      # commits .github/dependencies.txt names; a release version is left to Maven Central
+      - name: Install the pinned dependencies
+        run: bash .github/scripts/install-dependencies.sh
+
+      - name: Install Chrome for Testing
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: 158.0.8127.36
+          install-dependencies: true
+
+      - name: Test against Chrome
+        env:
+          PARLEY_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        # windows-exclusive-bind adds a surefire execution of untagged tests, which -Dgroups=chrome leaves empty
+        run: mvn -B -ntp test '-Dgroups=chrome & browser-matrix' '-P!windows-exclusive-bind' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1200 2>&1 | tee maven-test.log
+
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "chrome-matrix-${{ matrix.os }}" --log maven-test.log --out "target/test-outcomes/chrome-matrix-${{ matrix.os }}.tsv"
+
+      # Every judgement a browser scenario planned (BrowserChecks) has exactly one outcome: agreed, let through by
+      # an approved difference, failed, skipped or not reached; the totals are in the job summary
+      - name: Check the browser check ledger
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/browser-ledger.py check --require chrome target/browser-checks
+
+      # The surefire reports and the diagnostics a failed interop test writes (thread dump, Parley's statistics,
+      # the page's log and report, the browser's log)
+      - name: Upload the test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-chrome-matrix-${{ matrix.os }}
+          path: |
+            target/surefire-reports/
+            target/test-accounting/
+            target/browser-checks/
+            maven-test.log
+            ${{ runner.temp }}/interop-*.txt
+          retention-days: 14
+
+      - name: Upload the test outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-chrome-matrix-${{ matrix.os }}
+          path: target/test-outcomes/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thread-dumps-chrome-matrix-${{ matrix.os }}
           path: |
             target/thread-dumps/
             target/lock-order/summary-*.txt
@@ -428,7 +540,7 @@ jobs:
           echo "PARLEY_FIREFOX_OPENH264=$directory" >> "$GITHUB_ENV"
 
       - name: Test against Firefox
-        run: mvn -B -ntp test -Dgroups=firefox -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}" -Dparley.forkTimeoutSeconds=900 2>&1 | tee maven-test.log
+        run: mvn -B -ntp test '-Dgroups=firefox & !browser-matrix' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}" -Dparley.forkTimeoutSeconds=900 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -437,6 +549,14 @@ jobs:
         run: |
           python="$(command -v python3 || command -v python)"
           "$python" .github/scripts/test-accounting.py check --job "firefox" --log maven-test.log --out "target/test-outcomes/firefox.tsv"
+
+      # Every judgement a browser scenario planned (BrowserChecks) has exactly one outcome: agreed, let through by
+      # an approved difference, failed, skipped or not reached; the totals are in the job summary
+      - name: Check the browser check ledger
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/browser-ledger.py check --require firefox target/browser-checks
 
       - name: Upload the test reports
         if: always()
@@ -471,6 +591,122 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: thread-dumps-firefox
+          path: |
+            target/thread-dumps/
+            target/lock-order/summary-*.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The DTLS restriction matrix of the Firefox scenarios, split off the firefox job like chrome-matrix: locally the
+  # scenarios added with it took 494 s against Firefox, most of it the matrix
+  firefox-matrix:
+    name: Firefox DTLS matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+          cache: maven
+
+      # srtp and sctp at the -SNAPSHOT versions pom.xml pins, which Maven Central does not serve, built from the
+      # commits .github/dependencies.txt names; a release version is left to Maven Central
+      - name: Install the pinned dependencies
+        run: bash .github/scripts/install-dependencies.sh
+
+      - name: Install Firefox
+        id: firefox
+        uses: browser-actions/setup-firefox@v1
+        with:
+          firefox-version: 160.0.1
+
+      # The action's output names the binary; the PATH lookup is the fallback, resolved through the symlink
+      - name: Locate Firefox
+        env:
+          FIREFOX_PATH: ${{ steps.firefox.outputs.firefox-path }}
+        run: |
+          firefox="${FIREFOX_PATH:-$(command -v firefox)}"
+          firefox="$(readlink -f "$firefox")"
+          "$firefox" --version
+          echo "PARLEY_FIREFOX=$firefox" >> "$GITHUB_ENV"
+
+      # Firefox encodes H.264 only with the OpenH264 plugin, which a fresh profile downloads some time after it
+      # starts; the tests load it from a directory instead (MOZ_GMP_PATH), fetched here from the address Mozilla's
+      # update service gives this Firefox build, and checked against the hash it gives
+      - name: Fetch the OpenH264 plugin
+        run: |
+          ini="$(dirname "$PARLEY_FIREFOX")/application.ini"
+          version="$(sed -n 's/^Version=//p' "$ini" | tr -d '\r')"
+          build="$(sed -n 's/^BuildID=//p' "$ini" | tr -d '\r')"
+          update="https://aus5.mozilla.org/update/3/GMP/$version/$build/Linux_x86_64-gcc3/en-US/release/Linux/default/default/update.xml"
+          addon="$(curl -fsSL "$update" | tr -s ' \n' ' ' | grep -o '<addon id="gmp-gmpopenh264"[^>]*>')"
+          url="$(echo "$addon" | sed -n 's/.* URL="\([^"]*\)".*/\1/p')"
+          hash="$(echo "$addon" | sed -n 's/.* hashValue="\([^"]*\)".*/\1/p')"
+          plugin="$(echo "$addon" | sed -n 's/.* version="\([^"]*\)".*/\1/p')"
+          curl -fsSL -o "$RUNNER_TEMP/openh264.zip" "$url"
+          echo "$hash  $RUNNER_TEMP/openh264.zip" | sha512sum -c -
+          directory="$RUNNER_TEMP/gmp-gmpopenh264/$plugin"
+          mkdir -p "$directory"
+          unzip -q "$RUNNER_TEMP/openh264.zip" -d "$directory"
+          echo "PARLEY_FIREFOX_OPENH264=$directory" >> "$GITHUB_ENV"
+
+      - name: Test against Firefox
+        run: mvn -B -ntp test '-Dgroups=firefox & browser-matrix' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}" -Dparley.forkTimeoutSeconds=900 2>&1 | tee maven-test.log
+
+      # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
+      # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
+      - name: Account for the tests
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/test-accounting.py check --job "firefox-matrix" --log maven-test.log --out "target/test-outcomes/firefox-matrix.tsv"
+
+      # Every judgement a browser scenario planned (BrowserChecks) has exactly one outcome: agreed, let through by
+      # an approved difference, failed, skipped or not reached; the totals are in the job summary
+      - name: Check the browser check ledger
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/browser-ledger.py check --require firefox target/browser-checks
+
+      - name: Upload the test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-firefox-matrix
+          path: |
+            target/surefire-reports/
+            target/test-accounting/
+            target/browser-checks/
+            maven-test.log
+            ${{ runner.temp }}/interop-*.txt
+          retention-days: 14
+
+      - name: Upload the test outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-firefox-matrix
+          path: target/test-outcomes/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # The hang watchdog's thread dumps (a test past its budget, a deadlock, a fork near surefire's timeout)
+      # and the lock-order checker's summary, on every run, so a hang a rerun absorbed leaves its dump too
+      - name: List the thread dumps
+        if: always()
+        run: bash .github/scripts/list-thread-dumps.sh
+
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: thread-dumps-firefox-matrix
           path: |
             target/thread-dumps/
             target/lock-order/summary-*.txt
@@ -516,6 +752,14 @@ jobs:
         run: |
           python="$(command -v python3 || command -v python)"
           "$python" .github/scripts/test-accounting.py check --job "safari" --log maven-test.log --out "target/test-outcomes/safari.tsv"
+
+      # Every judgement a browser scenario planned has exactly one outcome; Safari's job is not required, so it may
+      # plan nothing
+      - name: Check the browser check ledger
+        if: always()
+        run: |
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/browser-ledger.py check target/browser-checks
 
       - name: Upload the test reports
         if: always()
@@ -704,7 +948,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: always()
-    needs: [test, scalar, hang, chrome, firefox, safari, codecs, contention]
+    needs: [test, scalar, hang, chrome, chrome-matrix, firefox, firefox-matrix, safari, codecs, contention]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -723,7 +967,7 @@ jobs:
           shopt -s nullglob
           python3 .github/scripts/test-accounting.py cover --approved .github/test-accounting/approved-skips.tsv \
             --differences src/test/resources/com/github/auties00/parley/it/browser-differences.tsv \
-            --jobs test-ubuntu-latest,test-ubuntu-24.04-arm,test-windows-latest,test-macos-latest,scalar-ubuntu-latest,scalar-ubuntu-24.04-arm,hang-ubuntu-latest,hang-windows-latest,hang-macos-latest,chrome-ubuntu-latest,chrome-windows-latest,firefox,safari,codecs \
+            --jobs test-ubuntu-latest,test-ubuntu-24.04-arm,test-windows-latest,test-macos-latest,scalar-ubuntu-latest,scalar-ubuntu-24.04-arm,hang-ubuntu-latest,hang-windows-latest,hang-macos-latest,chrome-ubuntu-latest,chrome-windows-latest,chrome-matrix-ubuntu-latest,firefox,firefox-matrix,safari,codecs \
             outcomes/test-*.tsv outcomes/scalar-*.tsv outcomes/hang-*.tsv outcomes/chrome-*.tsv outcomes/firefox*.tsv outcomes/safari*.tsv outcomes/codecs*.tsv
 
       - name: Fail the tests no contention round ran

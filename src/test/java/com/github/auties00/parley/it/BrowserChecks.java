@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
@@ -42,11 +43,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 ///   SHA-256, computed here by the JDK, each side's `a=fingerprint` names.
 /// - [#assertQuiescedCounters]: once both sides stopped sending, each RTP stream's sent counters equal the receiver's
 ///   received ones (RFC 3550 section 6.4.1: expected = received + lost), and each data channel's message and byte
-///   counts agree.
+///   counts agree; every mismatch is named, so one cannot hide another.
 /// - [#assertFixtureFrames] and [#assertSameFrames]: the encoded frames the browser's Encoded Transform saw are the
-///   bytes, RTP timestamp steps and key frame flags of the frames the sender was given, in order.
+///   bytes, RTP timestamp steps and key frame flags of the frames the sender was given, in order; a frame may be
+///   missing only where lost packets, or packets the wire tap ([WireTapStack]) saw arrive late, explain it, and may
+///   repeat only where a retransmission of its timestamp went out on the wire.
+/// - [#assertSentOnce], [#assertCost] and [#assertDiscards]: on the wire, each frame went out once, in no more
+///   packets than its length needs, with headers no longer than the negotiated extensions allow, and Parley
+///   discarded no audio that arrived in time.
+/// - [#assertSequences]: no RTP datagram of Parley's went out twice, which a receiver's SRTP replay check would
+///   hide from every counter.
+/// - [#assertRestrictedAgainstDtls13] and [#assertFingerprintRefused]: a case that restricts Parley's DTLS version met
+///   a browser offering more, as its ClientHello on the wire shows; and Parley refuses a certificate its peer's
+///   description does not name, which the browser reads as a failed DTLS transport.
 ///
-/// A field a browser does not report goes through [BrowserDifferences], so it is never passed silently.
+/// A field a browser does not report goes through [BrowserDifferences], so it is never passed silently. Each
+/// scenario [plans][#plan] the judgements it makes, and the ledger records the outcome of each, so a judgement that
+/// failed or was never reached leaves a row too.
 final class BrowserChecks {
     /// The DTLS version names of the W3C `RTCTransportStats.tlsVersion`: the two version bytes in upper-case hex,
     /// {254, 253} for DTLS 1.2 (RFC 6347 section 4.1) and {254, 252} for DTLS 1.3 (RFC 9147 section 5.3).
@@ -90,34 +103,177 @@ final class BrowserChecks {
     /// How long both sides get to quiesce.
     static final Duration QUIESCE_TIMEOUT = Duration.ofSeconds(20);
 
-    /// Whether the checks stay off the ledger, as the tests of the checks themselves do; a flag of the JVM, not of a
-    /// thread, since JUnit runs a test body on a thread of its own, and the suite runs its classes one at a time.
-    static volatile boolean offTheLedger;
-
-    /// The directory of the ledgers [#judged] writes, one `<browser>.tsv` per browser.
+    /// The directory of the ledgers, one `<browser>.tsv` per browser: every judgement each scenario planned when it
+    /// started, then the outcome of each, so `.github/scripts/browser-ledger.py` can check that every planned
+    /// judgement has exactly one outcome.
     static final java.nio.file.Path LEDGER = java.nio.file.Path.of("target", "browser-checks");
+
+    /// The directory the ledgers go to, [#LEDGER] but in the ledger's own tests.
+    static volatile java.nio.file.Path ledgerDirectory = LEDGER;
+
+    /// The outcomes a planned judgement can have; every one but the first is final.
+    static final List<String> OUTCOMES = List.of("planned", "agreed", "let through", "failed", "skipped",
+            "not reached");
+
+    /// The scenario running on this thread, `null` outside [#begin] and [#end], as in the checks' own tests.
+    private static final ThreadLocal<Scenario> SCENARIO = new ThreadLocal<>();
 
     private BrowserChecks() {
     }
 
-    /// Appends to the browser's ledger that `check` was judged by `judge` with `outcome`, so a run shows which
-    /// comparisons really ran in each browser and which a difference row let through.
-    static synchronized void judged(Browser browser, String check, String judge, String outcome) {
-        if (offTheLedger) {
+    /// The judgements one scenario planned and the outcome each got so far.
+    private static final class Scenario {
+        private final Browser browser;
+        private final String name;
+        private final Map<String, String> outcomes = new java.util.LinkedHashMap<>();
+        private int approved;
+        private int unapproved;
+
+        private Scenario(Browser browser, String name) {
+            this.browser = browser;
+            this.name = name;
+        }
+    }
+
+    /// Starts the ledger of the scenario `name` on this thread; every judgement it makes must be [planned][#plan].
+    static void begin(Browser browser, String name) {
+        SCENARIO.set(new Scenario(browser, name + " @" + Long.toHexString(System.nanoTime())));
+    }
+
+    /// Plans `judgements`, each of which the running scenario must make once; a scenario outside [#begin] plans
+    /// nothing.
+    static void plan(String... judgements) {
+        var scenario = SCENARIO.get();
+        if (scenario == null) {
             return;
         }
-        try {
-            java.nio.file.Files.createDirectories(LEDGER);
-            var file = LEDGER.resolve(browser.name() + ".tsv");
-            if (java.nio.file.Files.notExists(file)) {
-                java.nio.file.Files.writeString(file, "# check\tjudge\toutcome\n");
+        for (var judgement : judgements) {
+            if (scenario.outcomes.putIfAbsent(judgement, "planned") != null) {
+                throw new IllegalStateException("the judgement " + judgement + " is planned twice");
             }
-            var line = String.join("\t", check, judge, outcome.replaceAll("[\\t\\r\\n]+", " "));
-            java.nio.file.Files.writeString(file, line + "\n",
-                    java.nio.file.StandardOpenOption.APPEND);
+            write(scenario, judgement, "planned", "-", "-");
+        }
+    }
+
+    /// Ends the scenario's ledger: a planned judgement the scenario never made is `skipped` when the scenario was
+    /// `aborted`, and otherwise `not reached`.
+    ///
+    /// @throws AssertionError when the scenario passed without making a planned judgement, so a check that
+    ///                        silently did not run fails the scenario
+    static void end(boolean aborted, boolean failed) {
+        var scenario = SCENARIO.get();
+        SCENARIO.remove();
+        if (scenario == null) {
+            return;
+        }
+        var missing = new ArrayList<String>();
+        for (var entry : scenario.outcomes.entrySet()) {
+            if (entry.getValue().equals("planned")) {
+                var outcome = aborted ? "skipped" : "not reached";
+                write(scenario, entry.getKey(), outcome, "-", aborted ? "the scenario was skipped"
+                        : "the scenario stopped before this judgement");
+                missing.add(entry.getKey());
+            }
+        }
+        if (!aborted && !failed && !missing.isEmpty()) {
+            throw new AssertionError("the scenario passed without making the judgements it planned: " + missing);
+        }
+    }
+
+    /// A judgement's body, returning what it found, for the ledger.
+    @FunctionalInterface
+    interface Judgement {
+        String run() throws InterruptedException;
+    }
+
+    /// Makes the judgement `name` through `body` and writes its outcome: `agreed`, `let through` when an approved
+    /// difference row let part of it through, `failed` when it threw or met a difference the owner has not approved
+    /// in a required run, `skipped` when it aborted the scenario or met such a difference in a developer run.
+    static void judge(String name, String judge, Judgement body) throws InterruptedException {
+        var scenario = SCENARIO.get();
+        if (scenario == null) {
+            body.run();
+            return;
+        }
+        var outcome = scenario.outcomes.get(name);
+        if (outcome == null) {
+            throw new IllegalStateException("the judgement " + name + " is not planned; planned: "
+                    + scenario.outcomes.keySet());
+        }
+        if (!outcome.equals("planned")) {
+            throw new IllegalStateException("the judgement " + name + " is made twice");
+        }
+        var approved = scenario.approved;
+        var unapproved = scenario.unapproved;
+        String detail;
+        try {
+            detail = body.run();
+        } catch (org.opentest4j.TestAbortedException aborted) {
+            finish(scenario, name, "skipped", judge, aborted.getMessage());
+            throw aborted;
+        } catch (Throwable failure) {
+            finish(scenario, name, "failed", judge, String.valueOf(failure.getMessage()));
+            throw failure;
+        }
+        if (scenario.unapproved > unapproved) {
+            finish(scenario, name, InteropRequirement.required() ? "failed" : "skipped", judge,
+                    "met a difference the owner has not approved; " + detail);
+        } else {
+            finish(scenario, name, scenario.approved > approved ? "let through" : "agreed", judge, detail);
+        }
+    }
+
+    /// Records that the running scenario met a difference, approved or not, for the outcome of its judgement.
+    static void difference(String id, boolean approved, String observed) {
+        var scenario = SCENARIO.get();
+        if (scenario == null) {
+            return;
+        }
+        if (approved) {
+            scenario.approved++;
+        } else {
+            scenario.unapproved++;
+        }
+        write(scenario, "-", "difference", "browser-differences.tsv", (approved ? "approved " : "unapproved ") + id
+                + ": " + observed);
+    }
+
+    /// Records in the running scenario's ledger one comparison the judgement `judgement` made, `agreed` or not, so a
+    /// judgement that compares many counters shows each, and one known mismatch cannot stand for the others.
+    static void compared(String judgement, boolean agreed, String what) {
+        var scenario = SCENARIO.get();
+        if (scenario == null) {
+            return;
+        }
+        write(scenario, judgement, "compared", "-", (agreed ? "agreed: " : "failed: ") + what);
+    }
+
+    private static void finish(Scenario scenario, String name, String outcome, String judge, String detail) {
+        scenario.outcomes.put(name, outcome);
+        write(scenario, name, outcome, judge, detail);
+    }
+
+    /// Appends one row to the ledger of the scenario's browser.
+    private static synchronized void write(Scenario scenario, String judgement, String record, String judge,
+                                           String detail) {
+        try {
+            var directory = ledgerDirectory;
+            java.nio.file.Files.createDirectories(directory);
+            var file = directory.resolve(scenario.browser.name() + ".tsv");
+            if (java.nio.file.Files.notExists(file)) {
+                java.nio.file.Files.writeString(file, "# scenario\tjudgement\trecord\tjudge\tdetail\n");
+            }
+            var line = String.join("\t", clean(scenario.name), clean(judgement), record, clean(judge),
+                    clean(detail));
+            java.nio.file.Files.writeString(file, line + "\n", java.nio.file.StandardOpenOption.APPEND);
         } catch (java.io.IOException exception) {
             throw new java.io.UncheckedIOException(exception);
         }
+    }
+
+    private static String clean(String text) {
+        var flat = text.replaceAll("[\\t\\r\\n]+", " ");
+        return flat.length() > 2000 ? flat.substring(0, 2000) + "..." : flat;
     }
 
     /// What a scenario forced Parley to negotiate, each empty when it left the choice to the two sides.
@@ -137,6 +293,13 @@ final class BrowserChecks {
     /// Checks that the browser reports the DTLS version, cipher suite, SRTP profile, roles and certificates Parley
     /// negotiated, and what `expected` forced.
     static void assertNegotiated(Browser browser, BrowserPage page, ParleyPeer parley, Expected expected)
+            throws InterruptedException {
+        judge("negotiated", "getStats transport and certificate; IANA names; JDK SHA-256 of the DER",
+                () -> negotiated(browser, page, parley, expected));
+    }
+
+    /// {@return what [#assertNegotiated] found, for the ledger}
+    private static String negotiated(Browser browser, BrowserPage page, ParleyPeer parley, Expected expected)
             throws InterruptedException {
         // A browser's statistics can trail the connection it already carries data over
         var text = page.poll("return await ctx.transportInfo();", reply -> {
@@ -218,9 +381,7 @@ final class BrowserChecks {
                     HexFormat.of().formatHex(Base64.getDecoder().decode(parleyView.base64Certificate())),
                     "the certificate Parley says the browser presented" + where);
         });
-        judged(browser, "negotiated " + parleyVersion + " " + parleySuite + transport.srtpCipher().map(" "::concat)
-                        .orElse(""), "getStats transport and certificate; IANA names; JDK SHA-256 of the DER",
-                "agreed");
+        return parleyVersion + " " + parleySuite + transport.srtpCipher().map(" "::concat).orElse("");
     }
 
     /// Checks that the browser's `field` equals `expected`, or lets an absent one through its difference row.
@@ -295,10 +456,11 @@ final class BrowserChecks {
     /// The rule is the W3C statistics' definitions on both sides: `packetsSent` and `packetsReceived` count every RTP
     /// packet of the SSRC, `packetsLost` is RFC 3550's expected minus received, so on a path that loses nothing
     /// `packetsSent = packetsReceived + packetsLost`; `bytesSent` and `bytesReceived` count the payload, and
-    /// `headerBytesSent` and `headerBytesReceived` the RTP headers with their extensions, of the same packets.
+    /// `headerBytesSent` and `headerBytesReceived` the RTP headers with their extensions, of the same packets. Every
+    /// pair is compared, and the failure names every mismatch, one per line.
     static void assertQuiescedCounters(Browser browser, BrowserPage page, ParleyPeer parley)
             throws InterruptedException {
-        assertQuiescedCounters(browser, page, parley, Map.of());
+        assertQuiescedCounters(browser, page, parley, Map.of(), null);
     }
 
     /// Waits until Parley's sent counters stop for [#QUIET] and returns the browser's counters then: the final
@@ -332,9 +494,18 @@ final class BrowserChecks {
     }
 
     /// Does [#assertQuiescedCounters(Browser, BrowserPage, ParleyPeer)] with `seed`, counters the browser reported
-    /// earlier, standing for the streams it no longer reports.
+    /// earlier, standing for the streams it no longer reports, and `tap`, the wire tap on Parley's side, which
+    /// counts the browser's retransmission packets (see [#inboundMismatches]), or `null` for none.
     static void assertQuiescedCounters(Browser browser, BrowserPage page, ParleyPeer parley,
-                                       Map<String, String> seed) throws InterruptedException {
+                                       Map<String, String> seed, WireTapStack tap) throws InterruptedException {
+        judge("counters", "getStats inbound-rtp, outbound-rtp and data-channel; RFC 3550 6.4.1; the wire tap",
+                () -> quiescedCounters(browser, page, parley, seed, tap));
+    }
+
+    /// {@return what [#assertQuiescedCounters(Browser, BrowserPage, ParleyPeer, Map, WireTapStack)] compared, for
+    /// the ledger}
+    private static String quiescedCounters(Browser browser, BrowserPage page, ParleyPeer parley,
+                                           Map<String, String> seed, WireTapStack tap) throws InterruptedException {
         var deadline = System.nanoTime() + QUIESCE_TIMEOUT.toNanos();
         Map<String, String> browserSide = Map.of();
         Map<String, Long> parleySide = Map.of();
@@ -366,7 +537,6 @@ final class BrowserChecks {
             Thread.sleep(250);
         }
         var stats = parley.pc.getStats();
-        var where = "; the browser's counters " + new TreeMap<>(browserSide) + "; Parley's " + parleySide;
         // A stream is gone when the browser reports none of its fields any more; fields of a stream that is still
         // reported come and go on their own
         var vanished = new java.util.TreeSet<String>();
@@ -384,14 +554,20 @@ final class BrowserChecks {
             BrowserDifferences.accept(browser, "stats.rtp-stream.removed", "stopped reporting " + vanished
                     + " once the media stopped; their last values are compared");
         }
-        var compared = 0;
+        // Every pair of counters is compared and every mismatch named, so a known mismatch of one stream cannot
+        // hide another of the same or of a later stream or channel
+        var mismatches = new ArrayList<String>();
+        var agreements = new ArrayList<String>();
+        var compared = new ArrayList<String>();
         for (var outbound : stats.all(OutboundRtpStreamStats.class)) {
             if (outbound.packetsSent() == 0) {
                 continue;
             }
             var key = "in." + outbound.ssrc();
-            assertTrue(browserSide.containsKey(key + ".packetsReceived"), "the browser has no inbound stream for "
-                    + "Parley's SSRC " + outbound.ssrc() + where);
+            if (!browserSide.containsKey(key + ".packetsReceived")) {
+                mismatches.add("the browser has no inbound stream for Parley's SSRC " + outbound.ssrc());
+                continue;
+            }
             var received = browserNumber(browser, browserSide, key, "packetsReceived")
                     + browserNumber(browser, browserSide, key, "packetsLost");
             var bytes = browserNumber(browser, browserSide, key, "bytesReceived");
@@ -411,31 +587,37 @@ final class BrowserChecks {
                 bytes += retransmittedBytes.getAsLong();
                 apart = true;
             }
-            assertEquals(outbound.packetsSent(), received,
-                    "Parley's packetsSent against the browser's packetsReceived + packetsLost, SSRC "
-                            + outbound.ssrc() + where);
-            assertEquals(outbound.bytesSent(), bytes,
-                    "Parley's bytesSent against the browser's bytesReceived, SSRC " + outbound.ssrc() + where);
+            compare(mismatches, agreements, outbound.packetsSent(), received,
+                    "Parley's packetsSent against the browser's packetsReceived + packetsLost, SSRC " + outbound.ssrc());
+            compare(mismatches, agreements, outbound.bytesSent(), bytes,
+                    "Parley's bytesSent against the browser's bytesReceived, SSRC " + outbound.ssrc());
             if (outbound.framesSent().isPresent()) {
-                optionalNumber(browser, browserSide, key, "framesReceived").ifPresent(frames -> assertEquals(
-                        outbound.framesSent().getAsLong(), frames, "Parley's framesSent against the browser's "
-                                + "framesReceived, SSRC " + outbound.ssrc() + where));
+                var frames = optionalNumber(browser, browserSide, key, "framesReceived");
+                if (frames.isPresent()) {
+                    compare(mismatches, agreements, outbound.framesSent().getAsLong(), frames.getAsLong(),
+                            "Parley's framesSent against the browser's framesReceived, SSRC " + outbound.ssrc());
+                }
             }
             // A browser that counts retransmissions apart reports no header bytes of them, so its header bytes
             // can only be no more than Parley's
             var header = optionalNumber(browser, browserSide, key, "headerBytesReceived");
             if (header.isPresent() && apart) {
-                assertTrue(header.getAsLong() <= outbound.headerBytesSent(), "the browser's headerBytesReceived "
-                        + "above Parley's headerBytesSent, SSRC " + outbound.ssrc() + where);
+                if (header.getAsLong() > outbound.headerBytesSent()) {
+                    mismatches.add("the browser's headerBytesReceived " + header.getAsLong() + " above Parley's "
+                            + "headerBytesSent " + outbound.headerBytesSent() + ", SSRC " + outbound.ssrc());
+                } else {
+                    agreements.add("the browser's headerBytesReceived " + header.getAsLong() + " within Parley's "
+                            + "headerBytesSent " + outbound.headerBytesSent() + ", SSRC " + outbound.ssrc());
+                }
             } else if (header.isPresent()) {
-                assertEquals(outbound.headerBytesSent(), header.getAsLong(), "Parley's headerBytesSent against the "
-                        + "browser's headerBytesReceived, SSRC " + outbound.ssrc() + where);
+                compare(mismatches, agreements, outbound.headerBytesSent(), header.getAsLong(),
+                        "Parley's headerBytesSent against the browser's headerBytesReceived, SSRC " + outbound.ssrc());
             }
-            compared++;
+            compared.add("Parley's SSRC " + outbound.ssrc());
         }
         var browserSsrcs = browserSide.keySet().stream().filter(name -> name.startsWith("out.")
                         && name.endsWith(".packetsSent")).map(name -> name.substring(4, name.length() - 12))
-                .collect(Collectors.toSet());
+                .collect(Collectors.toCollection(java.util.TreeSet::new));
         for (var ssrc : browserSsrcs) {
             var key = "out." + ssrc;
             var sent = browserNumber(browser, browserSide, key, "packetsSent");
@@ -443,38 +625,248 @@ final class BrowserChecks {
                 continue;
             }
             var inbound = stats.all(InboundRtpStreamStats.class).stream()
-                    .filter(candidate -> Long.toString(candidate.ssrc()).equals(ssrc)).findFirst()
-                    .orElseThrow(() -> new AssertionError("Parley has no inbound stream for the browser's SSRC "
-                            + ssrc + where));
-            assertEquals(sent, inbound.packetsReceived() + inbound.packetsLost(), "the browser's packetsSent "
-                    + "against Parley's packetsReceived + packetsLost, SSRC " + ssrc + where);
-            assertEquals(browserNumber(browser, browserSide, key, "bytesSent"), inbound.bytesReceived(),
-                    "the browser's bytesSent against Parley's bytesReceived, SSRC " + ssrc + where);
-            optionalNumber(browser, browserSide, key, "headerBytesSent").ifPresent(header -> assertEquals(header,
-                    inbound.headerBytesReceived(), "the browser's headerBytesSent against Parley's "
-                            + "headerBytesReceived, SSRC " + ssrc + where));
-            compared++;
+                    .filter(candidate -> Long.toString(candidate.ssrc()).equals(ssrc)).findFirst();
+            if (inbound.isEmpty()) {
+                mismatches.add("Parley has no inbound stream for the browser's SSRC " + ssrc);
+                continue;
+            }
+            var tag = parley.transport().srtpCipher().map(BrowserChecks::tagLength).orElse(OptionalInt.empty());
+            var probes = tap == null || tag.isEmpty() ? Optional.<Probes>empty()
+                    : rtxSsrc(browserSide, key, parley).map(rtx -> Probes.of(tap.packets(), Long.parseLong(ssrc), rtx,
+                    tag.getAsInt()));
+            var bytesSent = browserNumber(browser, browserSide, key, "bytesSent");
+            var headerBytesSent = optionalNumber(browser, browserSide, key, "headerBytesSent");
+            var found = inboundMismatches(ssrc, sent, bytesSent, headerBytesSent, inbound.get().packetsReceived(),
+                    inbound.get().packetsLost(), inbound.get().bytesReceived(),
+                    inbound.get().headerBytesReceived(), probes);
+            if (found.isEmpty()) {
+                agreements.add("the browser's packetsSent " + sent + ", bytesSent " + bytesSent
+                        + headerBytesSent.stream().mapToObj(header -> " and headerBytesSent " + header).findFirst()
+                        .orElse("") + " equal Parley's packetsReceived + packetsLost, bytesReceived and "
+                        + "headerBytesReceived, SSRC " + ssrc);
+            }
+            mismatches.addAll(found);
+            compared.add("the browser's SSRC " + ssrc);
         }
         for (var channel : stats.all(DataChannelStats.class)) {
             if (channel.dataChannelIdentifier().isEmpty()) {
                 continue;
             }
             var key = "dc." + channel.dataChannelIdentifier().getAsInt();
-            assertTrue(browserSide.containsKey(key + ".messagesSent"), "the browser has no data channel "
-                    + channel.dataChannelIdentifier().getAsInt() + where);
-            assertEquals(channel.messagesSent(), browserNumber(browser, browserSide, key, "messagesReceived"),
-                    "messages Parley sent on channel " + channel.label() + where);
-            assertEquals(channel.bytesSent(), browserNumber(browser, browserSide, key, "bytesReceived"),
-                    "bytes Parley sent on channel " + channel.label() + where);
-            assertEquals(browserNumber(browser, browserSide, key, "messagesSent"), channel.messagesReceived(),
-                    "messages the browser sent on channel " + channel.label() + where);
-            assertEquals(browserNumber(browser, browserSide, key, "bytesSent"), channel.bytesReceived(),
-                    "bytes the browser sent on channel " + channel.label() + where);
-            compared++;
+            if (!browserSide.containsKey(key + ".messagesSent")) {
+                mismatches.add("the browser has no data channel " + channel.dataChannelIdentifier().getAsInt());
+                continue;
+            }
+            compare(mismatches, agreements, channel.messagesSent(), browserNumber(browser, browserSide, key, "messagesReceived"),
+                    "messages Parley sent on channel " + channel.label());
+            compare(mismatches, agreements, channel.bytesSent(), browserNumber(browser, browserSide, key, "bytesReceived"),
+                    "bytes Parley sent on channel " + channel.label());
+            compare(mismatches, agreements, browserNumber(browser, browserSide, key, "messagesSent"), channel.messagesReceived(),
+                    "messages the browser sent on channel " + channel.label());
+            compare(mismatches, agreements, browserNumber(browser, browserSide, key, "bytesSent"), channel.bytesReceived(),
+                    "bytes the browser sent on channel " + channel.label());
+            compared.add("channel " + channel.label());
         }
-        assertTrue(compared > 0, "no stream or channel to compare" + where);
-        judged(browser, "quiesced counters of " + compared + " streams and channels",
-                "getStats inbound-rtp, outbound-rtp and data-channel; RFC 3550 6.4.1", "agreed");
+        var where = "the browser's counters " + new TreeMap<>(browserSide) + "; Parley's " + parleySide;
+        if (compared.isEmpty()) {
+            mismatches.add("no stream or channel to compare");
+        }
+        // Each comparison leaves a row of its own in the ledger, so the ones a known mismatch sits beside show
+        // whether they agreed
+        for (var agreement : agreements) {
+            compared("counters", true, agreement);
+        }
+        for (var mismatch : mismatches) {
+            compared("counters", false, mismatch);
+        }
+        if (!mismatches.isEmpty()) {
+            throw new AssertionError("the quiesced counters differ in " + mismatches.size() + " places:\n"
+                    + String.join("\n", mismatches) + "\n" + where);
+        }
+        return "quiesced counters of " + compared;
+    }
+
+    /// Adds a line to `mismatches` when `expected` and `actual` differ, and to `agreements` when they do not.
+    private static void compare(List<String> mismatches, List<String> agreements, long expected, long actual,
+                                String what) {
+        if (expected != actual) {
+            mismatches.add(what + ": expected " + expected + " but was " + actual);
+        } else {
+            agreements.add(what + ": both " + expected);
+        }
+    }
+
+    /// Adds a mismatch to `mismatches` when `expected` and `actual` differ.
+    private static void differ(List<String> mismatches, long expected, long actual, String what) {
+        if (expected != actual) {
+            mismatches.add(what + ": expected " + expected + " but was " + actual);
+        }
+    }
+
+    /// The fewest bytes an RTP packet's header takes, the fixed header of RFC 3550 section 5.1.
+    static final int RTP_FIXED_HEADER = 12;
+
+    /// The retransmission packets of one of the browser's streams that the wire tap saw arrive at Parley.
+    ///
+    /// @param rtxSsrc        the SSRC of the stream's RFC 4588 retransmissions
+    /// @param padded         the retransmission packets with the padding bit set
+    /// @param earlyPayloads  the payload length of each other retransmission packet that arrived before the
+    ///                       stream's first packet: its length less its RTP header and SRTP authentication tag
+    /// @param laterPayloads  the payload length of each other retransmission packet that arrived after it
+    record Probes(long rtxSsrc, long padded, List<Integer> earlyPayloads, List<Integer> laterPayloads) {
+        /// Copies the lists.
+        Probes {
+            earlyPayloads = List.copyOf(earlyPayloads);
+            laterPayloads = List.copyOf(laterPayloads);
+        }
+
+        /// {@return the retransmission packets that arrived before the stream's first packet without the padding bit}
+        long early() {
+            return earlyPayloads.size();
+        }
+
+        /// {@return the retransmission packets of the stream `ssrc`, on `rtxSsrc`, among `packets`, whose SRTP
+        /// authentication tags take `tagLength` bytes}
+        static Probes of(List<WireTapStack.Packet> packets, long ssrc, long rtxSsrc, int tagLength) {
+            var padded = 0L;
+            var early = new ArrayList<Integer>();
+            var later = new ArrayList<Integer>();
+            var media = false;
+            for (var packet : packets) {
+                if (packet.direction() != WireTapStack.Direction.RECEIVED) {
+                    continue;
+                }
+                if (packet.ssrc() == ssrc) {
+                    media = true;
+                } else if (packet.ssrc() == rtxSsrc) {
+                    var payload = packet.length() - packet.headerLength() - tagLength;
+                    if (packet.padding()) {
+                        padded++;
+                    } else if (!media) {
+                        early.add(payload);
+                    } else {
+                        later.add(payload);
+                    }
+                }
+            }
+            return new Probes(rtxSsrc, padded, early, later);
+        }
+    }
+
+    /// {@return the bytes of the SRTP authentication tag of an RTP packet under the profile `profile` names (by its
+    /// IANA name), empty for a name it does not know: 10 for the 80-bit tag and 4 for the 32-bit one (RFC 5764
+    /// section 4.1.2), 16 for the AEAD profiles (RFC 7714 section 8)}
+    static OptionalInt tagLength(String profile) {
+        return switch (profile) {
+            case "SRTP_AES128_CM_HMAC_SHA1_80" -> OptionalInt.of(10);
+            case "SRTP_AES128_CM_HMAC_SHA1_32" -> OptionalInt.of(4);
+            case "SRTP_AEAD_AES_128_GCM", "SRTP_AEAD_AES_256_GCM" -> OptionalInt.of(16);
+            default -> OptionalInt.empty();
+        };
+    }
+
+    /// {@return the SSRC of the retransmissions of the browser's stream `key` (`out.<ssrc>`): its `rtxSsrc`
+    /// statistic, or the `a=ssrc-group:FID` of the browser's own description (RFC 4588 section 8.7, RFC 5576
+    /// section 4.2), empty when it names neither}
+    private static Optional<Long> rtxSsrc(Map<String, String> browserSide, String key, ParleyPeer parley) {
+        var reported = browserSide.get(key + ".rtxSsrc");
+        if (reported != null) {
+            return Optional.of(Long.parseLong(reported));
+        }
+        var ssrc = key.substring(key.indexOf('.') + 1);
+        // The browser's description is the one Parley received, offer or answer
+        return parley.pc.remoteDescription().map(JsepDescription::sdp).flatMap(sdp -> sdp.lines()
+                .map(line -> line.strip().split(" "))
+                .filter(fields -> fields.length == 3 && fields[0].equals("a=ssrc-group:FID")
+                        && fields[1].equals(ssrc))
+                .map(fields -> Long.parseLong(fields[2])).findFirst());
+    }
+
+    /// {@return the mismatches between the counters of the browser's RTP stream `ssrc` and Parley's inbound one}
+    ///
+    /// Packets the browser counted as sent that Parley counted neither received nor lost are named in one line when
+    /// the wire accounts for them exactly: they are the retransmission packets `probes` counts with the padding bit,
+    /// those without it that came before the stream's first packet, and `k` of the later ones, where the payload
+    /// bytes the browser counted beyond Parley's are those of the early and the `k` later packets (with or without
+    /// the 2-byte original sequence number RFC 4588 section 4 puts first, as the browser counts them), and the
+    /// header bytes it counted beyond Parley's cover at least the fixed RTP header of each. Every other difference
+    /// is a line of its own counter.
+    static List<String> inboundMismatches(String ssrc, long packetsSent, long bytesSent, OptionalLong headerBytesSent,
+                                          long packetsReceived, long packetsLost, long bytesReceived,
+                                          long headerBytesReceived, Optional<Probes> probes) {
+        var extraPackets = packetsSent - (packetsReceived + packetsLost);
+        var extraBytes = bytesSent - bytesReceived;
+        var extraHeader = headerBytesSent.isPresent() ? headerBytesSent.getAsLong() - headerBytesReceived : 0;
+        if (extraPackets > 0 && headerBytesSent.isPresent() && extraHeader >= RTP_FIXED_HEADER * extraPackets
+                && probes.isPresent()) {
+            var found = probes.get();
+            var later = extraPackets - found.padded() - found.early();
+            if (later >= 0 && later <= found.laterPayloads().size()) {
+                for (var sequenceNumber : new int[]{0, 2}) {
+                    var target = extraBytes;
+                    for (var payload : found.earlyPayloads()) {
+                        target -= payload - sequenceNumber;
+                    }
+                    var sizes = found.laterPayloads().stream().mapToInt(payload -> payload - sequenceNumber)
+                            .toArray();
+                    if (target >= 0 && sums(sizes, (int) later, target)) {
+                        return List.of("SSRC " + ssrc + ": the browser sent " + extraPackets + " packets more than "
+                                + "Parley counted received or lost (packetsSent " + packetsSent + ", packetsReceived "
+                                + packetsReceived + ", packetsLost " + packetsLost + "), as many as the wire shows of "
+                                + "its retransmission SSRC " + found.rtxSsrc() + " with the padding bit ("
+                                + found.padded() + "), before the stream's first packet (" + found.early() + ") and "
+                                + "after it (" + later + " of " + found.laterPayloads().size() + "), whose payloads "
+                                + (sequenceNumber == 0 ? "with" : "without") + " their original sequence numbers add "
+                                + "up to the " + extraBytes + " payload bytes more (bytesSent " + bytesSent
+                                + ", bytesReceived " + bytesReceived + "), with " + extraHeader + " header and "
+                                + "padding bytes more (headerBytesSent " + headerBytesSent.getAsLong()
+                                + ", headerBytesReceived " + headerBytesReceived + "), at least the "
+                                + RTP_FIXED_HEADER + "-byte fixed RTP header of RFC 3550 section 5.1 for each");
+                    }
+                }
+            }
+        }
+        var mismatches = new ArrayList<String>();
+        differ(mismatches, packetsSent, packetsReceived + packetsLost,
+                "the browser's packetsSent against Parley's packetsReceived + packetsLost, SSRC " + ssrc
+                        + probes.map(found -> " (the wire shows " + found.padded() + " retransmission packets with "
+                        + "the padding bit, " + found.early() + " without it before the stream's first packet and "
+                        + found.laterPayloads().size() + " after it)").orElse(""));
+        differ(mismatches, bytesSent, bytesReceived, "the browser's bytesSent against Parley's bytesReceived, SSRC "
+                + ssrc);
+        if (headerBytesSent.isPresent()) {
+            differ(mismatches, headerBytesSent.getAsLong(), headerBytesReceived,
+                    "the browser's headerBytesSent against Parley's headerBytesReceived, SSRC " + ssrc);
+        }
+        return mismatches;
+    }
+
+    /// {@return whether `count` of `sizes` add up to `target`}
+    static boolean sums(int[] sizes, int count, long target) {
+        if (count == 0 || target == 0) {
+            return count == 0 && target == 0;
+        }
+        if (target > Integer.MAX_VALUE - 1) {
+            return false;
+        }
+        var reachable = new boolean[count + 1][(int) target + 1];
+        reachable[0][0] = true;
+        for (var index = 0; index < sizes.length; index++) {
+            var size = sizes[index];
+            if (size < 0 || size > target) {
+                continue;
+            }
+            for (var used = Math.min(count, index + 1); used >= 1; used--) {
+                var row = reachable[used];
+                var previous = reachable[used - 1];
+                for (var sum = (int) target; sum >= size; sum--) {
+                    if (previous[sum - size]) {
+                        row[sum] = true;
+                    }
+                }
+            }
+        }
+        return reachable[count][(int) target];
     }
 
     /// {@return whether a counter of `next` differs from `previous`; the page's timestamps and other fields that move
@@ -570,22 +962,44 @@ final class BrowserChecks {
         }
     }
 
+    /// What the wire tap saw of one stream Parley sent, for the repeats a browser records: the RTP timestamps that
+    /// went out in RFC 4588 retransmission packets, which keep the timestamp of the packet they repeat (RFC 4588
+    /// section 4), with how many such packets carried each.
+    ///
+    /// @param retransmitted         the retransmission packets of each RTP timestamp
+    /// @param browserRetransmitted  the browser's `retransmittedPacketsReceived` of the stream, empty when it reports
+    ///                              none
+    record Resent(Map<Long, Integer> retransmitted, OptionalLong browserRetransmitted) {
+        /// Nothing resent: no repeat is explained.
+        static final Resent NONE = new Resent(Map.of(), OptionalLong.empty());
+    }
+
     /// Checks that the frames a browser received, as its Encoded Transform recorded them, are the frames of
     /// `fixture` Parley was given, in order.
     ///
     /// Each recorded frame must have the bytes of one fixture frame and follow the one before it in the clip, which
     /// the writer loops, with an RTP timestamp `fixture.step()` later (mod 2^32) and the video key frame flag of
-    /// that frame. A recorded frame may be missing only where `lost` packets explain it; the sequence may start and
-    /// end anywhere in the clip. A frame recorded again with the bytes and RTP timestamp it had before is skipped:
-    /// a browser reassembles a frame whose packets arrive again, as RTX probes resend them (RFC 4588 lets a sender
-    /// retransmit what the receiver holds), before its decoder drops the repeat, which the frame counters of
-    /// [#assertQuiescedCounters] check.
+    /// that frame. After `k` missing frames the next one must be the `k + 1`-th after the last and its timestamp
+    /// `(k + 1) * fixture.step()` later, and the frames missing over the whole log can be no more than the `lost`
+    /// packets, since each needs one; the sequence may start and end anywhere in the clip. A frame recorded again
+    /// with the bytes and RTP timestamp it had before is a repeat, which only a retransmission explains: the browser
+    /// reassembles a frame whose packets arrive again (RFC 4588 lets a sender retransmit what the receiver holds), so
+    /// each repeat of a timestamp needs one retransmission packet of that timestamp in `resent`, and all of them
+    /// together no more than the browser counted.
     ///
     /// @param what    the stream, for the messages
     /// @param lost    the packets the browser reports lost on the stream
     /// @param minimum how many frames the browser must have recorded
+    /// @param resent  the retransmissions that may explain a repeat
     static void assertFixtureFrames(Browser browser, String what, Fixture fixture, List<FrameEntry> received,
-                                    long lost, int minimum) {
+                                    long lost, int minimum, Resent resent) throws InterruptedException {
+        judge("frames " + what, "receiver Encoded Transform; the clip's bytes; RFC 4588 timestamps on the wire",
+                () -> fixtureFrames(browser, what, fixture, received, lost, minimum, resent));
+    }
+
+    /// {@return what [#assertFixtureFrames] found, for the ledger}
+    private static String fixtureFrames(Browser browser, String what, Fixture fixture, List<FrameEntry> received,
+                                        long lost, int minimum, Resent resent) {
         assertTrue(received.size() >= minimum, what + ": the browser recorded " + received.size() + " frames, fewer "
                 + "than " + minimum);
         var positions = new HashMap<String, List<Integer>>();
@@ -596,8 +1010,10 @@ final class BrowserChecks {
         var size = fixture.frames().size();
         List<Integer> current = null;
         FrameEntry previous = null;
+        var missing = 0L;
         var gaps = 0;
         var repeats = 0;
+        var repeatsOf = new HashMap<Long, Integer>();
         var seen = new java.util.HashSet<String>();
         var timestamps = true;
         for (var index = 0; index < received.size(); index++) {
@@ -608,6 +1024,20 @@ final class BrowserChecks {
                         + "given" + around(received, index));
             }
             if (!seen.add(entry.hash() + " " + entry.timestamp())) {
+                if (entry.timestamp().isEmpty()) {
+                    throw new AssertionError(what + ": frame " + index + " (" + entry + ") repeats an earlier frame, "
+                            + "and without its RTP timestamp no retransmission can explain it" + around(received,
+                            index));
+                }
+                var timestamp = entry.timestamp().getAsLong();
+                var count = repeatsOf.merge(timestamp, 1, Integer::sum);
+                var explained = resent.retransmitted().getOrDefault(timestamp, 0);
+                if (count > explained) {
+                    throw new AssertionError(what + ": frame " + index + " (" + entry + ") repeats an earlier frame "
+                            + "for the " + count + ". time, and the wire holds " + explained + " retransmission "
+                            + "packets of RTP timestamp " + timestamp + ": Parley sent the frame again as new packets"
+                            + around(received, index));
+                }
                 repeats++;
                 continue;
             }
@@ -629,13 +1059,41 @@ final class BrowserChecks {
                     }
                     current = successors;
                 } else {
-                    gaps++;
-                    if (lost == 0) {
-                        throw new AssertionError(what + ": frame " + index + " (" + entry + ") does not follow frame "
-                                + (index - 1) + " (" + previous + ") in the clip, and the browser lost no packet"
-                                + around(received, index));
+                    long skipped;
+                    if (timestamps) {
+                        var delta = (entry.timestamp().getAsLong() - previous.timestamp().getAsLong()) & 0xFFFFFFFFL;
+                        if (delta % fixture.step() != 0 || delta / fixture.step() < 2) {
+                            throw new AssertionError(what + ": frame " + index + " (" + entry + ") does not follow "
+                                    + "frame " + (index - 1) + " (" + previous + ") in the clip, and its RTP "
+                                    + "timestamp is " + delta + " later, no whole number of frames of "
+                                    + fixture.step() + " past the next" + around(received, index));
+                        }
+                        skipped = delta / fixture.step() - 1;
+                    } else {
+                        skipped = Long.MAX_VALUE;
+                        for (var position : current) {
+                            for (var candidate : at) {
+                                skipped = Math.min(skipped, Math.floorMod(candidate - position - 1, size));
+                            }
+                        }
                     }
-                    current = at;
+                    var shift = skipped;
+                    var landed = current.stream().map(position -> (int) ((position + shift + 1) % size))
+                            .filter(at::contains).distinct().toList();
+                    if (landed.isEmpty()) {
+                        throw new AssertionError(what + ": frame " + index + " (" + entry + ") is not the frame "
+                                + (skipped + 1) + " frames after frame " + (index - 1) + " (" + previous + ") in the "
+                                + "clip, as its RTP timestamp says it is" + around(received, index));
+                    }
+                    gaps++;
+                    missing += skipped;
+                    if (missing > lost) {
+                        throw new AssertionError(what + ": " + missing + " frames are missing by frame " + index
+                                + " (" + entry + "), the last " + skipped + " after frame " + (index - 1) + " ("
+                                + previous + "), and the browser lost only " + lost + " packets, one at least for "
+                                + "each" + around(received, index));
+                    }
+                    current = landed;
                 }
             }
             if (fixture.kind() == MediaKind.VIDEO && current.size() == 1) {
@@ -644,10 +1102,19 @@ final class BrowserChecks {
             }
             previous = entry;
         }
-        System.out.println("[interop] " + what + ": " + received.size() + " frames match the clip, " + gaps
-                + " gaps under " + lost + " lost packets, " + repeats + " repeats");
-        judged(browser, what + ": " + received.size() + " frames", "receiver Encoded Transform; the clip's bytes",
-                "agreed, " + gaps + " gaps under " + lost + " lost, " + repeats + " repeats");
+        if (resent.browserRetransmitted().isPresent()) {
+            assertTrue(repeats <= resent.browserRetransmitted().getAsLong(), what + ": " + repeats + " repeated "
+                    + "frames, and the browser counted only " + resent.browserRetransmitted().getAsLong()
+                    + " retransmitted packets, one at least for each");
+        }
+        var retransmissions = resent.retransmitted().values().stream().mapToLong(Integer::longValue).sum();
+        System.out.println("[interop] " + what + ": " + received.size() + " frames match the clip, " + missing
+                + " missing in " + gaps + " gaps under " + lost + " lost packets, " + repeats + " repeats of the "
+                + retransmissions + " retransmission packets on the wire");
+        return received.size() + " frames agreed, " + missing + " missing in " + gaps + " gaps under " + lost
+                + " lost, " + repeats + " repeats under " + retransmissions + " retransmission packets on the wire"
+                + resent.browserRetransmitted().stream().mapToObj(count -> ", " + count + " the browser counted")
+                .findFirst().orElse("");
     }
 
     /// Checks that the frames Parley received are a run of the frames the browser sent, as its Encoded Transform
@@ -657,15 +1124,24 @@ final class BrowserChecks {
     /// Either list may start later than the other: Parley's recorder subscribes once the track exists, and a
     /// browser's transform may start after its first frames went out. So the run starts at the first frame of
     /// either list the other holds, and only the frames Parley received before the browser's record began are left
-    /// unchecked, counted in the ledger. Within the run, at most `discarded` sent frames may be missing: the audio
-    /// frames Parley's jitter buffer discarded as late, which its `packetsDiscarded` counts (one Opus frame per
-    /// packet) and which [RemoteTrack#frames()] documents as skipped.
+    /// unchecked, counted in the ledger. Within the run, a sent frame may be missing only when `excused` holds for
+    /// the RTP timestamp it had on the wire, which the caller takes from outside Parley's playout: its packet
+    /// arrived late or never arrived, as the wire tap saw it (see [#lateTimestamps]). The frames are matched by their
+    /// RTP timestamps, so frames with equal bytes (silent audio) cannot hide a missing one; without timestamps no
+    /// frame may be missing.
     ///
-    /// @param what      the stream, for the messages
-    /// @param minimum   how many frames Parley must have received
-    /// @param discarded how many sent frames may be missing
+    /// @param what    the stream, for the messages
+    /// @param minimum how many frames Parley must have received
+    /// @param excused whether the frame of an RTP timestamp, as Parley received it, may be missing
     static void assertSameFrames(Browser browser, String what, List<FrameEntry> sent, List<FrameEntry> received,
-                                 int minimum, long discarded) {
+                                 int minimum, java.util.function.LongPredicate excused) throws InterruptedException {
+        judge("frames " + what, "sender Encoded Transform; arrivals on the wire",
+                () -> sameFrames(browser, what, sent, received, minimum, excused));
+    }
+
+    /// {@return what [#assertSameFrames] found, for the ledger}
+    private static String sameFrames(Browser browser, String what, List<FrameEntry> sent, List<FrameEntry> received,
+                                     int minimum, java.util.function.LongPredicate excused) {
         assertTrue(received.size() >= minimum, what + ": Parley received " + received.size() + " frames, fewer than "
                 + minimum);
         assertTrue(!sent.isEmpty(), what + ": the browser recorded no frame it sent");
@@ -693,17 +1169,15 @@ final class BrowserChecks {
         String failure = null;
         for (var candidate : candidates) {
             var checked = received.subList(candidate[1], received.size());
-            var outcome = walk(what, sent, candidate[0], checked, discarded, timestamps);
+            var outcome = walk(what, sent, candidate[0], checked, excused, timestamps);
             if (outcome.startsWith("ok ")) {
                 assertTrue(checked.size() >= minimum, what + ": only " + checked.size() + " of Parley's frames fall "
                         + "within the browser's record, fewer than " + minimum);
                 System.out.println("[interop] " + what + ": Parley received the browser's frames " + candidate[0]
                         + " to " + (sent.size() - 1) + " unchanged, " + outcome.substring(3) + " missing, "
                         + candidate[1] + " before the browser's record");
-                judged(browser, what + ": " + checked.size() + " frames", "sender Encoded Transform",
-                        "agreed, " + outcome.substring(3) + " missing of " + discarded + " discarded, " + candidate[1]
-                                + " received before the browser's record began");
-                return;
+                return checked.size() + " frames agreed, " + outcome.substring(3) + " missing, each late or absent "
+                        + "on the wire, " + candidate[1] + " received before the browser's record began";
             }
             if (failure == null) {
                 failure = outcome;
@@ -712,19 +1186,412 @@ final class BrowserChecks {
         throw new AssertionError(failure);
     }
 
+    /// How far back [#lateTimestamps] looks for the earliest transit, so a sender clock that drifts from the
+    /// receiver's (RFC 3550 section 6.4.1 transits drift with it) moves the earliest transit along.
+    static final java.time.Duration TRANSIT_WINDOW = java.time.Duration.ofSeconds(1);
+
+    /// {@return the RTP timestamps of the packets of `ssrc` Parley received, as the wire tap saw them arrive, that
+    /// were late: reordered (a lower sequence number than one already arrived, RFC 3550 appendix A.1) or arriving
+    /// more than `slack` after the earliest arrival their RTP timestamp allows}
+    ///
+    /// The earliest arrival is the packet's RTP timestamp, in `clockRate` units, after the smallest transit of the
+    /// packets of the last [#TRANSIT_WINDOW] of the stream's RTP time (RFC 3550 section 6.4.1: transit = arrival
+    /// time - RTP timestamp, both in one unit); a packet within `slack` of it arrived as early as the stream allows,
+    /// so no jitter buffer that holds `slack` of audio needs to play it out before it is there.
+    static Set<Long> lateTimestamps(List<WireTapStack.Packet> packets, long ssrc, int clockRate,
+                                    java.time.Duration slack) {
+        var stream = packets.stream().filter(packet -> packet.direction() == WireTapStack.Direction.RECEIVED
+                && packet.ssrc() == ssrc).toList();
+        var late = new java.util.HashSet<Long>();
+        if (stream.isEmpty()) {
+            return late;
+        }
+        var transits = new long[stream.size()];
+        var times = new long[stream.size()];
+        var unwrapped = 0L;
+        var last = stream.getFirst().timestamp();
+        for (var index = 0; index < stream.size(); index++) {
+            var packet = stream.get(index);
+            unwrapped += (int) (packet.timestamp() - last);
+            last = packet.timestamp();
+            times[index] = unwrapped;
+            transits[index] = packet.nanos() - unwrapped * 1_000_000_000L / clockRate;
+        }
+        var window = TRANSIT_WINDOW.toNanos() * clockRate / 1_000_000_000L;
+        var highest = stream.getFirst().sequence();
+        for (var index = 0; index < stream.size(); index++) {
+            var packet = stream.get(index);
+            var ahead = (short) (packet.sequence() - highest);
+            if (index > 0 && ahead <= 0) {
+                late.add(packet.timestamp());
+                continue;
+            }
+            highest = packet.sequence();
+            var minimum = transits[index];
+            for (var other = 0; other < stream.size(); other++) {
+                if (Math.abs(times[other] - times[index]) <= window) {
+                    minimum = Math.min(minimum, transits[other]);
+                }
+            }
+            if (transits[index] - minimum > slack.toNanos()) {
+                late.add(packet.timestamp());
+            }
+        }
+        return late;
+    }
+
+    /// {@return the RTP timestamps of every packet of `ssrc` Parley received, as the wire tap saw them}
+    static Set<Long> arrivedTimestamps(List<WireTapStack.Packet> packets, long ssrc) {
+        var arrived = new java.util.HashSet<Long>();
+        for (var packet : packets) {
+            if (packet.direction() == WireTapStack.Direction.RECEIVED && packet.ssrc() == ssrc) {
+                arrived.add(packet.timestamp());
+            }
+        }
+        return arrived;
+    }
+
+    /// Checks that Parley discarded no more of the packets of `what` than the wire shows arriving late, so its
+    /// playout drops no audio that arrived in time.
+    ///
+    /// @param discarded the packets Parley's statistics count as discarded
+    /// @param late      the late packets, from [#lateTimestamps]
+    static void assertDiscards(String what, long discarded, long late) throws InterruptedException {
+        judge("discards " + what, "arrivals on the wire; RFC 3550 transit", () -> {
+            assertTrue(discarded <= late, what + ": Parley discarded " + discarded + " packets, and the wire shows "
+                    + "only " + late + " arriving reordered or later than their RTP timestamp allows");
+            return discarded + " discarded of " + late + " late on the wire";
+        });
+    }
+
+    /// The fewest payload bytes an RTP packet of a WebRTC endpoint carries when its frame needs more: a 1200-byte
+    /// RTP packet, which keeps the datagram within the 1280-byte minimum MTU of IPv6 (RFC 8200 section 5) after the
+    /// IPv6 and UDP headers, less the 12-byte fixed header (RFC 3550 section 5.1), a header extension block of up to
+    /// 160 bytes, the 6-byte VP8 payload descriptor (RFC 7741 section 4.2) and the 16-byte SRTP authentication tag
+    /// of the AEAD profiles (RFC 7714 section 8), rounded down.
+    static final int MINIMUM_PACKET_PAYLOAD = 1000;
+
+    /// The most padding bytes one RTP packet carries: its last byte counts them (RFC 3550 section 5.1).
+    static final int MAXIMUM_PADDING = 255;
+
+    /// {@return the longest RTP header a packet with `extensions` negotiated header extensions has: the fixed 12
+    /// bytes, no CSRC (a sender that mixes nothing lists none, RFC 3550 section 5.1), and an extension block of 4
+    /// bytes plus each extension at its longest, 17 bytes in the one-byte form (RFC 8285 section 4.2) or 257 in the
+    /// two-byte form a peer that offered `a=extmap-allow-mixed` accepts (section 4.3), padded to 4 bytes}
+    static int maximumHeader(int extensions, boolean twoByte) {
+        if (extensions == 0) {
+            return RTP_FIXED_HEADER;
+        }
+        var elements = extensions * (twoByte ? 257 : 17);
+        return RTP_FIXED_HEADER + 4 + (elements + 3) / 4 * 4;
+    }
+
+    /// The payload types an answer's media section gives one stream.
+    ///
+    /// @param media          the payload type of the codec
+    /// @param retransmission the RFC 4588 `rtx` payload types
+    /// @param extensions     the `a=extmap` lines
+    /// @param twoByte        whether the description allows the two-byte header extension form
+    record Section(int media, Set<Integer> retransmission, int extensions, boolean twoByte) {
+        /// {@return what the media section `section` of the description `sdp` negotiates for `codec` (`VP8/90000`,
+        /// `opus/48000`)}
+        static Section of(String sdp, String section, String codec) {
+            var media = -1;
+            var retransmission = new java.util.TreeSet<Integer>();
+            var extensions = 0;
+            for (var line : section.lines().toList()) {
+                var rtpmap = java.util.regex.Pattern.compile("a=rtpmap:(\\d+) (\\S+)").matcher(line);
+                if (rtpmap.lookingAt()) {
+                    if (rtpmap.group(2).equalsIgnoreCase(codec) || rtpmap.group(2).equalsIgnoreCase(codec + "/2")) {
+                        media = media < 0 ? Integer.parseInt(rtpmap.group(1)) : media;
+                    } else if (rtpmap.group(2).toLowerCase(Locale.ROOT).startsWith("rtx/")) {
+                        retransmission.add(Integer.parseInt(rtpmap.group(1)));
+                    }
+                }
+                if (line.startsWith("a=extmap:")) {
+                    extensions++;
+                }
+            }
+            if (media < 0) {
+                throw new AssertionError("the answer names no " + codec + " in\n" + section);
+            }
+            var twoByte = sdp.lines().anyMatch(line -> line.strip().equals("a=extmap-allow-mixed"));
+            return new Section(media, Set.copyOf(retransmission), extensions, twoByte);
+        }
+    }
+
+    /// Checks on the wire that Parley sent no RTP datagram twice: the packets of each SSRC Parley sent, in the order
+    /// they left, step their sequence numbers by one (RFC 3550 section 5.1, for an RFC 4588 retransmission stream
+    /// too, section 4), so none repeats, which the receiver's SRTP replay check would drop before any counter saw it
+    /// (RFC 3711 section 3.3.2).
+    static void assertSequences(String what, List<WireTapStack.Packet> packets) throws InterruptedException {
+        judge("sequences " + what, "the wire tap; RFC 3550 5.1 sequence numbers", () -> {
+            assertTrue(sequenceMismatches(packets).isEmpty(), what + ": " + String.join("; ",
+                    sequenceMismatches(packets)));
+            var ssrcs = packets.stream().filter(packet -> packet.direction() == WireTapStack.Direction.SENT)
+                    .map(WireTapStack.Packet::ssrc).distinct().count();
+            return packets.stream().filter(packet -> packet.direction() == WireTapStack.Direction.SENT).count()
+                    + " packets of " + ssrcs + " SSRCs, each sequence number one after the last";
+        });
+    }
+
+    /// {@return a line for each packet Parley sent whose sequence number is not one after the last of its SSRC,
+    /// empty when there is none and Parley sent a packet}
+    static List<String> sequenceMismatches(List<WireTapStack.Packet> packets) {
+        var last = new HashMap<Long, WireTapStack.Packet>();
+        var mismatches = new ArrayList<String>();
+        for (var packet : packets) {
+            if (packet.direction() != WireTapStack.Direction.SENT) {
+                continue;
+            }
+            var before = last.put(packet.ssrc(), packet);
+            if (before != null && ((before.sequence() + 1) & 0xFFFF) != packet.sequence()) {
+                mismatches.add("SSRC " + packet.ssrc() + ": " + packet + " after " + before
+                        + (before.sequence() == packet.sequence() ? ", the same datagram sent again" : ""));
+            }
+        }
+        if (last.isEmpty()) {
+            mismatches.add("Parley sent no RTP packet");
+        }
+        return mismatches;
+    }
+
+    /// Checks on the wire that a case in which Parley is restricted to DTLS 1.2 met a peer that offers DTLS 1.3:
+    /// when the browser is the DTLS client, every ClientHello it sent lists 1.3 in `supported_versions`, so Parley's
+    /// server had to refuse it (RFC 8446 section 4.2.1); when Parley is the client, none of its ClientHellos offers
+    /// 1.3. Without the browser's offer the case would pass whatever Parley's restriction does.
+    static void assertRestrictedAgainstDtls13(WireTapStack tap) throws InterruptedException {
+        judge("versions on the wire", "the wire tap; RFC 8446 4.2.1 and RFC 9147 5.3 ClientHello", () -> {
+            var browser = tap.offeredVersions(WireTapStack.Direction.RECEIVED);
+            var parley = tap.offeredVersions(WireTapStack.Direction.SENT);
+            assertTrue(browser.isEmpty() != parley.isEmpty(), "ClientHellos on the wire: the browser's " + hex(browser)
+                    + ", Parley's " + hex(parley) + "; exactly one side must be the DTLS client");
+            if (!browser.isEmpty()) {
+                for (var offer : browser) {
+                    assertTrue(offer.contains(WireTapStack.DTLS_1_3), "the browser offered " + hex(List.of(offer))
+                            + " without DTLS 1.3 (FEFC), so the case does not test Parley's restriction");
+                }
+                return "the browser, the DTLS client, offered " + hex(browser);
+            }
+            for (var offer : parley) {
+                assertTrue(!offer.contains(WireTapStack.DTLS_1_3), "Parley, restricted to DTLS 1.2, offered "
+                        + hex(List.of(offer)));
+            }
+            return "Parley, the DTLS client, offered " + hex(parley);
+        });
+    }
+
+    /// {@return the version lists `offers` in hex}
+    private static String hex(List<Set<Integer>> offers) {
+        return offers.stream().map(offer -> offer.stream().map(version -> String.format("%04X", version))
+                .collect(Collectors.joining(",", "[", "]"))).collect(Collectors.joining(" "));
+    }
+
+    /// The fatal alerts that refuse a certificate: `bad_certificate` (42) and `certificate_unknown` (46), RFC 5246
+    /// section 7.2.2 and RFC 8446 section 6.2.
+    static final Set<Integer> CERTIFICATE_ALERTS = Set.of(42, 46);
+
+    /// {@return the states of the `field` line of a page's `key=a,b` lines}
+    static Set<String> states(String reply, String field) {
+        var value = BrowserPage.parseReport(reply).getOrDefault(field, "");
+        return value.isEmpty() ? Set.of() : Set.of(value.split(","));
+    }
+
+    /// {@return every state the page's `dtls`, `connection` and `seen` lines name}
+    static Set<String> states(String reply) {
+        var all = new java.util.HashSet<String>();
+        for (var field : List.of("dtls", "connection", "seen")) {
+            all.addAll(states(reply, field));
+        }
+        return all;
+    }
+
+    /// {@return `sdp` with every `a=fingerprint` naming another digest: the last byte of each flipped, so the hash
+    /// and its length stay well formed (RFC 8122 section 5)}
+    static String wrongFingerprint(String sdp) {
+        var matcher = java.util.regex.Pattern.compile("(a=fingerprint:\\S+ [0-9A-Fa-f:]*)([0-9A-Fa-f]{2})(\\s)")
+                .matcher(sdp);
+        var changed = new StringBuilder();
+        var count = 0;
+        while (matcher.find()) {
+            var flipped = String.format("%02X", Integer.parseInt(matcher.group(2), 16) ^ 0xFF);
+            matcher.appendReplacement(changed, java.util.regex.Matcher.quoteReplacement(matcher.group(1) + flipped
+                    + matcher.group(3)));
+            count++;
+        }
+        matcher.appendTail(changed);
+        assertTrue(count > 0, "no a=fingerprint in\n" + sdp);
+        return changed.toString();
+    }
+
+    /// Checks that Parley refused a browser whose description named another certificate fingerprint than the
+    /// certificate it presented (RFC 8122 section 5: the endpoint must not establish the connection): the browser's
+    /// DTLS transport reaches `failed`, which the W3C `RTCDtlsTransportState` defines as the result of an error such
+    /// as an error alert, never `connected`; Parley sent a fatal certificate alert in the clear (DTLS 1.2, before its
+    /// ChangeCipherSpec); and no RTP and no application data record crossed the wire.
+    static void assertFingerprintRefused(BrowserPage page, WireTapStack tap) throws InterruptedException {
+        judge("refused fingerprint", "RTCDtlsTransport.state; RFC 8122 5; the wire tap's alerts", () -> {
+            var states = page.poll("""
+                    const transports = new Set(ctx.pc.getSenders().concat(ctx.pc.getReceivers())
+                        .map(s => s.transport).filter(t => t));
+                    return 'dtls=' + [...transports].map(t => t.state).join(',') + '\\nconnection='
+                        + ctx.pc.connectionState + '\\nseen=' + (ctx.seen || []).join(',');
+                    """, reply -> states(reply).contains("connected") || states(reply, "dtls").contains("failed"),
+                    BrowserInterop.TIMEOUT, "a failed DTLS transport");
+            assertTrue(!states(states).contains("connected"), "the browser connected to Parley, whose description "
+                    + "of the browser named another fingerprint: " + states);
+            var alerts = tap.alerts(WireTapStack.Direction.SENT);
+            assertTrue(alerts.stream().anyMatch(alert -> alert[0] == 2 && CERTIFICATE_ALERTS.contains(alert[1])),
+                    "Parley sent no fatal bad_certificate or certificate_unknown alert in the clear; its alerts "
+                            + alerts.stream().map(java.util.Arrays::toString).toList() + "; the browser reports "
+                            + states);
+            var data = tap.records().stream().filter(record -> record.contentType() == 23).count();
+            assertEquals(0, data, "application data records on the wire");
+            assertEquals(List.of(), tap.packets(), "RTP packets on the wire");
+            return "the browser reports " + states.replace('\n', ' ') + "; Parley's alerts "
+                    + alerts.stream().map(java.util.Arrays::toString).toList();
+        });
+    }
+
+    /// Checks on the wire that Parley sent each frame of the stream `ssrc` once: its packets, in the order they left,
+    /// step their sequence numbers by one (RFC 3550 section 5.1), and the RTP timestamp of a frame, once the stream
+    /// moved on to the next or, for video, once the packet with the marker bit ended the frame (RFC 7741 section
+    /// 4.1 and RFC 6184 section 5.1 set it on a frame's last packet), never comes back on the stream itself, where
+    /// only an RFC 4588 retransmission, on its own SSRC, may repeat it. Packets with the padding bit are left out of
+    /// the timestamp rule.
+    ///
+    /// @param what            the stream, for the messages
+    /// @param markerEndsFrame whether the marker bit ends a frame, as it does for video; for audio it starts a
+    ///                        talkspurt (RFC 3551 section 4.1)
+    static void assertSentOnce(String what, List<WireTapStack.Packet> packets, long ssrc, Section section,
+                               boolean markerEndsFrame) throws InterruptedException {
+        judge("sent once " + what, "the wire tap; RFC 3550 5.1 sequence numbers and timestamps", () -> {
+            var stream = packets.stream().filter(packet -> packet.direction() == WireTapStack.Direction.SENT
+                    && packet.ssrc() == ssrc).toList();
+            assertTrue(!stream.isEmpty(), what + ": no packet of SSRC " + ssrc + " on the wire");
+            var done = new java.util.HashSet<Long>();
+            WireTapStack.Packet last = null;
+            WireTapStack.Packet frame = null;
+            for (var index = 0; index < stream.size(); index++) {
+                var packet = stream.get(index);
+                if (last != null) {
+                    assertEquals((last.sequence() + 1) & 0xFFFF, packet.sequence(), what + ": packet " + index
+                            + " on the wire (" + packet + ") after " + last);
+                }
+                // A padding-only packet, which a sender may add with the last frame's timestamp to probe the
+                // path, carries the padding bit (RFC 3550 section 5.1) and no frame
+                if (packet.payloadType() == section.media() && !packet.padding()) {
+                    if (frame != null && frame.timestamp() != packet.timestamp()) {
+                        done.add(frame.timestamp());
+                    }
+                    frame = packet;
+                    assertTrue(!done.contains(packet.timestamp()), what + ": packet " + index + " on the wire ("
+                            + packet + ") belongs to a frame whose packets the stream already sent and ended or moved "
+                            + "on from: the frame went out again as new packets");
+                    if (markerEndsFrame && packet.marker()) {
+                        done.add(packet.timestamp());
+                    }
+                }
+                last = packet;
+            }
+            return stream.size() + " packets of SSRC " + ssrc + " in sequence, each frame sent once";
+        });
+    }
+
+    /// Checks what the stream of `what` cost on the wire: each frame the browser recorded took no more packets than
+    /// its length needs at [#MINIMUM_PACKET_PAYLOAD] bytes a packet, every packet's RTP header is no longer than
+    /// [#maximumHeader] allows, and the browser's own counters agree: no more packets than those frames need plus the
+    /// retransmissions it counted, and no more header bytes than those packets take with a full
+    /// [padding][#MAXIMUM_PADDING] on each retransmission.
+    ///
+    /// @param received the frames the browser recorded, repeats included
+    /// @param inbound  the browser's counters of the stream, `packetsReceived` and the others, without their prefix
+    static void assertCost(String what, List<FrameEntry> received, List<WireTapStack.Packet> packets, long ssrc,
+                           Section section, Map<String, String> inbound) throws InterruptedException {
+        judge("cost " + what, "the wire tap; the browser's inbound-rtp; RFC 3550, 8285, 7741 sizes", () -> {
+            var lengths = new HashMap<Long, Integer>();
+            for (var entry : received) {
+                entry.timestamp().ifPresent(timestamp -> lengths.put(timestamp, entry.length()));
+            }
+            var perFrame = new HashMap<Long, Integer>();
+            var header = maximumHeader(section.extensions(), section.twoByte());
+            var longest = 0;
+            for (var packet : packets) {
+                if (packet.direction() != WireTapStack.Direction.SENT || packet.ssrc() != ssrc) {
+                    continue;
+                }
+                assertTrue(packet.headerLength() <= header, what + ": a header of " + packet.headerLength()
+                        + " bytes (" + packet + "), more than the " + header + " that " + section.extensions()
+                        + " header extensions take at most");
+                longest = Math.max(longest, packet.headerLength());
+                if (packet.payloadType() == section.media() && !packet.padding()) {
+                    perFrame.merge(packet.timestamp(), 1, Integer::sum);
+                }
+            }
+            var needed = 0L;
+            for (var entry : lengths.entrySet()) {
+                var most = (entry.getValue() + MINIMUM_PACKET_PAYLOAD - 1) / MINIMUM_PACKET_PAYLOAD;
+                var used = perFrame.getOrDefault(entry.getKey(), 0);
+                assertTrue(used <= Math.max(1, most), what + ": the frame of RTP timestamp " + entry.getKey()
+                        + " and " + entry.getValue() + " bytes went out in " + used + " packets, more than the "
+                        + Math.max(1, most) + " it needs at " + MINIMUM_PACKET_PAYLOAD + " bytes a packet");
+                needed += Math.max(1, most);
+            }
+            var browserPackets = number(inbound, "packetsReceived");
+            var retransmitted = inbound.containsKey("retransmittedPacketsReceived")
+                    ? number(inbound, "retransmittedPacketsReceived") : 0;
+            assertTrue(browserPackets <= needed + retransmitted, what + ": the browser received " + browserPackets
+                    + " packets, more than the " + needed + " its " + lengths.size() + " frames need and the "
+                    + retransmitted + " retransmissions it counted");
+            if (inbound.containsKey("headerBytesReceived")) {
+                var headerBytes = number(inbound, "headerBytesReceived");
+                var most = browserPackets * header + retransmitted * MAXIMUM_PADDING;
+                assertTrue(headerBytes <= most, what + ": the browser counted " + headerBytes + " header and "
+                        + "padding bytes, more than the " + most + " its " + browserPackets + " packets take with "
+                        + header + "-byte headers and full padding on the " + retransmitted + " retransmissions");
+            }
+            return lengths.size() + " frames in " + perFrame.values().stream().mapToInt(Integer::intValue).sum()
+                    + " packets of at most " + needed + ", headers up to " + longest + " of " + header
+                    + " bytes; the browser counted " + browserPackets + " packets with " + retransmitted
+                    + " retransmissions";
+        });
+    }
+
+    /// {@return the number `field` of `fields`, a number the browser reports}
+    private static long number(Map<String, String> fields, String field) {
+        var value = fields.get(field);
+        if (value == null) {
+            throw new AssertionError("no " + field + " in " + fields);
+        }
+        return Math.round(Double.parseDouble(value));
+    }
+
     /// {@return `"ok <missing>"` when `checked` is the run of `sent` from `start` to its end, by bytes, length,
-    /// key frame flag and RTP timestamp step, with at most `allowed` sent frames missing; otherwise the failure}
-    private static String walk(String what, List<FrameEntry> sent, int start, List<FrameEntry> checked, long allowed,
-                               boolean timestamps) {
+    /// key frame flag and RTP timestamp step, each sent frame missing from it `excused` by its RTP timestamp as
+    /// Parley received it; otherwise the failure}
+    private static String walk(String what, List<FrameEntry> sent, int start, List<FrameEntry> checked,
+                               java.util.function.LongPredicate excused, boolean timestamps) {
         var origin = sent.get(start).timestamp();
         var base = checked.getFirst().timestamp();
         var at = start;
         var missing = 0;
         for (var index = 0; index < checked.size(); index++) {
             var actual = checked.get(index);
-            while (at < sent.size() && !sent.get(at).hash().equals(actual.hash()) && missing < allowed) {
-                at++;
-                missing++;
+            if (timestamps) {
+                // The browser's transform may see the timestamp before the stream's random offset is added, so the
+                // steps from the first frame are compared
+                var step = (actual.timestamp().getAsLong() - base.getAsLong()) & 0xFFFFFFFFL;
+                while (at < sent.size() && ((sent.get(at).timestamp().getAsLong() - origin.getAsLong()) & 0xFFFFFFFFL)
+                        < step) {
+                    var wire = skipped(sent, at, origin, base);
+                    if (!excused.test(wire)) {
+                        return what + ": the frame the browser sent as " + sent.get(at) + ", RTP timestamp " + wire
+                                + " on the wire, is missing before frame " + index + " (" + actual + "), and its "
+                                + "packet arrived in time" + around(checked, index);
+                    }
+                    at++;
+                    missing++;
+                }
             }
             if (at >= sent.size()) {
                 return what + ": Parley received " + (checked.size() - index) + " frames more than the browser sent"
@@ -732,9 +1599,8 @@ final class BrowserChecks {
             }
             var expected = sent.get(at);
             if (!expected.hash().equals(actual.hash())) {
-                return what + ": the bytes of frame " + index + " (sent " + expected + ", received " + actual
-                        + "), with " + missing + " of the " + allowed + " frames that may be missing already missing"
-                        + around(checked, index);
+                return what + ": the bytes of frame " + index + " (sent " + expected + ", received " + actual + "), "
+                        + missing + " frames missing before it" + around(checked, index);
             }
             if (expected.length() != actual.length()) {
                 return what + ": the length of frame " + index + " (sent " + expected + ", received " + actual + ")";
@@ -743,8 +1609,6 @@ final class BrowserChecks {
                 return what + ": the key frame flag of frame " + index + " (sent " + expected + ", received "
                         + actual + ")";
             }
-            // The browser's transform may see the timestamp before the stream's random offset is added, so the
-            // steps from the first frame are compared
             if (timestamps && ((expected.timestamp().getAsLong() - origin.getAsLong()) & 0xFFFFFFFFL)
                     != ((actual.timestamp().getAsLong() - base.getAsLong()) & 0xFFFFFFFFL)) {
                 return what + ": the RTP timestamp step of frame " + index + " (sent " + expected + ", received "
@@ -752,13 +1616,25 @@ final class BrowserChecks {
             }
             at++;
         }
-        var tail = sent.size() - at;
-        if (missing + tail > allowed) {
-            return what + ": the browser sent " + sent.size() + " frames; Parley received " + checked.size()
-                    + " of those from " + start + " on, so " + (missing + tail) + " are missing (the last " + tail
-                    + " never arrived), more than the " + allowed + " that may be";
+        for (; at < sent.size(); at++) {
+            if (!timestamps) {
+                return what + ": the browser sent " + sent.size() + " frames; Parley received " + checked.size()
+                        + " of those from " + start + " on, and the last " + (sent.size() - at) + " never arrived";
+            }
+            var wire = skipped(sent, at, origin, base);
+            if (!excused.test(wire)) {
+                return what + ": the frame the browser sent as " + sent.get(at) + ", RTP timestamp " + wire + " on "
+                        + "the wire, never reached Parley's track after its last frame, and its packet arrived in time";
+            }
+            missing++;
         }
-        return "ok " + (missing + tail);
+        return "ok " + missing;
+    }
+
+    /// {@return the RTP timestamp, as Parley received it, of the sent frame `at`: its step from the run's first sent
+    /// frame `origin`, after the first received one `base`}
+    private static long skipped(List<FrameEntry> sent, int at, OptionalLong origin, OptionalLong base) {
+        return (base.getAsLong() + sent.get(at).timestamp().getAsLong() - origin.getAsLong()) & 0xFFFFFFFFL;
     }
 
     /// A virtual thread recording every frame of a remote track, as the page records them, until closed.

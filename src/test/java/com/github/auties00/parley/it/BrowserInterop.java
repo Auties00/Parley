@@ -14,6 +14,7 @@ import com.github.auties00.parley.media.Codec;
 import com.github.auties00.parley.media.MediaKind;
 import com.github.auties00.parley.peer.Configuration;
 import com.github.auties00.parley.peer.Encoding;
+import com.github.auties00.parley.peer.JsepDescription;
 import com.github.auties00.parley.peer.LocalTrack;
 import com.github.auties00.parley.peer.LocalVideoTrack;
 import com.github.auties00.parley.peer.RemoteTrack;
@@ -27,6 +28,7 @@ import com.github.auties00.parley.stats.IceCandidateStats;
 import com.github.auties00.parley.stats.InboundRtpStreamStats;
 import com.github.auties00.parley.turn.TestTurnServer;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.TestReporter;
@@ -82,6 +84,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 abstract class BrowserInterop {
     /// How long a test waits for the browser to report a state.
     static final Duration TIMEOUT = Duration.ofSeconds(20);
+
+    /// The tag of the DTLS restriction matrix, which CI runs in jobs of its own, so each fits its fork deadline.
+    static final String DTLS_MATRIX = "browser-matrix";
 
     /// The browser under test.
     abstract Browser browser();
@@ -158,25 +163,31 @@ abstract class BrowserInterop {
     void call(Offerer offerer, boolean dtls13, TestInfo info) throws Exception {
         assumeTrue(!dtls13 || browser().forcesDtlsVersion(), browser().name() + " cannot be forced to DTLS 1.3");
         var version = dtls13 ? DtlsVersion.DTLS_1_3 : DtlsVersion.DTLS_1_2;
+        var tap = new WireTapStack();
         scenario(info, new Browser.LaunchOptions(Optional.of(version), false, false), false,
-                builder -> builder.dtlsVersions(Set.of(version)),
+                builder -> builder.dtlsVersions(Set.of(version)).networkStack(tap),
                 (page, parley) -> exchangeAudioVideoAndData(page, parley, offerer, new BrowserChecks.Expected(
-                        Optional.of(dtls13 ? "DTLS 1.3" : "DTLS 1.2"), Optional.empty(), Optional.empty(), true)));
+                        Optional.of(dtls13 ? "DTLS 1.3" : "DTLS 1.2"), Optional.empty(), Optional.empty(), true),
+                        tap));
     }
 
     @Test
     @DisplayName("receives the page's synthetic canvas and WebAudio media, the source Safari uses")
     void syntheticMedia(TestInfo info) throws Exception {
-        scenario(info, Browser.LaunchOptions.DEFAULT, true, UnaryOperator.identity(),
+        var tap = new WireTapStack();
+        scenario(info, Browser.LaunchOptions.DEFAULT, true, builder -> builder.networkStack(tap),
                 (page, parley) -> exchangeAudioVideoAndData(page, parley, Offerer.PARLEY,
-                        BrowserChecks.Expected.any(true)));
+                        BrowserChecks.Expected.any(true), tap));
     }
 
     /// Runs the call of [#call]: both sides send audio, video and text, and each checks what it received; then the
     /// browser must name what was negotiated, and, once both sides stopped sending, count what the other side
-    /// counted.
+    /// counted, the browser's retransmissions counted by `tap`, and the wire must show no RTP packet of Parley's
+    /// sent twice. Each of the three judgements runs whatever the ones before it found.
     private void exchangeAudioVideoAndData(BrowserPage page, ParleyPeer parley, Offerer offerer,
-                                           BrowserChecks.Expected expected) throws Exception {
+                                           BrowserChecks.Expected expected, WireTapStack tap) throws Exception {
+        BrowserChecks.plan("negotiated", "counters", "sequences Parley's streams");
+        var failures = new java.util.ArrayList<AssertionError>();
         var audio = LocalTrack.audio("parley-audio");
         var video = LocalTrack.video("parley-video");
         DataChannel channel;
@@ -221,11 +232,13 @@ abstract class BrowserInterop {
             assertEquals("connected", report.get("connectionState"), "report: " + report);
             assertTrue(number(report, "video.keyFramesDecoded") >= 1, "report: " + report);
             assertEquals(320, number(report, "video.frameWidth"), "report: " + report);
-            BrowserChecks.assertNegotiated(browser(), page, parley, expected);
+            collect(failures, () -> BrowserChecks.assertNegotiated(browser(), page, parley, expected));
         }
         var received = BrowserChecks.browserCountersOnceParleyQuiet(page, parley);
         stopBrowserSenders(page);
-        BrowserChecks.assertQuiescedCounters(browser(), page, parley, received);
+        collect(failures, () -> BrowserChecks.assertQuiescedCounters(browser(), page, parley, received, tap));
+        collect(failures, () -> BrowserChecks.assertSequences("Parley's streams", tap.packets()));
+        throwAll(failures);
     }
 
     /// Stops every sender of the browser's connection, so only RTCP is left on the wire.
@@ -279,6 +292,7 @@ abstract class BrowserInterop {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("dtlsCases")
+    @Tag(DTLS_MATRIX)
     @DisplayName("negotiates each SRTP profile, cipher suite and group it is restricted to, as the browser reports")
     void negotiation(DtlsCase dtls, TestInfo info) throws Exception {
         var options = browser().forcesDtlsVersion()
@@ -303,6 +317,7 @@ abstract class BrowserInterop {
             }
             return builder;
         }, (page, parley) -> {
+            BrowserChecks.plan("negotiated");
             var audio = LocalTrack.audio("parley-audio");
             if (dtls.offerer() == Offerer.PARLEY) {
                 parley.pc.addTransceiver(audio, TransceiverInit.of(TransceiverDirection.SENDRECV));
@@ -348,11 +363,123 @@ abstract class BrowserInterop {
         });
     }
 
+    @ParameterizedTest(name = "{0} offers")
+    @EnumSource(Offerer.class)
+    @Tag(DTLS_MATRIX)
+    @DisplayName("negotiates DTLS 1.2 when restricted to it, with a browser that offers DTLS 1.2 and 1.3")
+    void restrictedVersionAgainstBothVersions(Offerer offerer, TestInfo info) throws Exception {
+        var tap = new WireTapStack();
+        scenario(info, Browser.LaunchOptions.offeringBothDtlsVersions(), false,
+                builder -> builder.dtlsVersions(Set.of(DtlsVersion.DTLS_1_2)).networkStack(tap), (page, parley) -> {
+                    BrowserChecks.plan("versions on the wire", "negotiated");
+                    var audio = LocalTrack.audio("parley-audio");
+                    if (offerer == Offerer.PARLEY) {
+                        parley.pc.addTransceiver(audio, TransceiverInit.of(TransceiverDirection.SENDRECV));
+                        parley.preferCodecs(MediaKind.AUDIO, List.of(ParleyPeer.mime("audio/opus")));
+                        parley.accept(page.run("""
+                                ctx.create();
+                                return await ctx.answer(%s, await ctx.media({audio: true}));
+                                """.formatted(js(parley.offer()))));
+                    } else {
+                        var offer = page.run("""
+                                const pc = ctx.create();
+                                const media = await ctx.media({audio: true});
+                                for (const track of media.getTracks()) pc.addTrack(track, media);
+                                return await ctx.offer();
+                                """);
+                        var answer = parley.answer(offer, () -> {
+                            for (var transceiver : parley.pc.getTransceivers()) {
+                                transceiver.sender().replaceTrack(audio);
+                                transceiver.setDirection(TransceiverDirection.SENDRECV);
+                            }
+                            parley.preferCodecs(MediaKind.AUDIO, List.of(ParleyPeer.mime("audio/opus")));
+                        });
+                        page.run("await ctx.accept(%s);".formatted(js(answer)));
+                    }
+                    parley.awaitConnected();
+                    try (var _ = Fixture.opus().loop(audio)) {
+                        assertAudioFrames(parley.awaitTrack(MediaKind.AUDIO), 25);
+                        awaitBrowserGrowth(page, "audio", "", "packetsReceived", 25);
+                        var failures = new java.util.ArrayList<AssertionError>();
+                        collect(failures, () -> BrowserChecks.assertRestrictedAgainstDtls13(tap));
+                        collect(failures, () -> BrowserChecks.assertNegotiated(browser(), page, parley,
+                                new BrowserChecks.Expected(Optional.of("DTLS 1.2"), Optional.empty(),
+                                        Optional.empty(), true)));
+                        throwAll(failures);
+                    }
+                });
+    }
+
+    @ParameterizedTest(name = "{0} offers")
+    @EnumSource(Offerer.class)
+    @DisplayName("refuses a browser whose description names another certificate fingerprint, with a fatal alert")
+    void wrongFingerprint(Offerer offerer, TestInfo info) throws Exception {
+        // DTLS 1.2 on both sides keeps Parley's alert in the clear, where the wire tap reads it
+        var tap = new WireTapStack();
+        scenario(info, new Browser.LaunchOptions(Optional.of(DtlsVersion.DTLS_1_2), false, false), false,
+                builder -> builder.dtlsVersions(Set.of(DtlsVersion.DTLS_1_2)).networkStack(tap), (page, parley) -> {
+                    BrowserChecks.plan("refused fingerprint");
+                    var audio = LocalTrack.audio("parley-audio");
+                    // Every state the browser's connection and DTLS transports pass through, from their start
+                    var watch = """
+                            ctx.seen = [];
+                            ctx.pc.addEventListener('connectionstatechange', () => ctx.seen.push(ctx.pc.connectionState));
+                            ctx.watchTransports = () => {
+                              for (const t of ctx.pc.getSenders().concat(ctx.pc.getReceivers()).map(s => s.transport)) {
+                                if (t && !t.watched) {
+                                  t.watched = true;
+                                  ctx.seen.push(t.state);
+                                  t.addEventListener('statechange', () => ctx.seen.push(t.state));
+                                }
+                              }
+                            };
+                            """;
+                    if (offerer == Offerer.PARLEY) {
+                        parley.pc.addTransceiver(audio, TransceiverInit.of(TransceiverDirection.SENDRECV));
+                        parley.preferCodecs(MediaKind.AUDIO, List.of(ParleyPeer.mime("audio/opus")));
+                        var answer = page.run("""
+                                ctx.create();
+                                %s
+                                const answer = await ctx.answer(%s, await ctx.media({audio: true}));
+                                ctx.watchTransports();
+                                return answer;
+                                """.formatted(watch, js(parley.offer())));
+                        parley.accept(BrowserChecks.wrongFingerprint(answer));
+                    } else {
+                        var offer = page.run("""
+                                const pc = ctx.create();
+                                %s
+                                const media = await ctx.media({audio: true});
+                                for (const track of media.getTracks()) pc.addTrack(track, media);
+                                const offer = await ctx.offer();
+                                ctx.watchTransports();
+                                return offer;
+                                """.formatted(watch));
+                        var answer = parley.answer(BrowserChecks.wrongFingerprint(offer), () -> {
+                            for (var transceiver : parley.pc.getTransceivers()) {
+                                transceiver.sender().replaceTrack(audio);
+                                transceiver.setDirection(TransceiverDirection.SENDRECV);
+                            }
+                            parley.preferCodecs(MediaKind.AUDIO, List.of(ParleyPeer.mime("audio/opus")));
+                        });
+                        page.run("await ctx.accept(%s);".formatted(js(answer)));
+                    }
+                    try (var _ = Fixture.opus().loop(audio)) {
+                        BrowserChecks.assertFingerprintRefused(page, tap);
+                    }
+                });
+    }
+
     @Test
     @DisplayName("delivers every Opus and VP8 frame it is given to the browser's Encoded Transform unchanged, in order")
     void encodedFramesToBrowser(TestInfo info) throws Exception {
-        scenario(info, Browser.LaunchOptions.DEFAULT, false, UnaryOperator.identity(), (page, parley) -> {
+        var tap = new WireTapStack();
+        scenario(info, Browser.LaunchOptions.DEFAULT, false, builder -> builder.networkStack(tap), (page, parley) -> {
             requireEncodedTransform(page);
+            var opusWhat = "Opus to " + browser().name();
+            var vp8What = "VP8 to " + browser().name();
+            BrowserChecks.plan("frames " + opusWhat, "frames " + vp8What, "sent once " + opusWhat,
+                    "sent once " + vp8What, "cost " + opusWhat, "cost " + vp8What, "counters");
             var audio = LocalTrack.audio("parley-audio");
             var video = LocalTrack.video("parley-video");
             parley.pc.addTransceiver(audio, TransceiverInit.of(TransceiverDirection.SENDONLY));
@@ -377,29 +504,51 @@ abstract class BrowserInterop {
                             return Integer.parseInt(counts[0]) >= 90 && Integer.parseInt(counts[1]) >= 150;
                         }, TIMEOUT, "90 video and 150 audio frames in its Encoded Transform's record");
             }
-            var counters = countersOnceQuiet(page, parley);
-            var audioLost = number(browserInbound(page, "audio", ""), "packetsLost");
-            var videoLost = number(browserInbound(page, "video", ""), "packetsLost");
-            try {
-                BrowserChecks.assertFixtureFrames(browser(), "Opus to " + browser().name(), opus,
-                        BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('in.audio');")), audioLost, 150);
-                BrowserChecks.assertFixtureFrames(browser(), "VP8 to " + browser().name(), vp8,
-                        BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('in.video');")), videoLost, 90);
-            } catch (AssertionError failure) {
-                counters.ifPresent(failure::addSuppressed);
-                throw failure;
+            var failures = new java.util.ArrayList<AssertionError>();
+            countersOnceQuiet(page, parley, tap).ifPresent(failures::add);
+            var answer = parley.pc.remoteDescription().map(JsepDescription::sdp).orElseThrow();
+            var counters = BrowserPage.parseReport(page.run("return await ctx.counters();"));
+            var packets = tap.packets();
+            for (var stream : List.of(new Object[]{"audio", opusWhat, opus, "opus/48000", 150},
+                    new Object[]{"video", vp8What, vp8, "VP8/90000", 90})) {
+                var kind = (String) stream[0];
+                var what = (String) stream[1];
+                var fixture = (Fixture) stream[2];
+                var inbound = browserStream(counters, "in", kind);
+                var ssrc = Long.parseLong(inbound.get("ssrc"));
+                var section = BrowserChecks.Section.of(answer, section(answer, inbound.getOrDefault("mid", "")),
+                        (String) stream[3]);
+                var frames = BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('in." + kind + "');"));
+                var resent = new java.util.HashMap<Long, Integer>();
+                for (var packet : packets) {
+                    if (packet.direction() == WireTapStack.Direction.SENT
+                            && section.retransmission().contains(packet.payloadType())) {
+                        resent.merge(packet.timestamp(), 1, Integer::sum);
+                    }
+                }
+                var browserRetransmitted = inbound.containsKey("retransmittedPacketsReceived")
+                        ? java.util.OptionalLong.of(number(inbound, "retransmittedPacketsReceived"))
+                        : java.util.OptionalLong.empty();
+                collect(failures, () -> BrowserChecks.assertFixtureFrames(browser(), what, fixture, frames,
+                        number(inbound, "packetsLost"), (Integer) stream[4],
+                        new BrowserChecks.Resent(resent, browserRetransmitted)));
+                collect(failures, () -> BrowserChecks.assertSentOnce(what, packets, ssrc, section,
+                        kind.equals("video")));
+                collect(failures, () -> BrowserChecks.assertCost(what, frames, packets, ssrc, section, inbound));
             }
-            counters.ifPresent(failure -> {
-                throw failure;
-            });
+            throwAll(failures);
         });
     }
 
     @Test
     @DisplayName("receives every Opus and VP8 frame the browser's Encoded Transform saw it send, unchanged, in order")
     void encodedFramesFromBrowser(TestInfo info) throws Exception {
-        scenario(info, Browser.LaunchOptions.DEFAULT, false, UnaryOperator.identity(), (page, parley) -> {
+        var tap = new WireTapStack();
+        scenario(info, Browser.LaunchOptions.DEFAULT, false, builder -> builder.networkStack(tap), (page, parley) -> {
             requireEncodedTransform(page);
+            var opusWhat = "Opus from " + browser().name();
+            var vp8What = "VP8 from " + browser().name();
+            BrowserChecks.plan("frames " + opusWhat, "frames " + vp8What, "discards " + opusWhat, "counters");
             parley.pc.addTransceiver(MediaKind.AUDIO, TransceiverInit.of(TransceiverDirection.RECVONLY));
             parley.pc.addTransceiver(MediaKind.VIDEO, TransceiverInit.of(TransceiverDirection.RECVONLY));
             preferOpusAndVp8(parley);
@@ -429,45 +578,106 @@ abstract class BrowserInterop {
                 // later they are on the wire, and the senders lose their tracks so nothing else is sent
                 page.run("ctx.stopRecordedSenders();");
                 Thread.sleep(500);
+                var browserCounters = BrowserPage.parseReport(page.run("return await ctx.counters();"));
                 stopBrowserSenders(page);
                 audio.awaitQuiet();
                 video.awaitQuiet();
-                var counters = countersOnceQuiet(page, parley);
-                // Parley's jitter buffer may discard a late audio packet, whose frame its stream then skips
+                var failures = new java.util.ArrayList<AssertionError>();
+                var counters = countersOnceQuiet(page, parley, tap);
+                var sentAudio = BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('out.audio');"));
+                // An audio frame may be missing only where the wire shows its packet arriving late, which no
+                // playout needs to wait for, or not at all; a video frame never
+                var audioSsrc = Long.parseLong(browserStream(browserCounters, "out", "audio").get("ssrc"));
+                var packets = tap.packets();
+                var late = BrowserChecks.lateTimestamps(packets, audioSsrc, 48000, frameDuration(sentAudio, 48000));
+                var arrived = BrowserChecks.arrivedTimestamps(packets, audioSsrc);
                 var discarded = parley.pc.getStats().all(InboundRtpStreamStats.class).stream()
                         .filter(stats -> stats.kind() == MediaKind.AUDIO)
                         .mapToLong(InboundRtpStreamStats::packetsDiscarded).sum();
-                var failures = new java.util.ArrayList<AssertionError>();
-                try {
-                    BrowserChecks.assertSameFrames(browser(), "Opus from " + browser().name(),
-                            BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('out.audio');")),
-                            audio.frames(), 150, discarded);
-                } catch (AssertionError failure) {
-                    failures.add(failure);
-                }
-                try {
-                    BrowserChecks.assertSameFrames(browser(), "VP8 from " + browser().name(),
-                            BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('out.video');")),
-                            video.frames(), 90, 0);
-                } catch (AssertionError failure) {
-                    failures.add(failure);
-                }
+                collect(failures, () -> BrowserChecks.assertSameFrames(browser(), opusWhat, sentAudio,
+                        audio.frames(), 150, timestamp -> late.contains(timestamp) || !arrived.contains(timestamp)));
+                collect(failures, () -> BrowserChecks.assertSameFrames(browser(), vp8What,
+                        BrowserChecks.FrameEntry.parse(page.run("return ctx.frames('out.video');")),
+                        video.frames(), 90, _ -> false));
+                collect(failures, () -> BrowserChecks.assertDiscards(opusWhat, discarded, late.size()));
                 counters.ifPresent(failures::add);
-                if (!failures.isEmpty()) {
-                    var first = failures.getFirst();
-                    failures.subList(1, failures.size()).forEach(first::addSuppressed);
-                    throw first;
-                }
+                throwAll(failures);
             }
         });
     }
 
+    /// A check that throws [AssertionError].
+    @FunctionalInterface
+    private interface Check {
+        void run() throws InterruptedException;
+    }
+
+    /// Runs `check` and adds its failure to `failures` instead of throwing it, so the checks after it run too.
+    private static void collect(List<AssertionError> failures, Check check) throws InterruptedException {
+        try {
+            check.run();
+        } catch (AssertionError failure) {
+            failures.add(failure);
+        }
+    }
+
+    /// Throws the first of `failures` with the others suppressed in it, if there is one.
+    private static void throwAll(List<AssertionError> failures) {
+        if (!failures.isEmpty()) {
+            var first = failures.getFirst();
+            failures.subList(1, failures.size()).forEach(first::addSuppressed);
+            throw first;
+        }
+    }
+
+    /// {@return the fields, without their prefix, of the browser's only `prefix` (`in` or `out`) RTP stream of
+    /// `kind` in the page's `counters`, with its `ssrc`}
+    static Map<String, String> browserStream(Map<String, String> counters, String prefix, String kind) {
+        var ssrcs = counters.entrySet().stream()
+                .filter(entry -> entry.getKey().startsWith(prefix + ".") && entry.getKey().endsWith(".kind")
+                        && entry.getValue().equals(kind))
+                .map(entry -> entry.getKey().substring(prefix.length() + 1, entry.getKey().length() - 5))
+                .toList();
+        if (ssrcs.size() != 1) {
+            throw new AssertionError("the browser reports " + ssrcs.size() + " " + prefix + " streams of " + kind
+                    + ": " + counters);
+        }
+        var key = prefix + "." + ssrcs.getFirst() + ".";
+        var fields = new java.util.TreeMap<String, String>();
+        counters.forEach((name, value) -> {
+            if (name.startsWith(key)) {
+                fields.put(name.substring(key.length()), value);
+            }
+        });
+        fields.put("ssrc", ssrcs.getFirst());
+        return fields;
+    }
+
+    /// {@return the duration of one frame of `frames`: the most frequent step between the RTP timestamps of
+    /// consecutive frames, over `clockRate`}
+    static Duration frameDuration(List<BrowserChecks.FrameEntry> frames, int clockRate) {
+        var steps = new java.util.HashMap<Long, Integer>();
+        for (var index = 1; index < frames.size(); index++) {
+            var previous = frames.get(index - 1).timestamp();
+            var next = frames.get(index).timestamp();
+            if (previous.isPresent() && next.isPresent()) {
+                var step = (next.getAsLong() - previous.getAsLong()) & 0xFFFFFFFFL;
+                if (step > 0) {
+                    steps.merge(step, 1, Integer::sum);
+                }
+            }
+        }
+        var step = steps.entrySet().stream().max(Map.Entry.comparingByValue()).map(Map.Entry::getKey)
+                .orElseThrow(() -> new AssertionError("no two frames with RTP timestamps: " + frames));
+        return Duration.ofNanos(step * 1_000_000_000L / clockRate);
+    }
+
     /// Runs [BrowserChecks#assertQuiescedCounters] and returns its failure instead of throwing it, so the frame
     /// checks that follow run as well and a counter mismatch cannot hide a content one; a skip still throws.
-    private Optional<AssertionError> countersOnceQuiet(BrowserPage page, ParleyPeer parley)
+    private Optional<AssertionError> countersOnceQuiet(BrowserPage page, ParleyPeer parley, WireTapStack tap)
             throws InterruptedException {
         try {
-            BrowserChecks.assertQuiescedCounters(browser(), page, parley);
+            BrowserChecks.assertQuiescedCounters(browser(), page, parley, Map.of(), tap);
             return Optional.empty();
         } catch (AssertionError failure) {
             return Optional.of(failure);
@@ -862,6 +1072,7 @@ abstract class BrowserInterop {
     void unorderedAndUnreliableChannels(TestInfo info) throws Exception {
         var count = 100;
         scenario(info, Browser.LaunchOptions.DEFAULT, false, UnaryOperator.identity(), (page, parley) -> {
+            BrowserChecks.plan("counters");
             var unordered = parley.createDataChannel("unordered", DataChannelInit.reliable().withOrdered(false));
             var lossy = parley.createDataChannel("lossy", DataChannelInit.reliable().withOrdered(false)
                     .withMaxRetransmits(0));
@@ -912,6 +1123,8 @@ abstract class BrowserInterop {
                         .collect(Collectors.toSet());
                 assertEquals(expected, receiveTexts(channel, count), "messages on " + channel.label());
             }
+            // Without media, the channels' counters are judged on their own
+            BrowserChecks.assertQuiescedCounters(browser(), page, parley);
         });
     }
 
@@ -1922,6 +2135,10 @@ abstract class BrowserInterop {
         InteropRequirement.require(executable.isPresent(), "no " + browser().name() + ": set parley."
                 + browser().name() + " or PARLEY_" + browser().name().toUpperCase(Locale.ROOT));
         var configuration = configure.apply(Configuration.builder().tcpCandidates(false)).build();
+        BrowserChecks.begin(browser(), info.getTestMethod().map(java.lang.reflect.Method::getName).orElse("-")
+                + " " + info.getDisplayName());
+        var aborted = false;
+        var failed = true;
         try (var page = BrowserPage.open(browser(), executable.get(), options, synthetic);
              var parley = ParleyPeer.create(configuration)) {
             try {
@@ -1934,6 +2151,13 @@ abstract class BrowserInterop {
                 failure.addSuppressed(new AssertionError(sourceHealth(page)));
                 throw failure;
             }
+            failed = false;
+        } catch (TestAbortedException skipped) {
+            aborted = true;
+            failed = false;
+            throw skipped;
+        } finally {
+            BrowserChecks.end(aborted, failed);
         }
     }
 

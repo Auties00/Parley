@@ -339,7 +339,7 @@ def read_approved(path):
 
 
 def read_differences(path):
-    """The approved rows of a browser differences file that skip scenarios: (browser, method glob, id, reason)."""
+    """The approved rows of a browser differences file: (browser, method glob or -, id, reason)."""
     rows = []
     if not path:
         return rows
@@ -352,19 +352,38 @@ def read_differences(path):
             if len(fields) != 5 or fields[3] not in ("yes", "no") or not all(field.strip() for field in fields):
                 sys.exit("%s:%d: a difference row is id, browser, tests, approved (yes or no) and reason: %s"
                          % (path, number, line))
-            if fields[3] == "yes" and fields[2] != "-":
+            if fields[3] == "yes":
                 rows.append((fields[1], fields[2], fields[0], fields[4]))
     return rows
 
 
-def difference_for(differences, cls, name):
-    """The index of the approved difference row that skips the browser scenario cls.name, or None."""
+# The reason BrowserDifferences.skip gives a scenario an approved row skips: the row's id and the browser
+DIFFERENCE_SKIP = re.compile(r"approved browser difference (\S+) \(([a-z]+)\)")
+
+
+def difference_for(differences, cls, name, reasons):
+    """The index of the approved difference row that skipped the browser scenario cls.name, or None.
+
+    Every reason the scenario was skipped with must name an approved row by its id and browser, as
+    BrowserDifferences.skip writes it, for the browser of the class; a row whose tests column is a glob must also
+    match the method. A skip for any other reason is not approved by a row, whatever its method."""
     simple = cls.rsplit(".", 1)[-1]
     method = name.split("(", 1)[0]
-    for index, (browser, tests, _, _) in enumerate(differences):
-        if simple == browser[:1].upper() + browser[1:] + "InteropTest" and fnmatch.fnmatchcase(method, tests):
-            return index
-    return None
+    if not simple.endswith("InteropTest") or not reasons:
+        return None
+    browser = simple[:-len("InteropTest")].lower()
+    found = None
+    for reason in reasons:
+        match = DIFFERENCE_SKIP.search(reason or "")
+        if match is None or match.group(2) != browser:
+            return None
+        index = next((index for index, (row_browser, tests, row_id, _) in enumerate(differences)
+                      if row_browser == browser and row_id == match.group(1)
+                      and (tests == "-" or fnmatch.fnmatchcase(method, tests))), None)
+        if index is None:
+            return None
+        found = index if found is None else found
+    return found
 
 
 def cover(arguments):
@@ -399,7 +418,8 @@ def cover(arguments):
             print("approved, skipped in every job (%s): %s.%s: %s" % (", ".join(sorted(by_job)), cls, name,
                                                                         approved[match][2]))
             continue
-        difference = difference_for(differences, cls, name)
+        difference = difference_for(differences, cls, name,
+                                    [reason for runs in by_job.values() for _, reason in runs])
         if difference is not None:
             used_differences.add(difference)
             print("approved browser difference %s, skipped in every job (%s): %s.%s: %s"
@@ -411,7 +431,7 @@ def cover(arguments):
         if index not in used:
             print("approved row matched nothing, remove it: %s" % "\t".join(row))
     for index, row in enumerate(differences):
-        if index not in used_differences:
+        if index not in used_differences and row[1] != "-":
             print("approved browser difference skipped no test: %s (%s)" % (row[2], row[0]))
     print("cover: %d job(s), %d test(s), %d skipped in every job, %d approved" % (len(jobs), len(seen), everywhere,
                                                                                len(used)))
