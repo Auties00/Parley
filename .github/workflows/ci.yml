@@ -36,9 +36,11 @@ jobs:
   test:
     name: test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    # The suite takes about 30 minutes on the Linux and Windows runners and longer on macOS, and a failed flaky class
-    # runs alone three times after it
-    timeout-minutes: 95
+    # The suite's fork took 68 minutes on ubuntu-latest and 63 on ubuntu-24.04-arm in CI run 53243488464, whose
+    # macOS fork reached its 70-minute deadline with 784 of the suite's 1292 classes reported, so the fork deadline is
+    # 100 minutes on Linux and 150 on Windows and macOS; the job adds its setup and the flaky classes run alone three
+    # times after the suite
+    timeout-minutes: ${{ startsWith(matrix.os, 'ubuntu') && 130 || 180 }}
     strategy:
       fail-fast: false
       matrix:
@@ -109,7 +111,7 @@ jobs:
       # A failed test does not stop Maven (maven.test.failure.ignore), so every surefire execution runs and the coverage
       # floors are checked; the accounting step below fails the job on any failed test
       - name: Test
-        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dmaven.test.failure.ignore=true -Dparley.forkTimeoutSeconds=4200 -Dparley.fuzz.strict=true -Dparley.harness.strict=true -Dparley.wire.required=true ${{ matrix.os != 'macos-latest' && '-Dparley.test.realtime.required=true' || '' }} "-Dparley.harness.sources=$RUNNER_TEMP/literal-sources" 2>&1 | tee maven-test.log
+        run: mvn -B -ntp verify ${{ matrix.os == 'ubuntu-latest' && '-Pcoverage' || '' }} -Dmaven.test.failure.ignore=true -Dparley.forkTimeoutSeconds=${{ startsWith(matrix.os, 'ubuntu') && '6000' || '9000' }} -Dparley.fuzz.strict=true -Dparley.harness.strict=true -Dparley.wire.required=true ${{ matrix.os != 'macos-latest' && '-Dparley.test.realtime.required=true' || '' }} "-Dparley.harness.sources=$RUNNER_TEMP/literal-sources" 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -133,10 +135,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: reports-${{ matrix.os }}
+          # target/harness holds the case ledgers and the display names of the dynamic tests the known-failures
+          # matcher names cases by; target/trace the failing traces, each replayable
           path: |
             target/surefire-reports/
             target/test-accounting/
             target/cost/
+            target/harness/
+            target/trace/
             maven-test.log
           retention-days: 14
 
@@ -188,7 +194,9 @@ jobs:
   scalar:
     name: scalar kernels on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 80
+    # the fork reached its 55-minute deadline in CI run 53243488464 with 971 of the suite's 1292 classes reported;
+    # the fork deadline is 100 minutes, as in the test job on Linux
+    timeout-minutes: 130
     strategy:
       fail-fast: false
       matrix:
@@ -226,7 +234,7 @@ jobs:
 
       # A failed test does not stop Maven, so every surefire execution runs; the accounting step fails the job
       - name: Test on the scalar kernels
-        run: mvn -B -ntp test -Dparley.vector=false -Dmaven.test.failure.ignore=true -Dparley.forkTimeoutSeconds=3300 -Dparley.fuzz.strict=true -Dparley.harness.strict=true -Dparley.wire.required=true -Dparley.test.realtime.required=true "-Dparley.harness.sources=$RUNNER_TEMP/literal-sources" 2>&1 | tee maven-test.log
+        run: mvn -B -ntp test -Dparley.vector=false -Dmaven.test.failure.ignore=true -Dparley.forkTimeoutSeconds=6000 -Dparley.fuzz.strict=true -Dparley.harness.strict=true -Dparley.wire.required=true -Dparley.test.realtime.required=true "-Dparley.harness.sources=$RUNNER_TEMP/literal-sources" 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -245,6 +253,8 @@ jobs:
             target/surefire-reports/
             target/test-accounting/
             target/cost/
+            target/harness/
+            target/trace/
             maven-test.log
           retention-days: 14
 
@@ -523,12 +533,13 @@ jobs:
   # The DTLS restriction matrix of the Chrome scenarios (tagged browser-matrix: every SRTP profile, cipher suite and
   # group Parley is restricted to, and Parley restricted to DTLS 1.2 against a browser that offers 1.3), split off the
   # chrome job so each fits its fork deadline: locally the browser-judged scenarios added with the matrix took 805 s
-  # against Chrome, most of it the matrix's 21 cases, on top of the chrome job's earlier 60 tests. The deadlines are not
-  # yet timed on a runner. The matrix does not depend on the system, so it runs on Linux only
+  # against Chrome, most of it the matrix's 21 cases, on top of the chrome job's earlier 60 tests. Its first run on a
+  # runner (CI run 53243488464) took 3 min 34 s, the test fork 145 s; each deadline is twice that. The matrix does not
+  # depend on the system, so it runs on Linux only
   chrome-matrix:
     name: Chrome DTLS matrix on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
@@ -560,7 +571,7 @@ jobs:
         env:
           PARLEY_CHROME: ${{ steps.chrome.outputs.chrome-path }}
         # windows-exclusive-bind adds a surefire execution of untagged tests, which -Dgroups=chrome leaves empty
-        run: mvn -B -ntp test '-Dgroups=chrome & browser-matrix' '-P!windows-exclusive-bind' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=1200 2>&1 | tee maven-test.log
+        run: mvn -B -ntp test '-Dgroups=chrome & browser-matrix' '-P!windows-exclusive-bind' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${{ runner.temp }}" -Dparley.forkTimeoutSeconds=290 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -736,11 +747,12 @@ jobs:
           retention-days: 14
 
   # The DTLS restriction matrix of the Firefox scenarios, split off the firefox job like chrome-matrix: locally the
-  # scenarios added with it took 494 s against Firefox, most of it the matrix
+  # scenarios added with it took 494 s against Firefox, most of it the matrix. Its first run on a runner (CI run
+  # 53243488464) took 3 min 18 s, the test fork 154 s; each deadline is twice that
   firefox-matrix:
     name: Firefox DTLS matrix
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@v4
         with:
@@ -794,7 +806,7 @@ jobs:
           echo "PARLEY_FIREFOX_OPENH264=$directory" >> "$GITHUB_ENV"
 
       - name: Test against Firefox
-        run: mvn -B -ntp test '-Dgroups=firefox & browser-matrix' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}" -Dparley.forkTimeoutSeconds=900 2>&1 | tee maven-test.log
+        run: mvn -B -ntp test '-Dgroups=firefox & browser-matrix' -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=true -Dparley.interop.required=true "-Djava.io.tmpdir=${RUNNER_TEMP}" -Dparley.forkTimeoutSeconds=308 2>&1 | tee maven-test.log
 
       # Every planned test ran, was skipped or was blocked, the reports agree with the accounting the test JVMs wrote
       # and with the Maven log, and no test failed or was rerun; every skip is listed by name in the job summary
@@ -1146,7 +1158,8 @@ jobs:
   stacks:
     name: stacks interop
     runs-on: ubuntu-24.04
-    # The keepalive case alone holds a TURN allocation for eleven minutes
+    # The keepalive case alone holds a TURN allocation for eleven minutes. Not yet timed on a runner: the first run
+    # (CI run 53243488464) stopped at the coturn build, which needed libmicrohttpd (tools/stacks/oracles.tsv)
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
