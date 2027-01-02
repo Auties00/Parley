@@ -137,6 +137,9 @@ class CostLimitsTest {
     @DisplayName("assembling a flood of undecodable video frames")
     Stream<DynamicNode> jitter() {
         return CostCheck.of("cost-jitter", List.of(
-                CostCase.of("undecodable-flood", JitterCostWorkloads.UndecodableFlood.class, 2500, "insert")));
+                // 25,000, 100,000 and 400,000 packets: the two sliding-window compactions of the flood start near 4,100
+                // packets and cost a constant 3 copies per packet after, so a smaller first size measures their
+                // onset, not growth (the owner's decision of 2027-01-02 on NEW-cost-3)
+                CostCase.of("undecodable-flood", JitterCostWorkloads.UndecodableFlood.class, 25_000, "insert")));
     }
 }
