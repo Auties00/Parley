@@ -394,6 +394,25 @@ class CheckTest(unittest.TestCase):
         self.assertIn("4 skipped test(s)", text)
         self.assertIn("| %s$BeforeAllAborts | first() | assumption |" % FIXTURES, text)
 
+    def test_summary_is_cut_below_the_step_limit(self):
+        # GitHub drops a step summary over 1 MiB whole; the accounting line must survive the cut
+        build = self.build()
+        summary = os.path.join(self.directory, "summary.md")
+        saved = ACCOUNTING.SUMMARY_BYTES
+        ACCOUNTING.SUMMARY_BYTES = 400
+        try:
+            code, output = build.check(env={"GITHUB_STEP_SUMMARY": summary})
+        finally:
+            ACCOUNTING.SUMMARY_BYTES = saved
+        self.assertEqual(0, code, output)
+        with open(summary, encoding="utf-8") as file:
+            text = file.read()
+        self.assertLessEqual(len(text.encode("utf-8")), 400)
+        self.assertTrue(text.startswith("### Test accounting: local"), text)
+        self.assertIn("planned", text)
+        self.assertRegex(text, r"The summary is cut here: .* \(\d+ bytes left out\)")
+        self.assertNotIn("| %s$BeforeAllAborts | first() | assumption |" % FIXTURES, text)
+
     def test_outcomes_after_the_executions_of_the_log(self):
         # every CI job passes both: the lines per execution must leave the tests to write intact
         build = self.build()

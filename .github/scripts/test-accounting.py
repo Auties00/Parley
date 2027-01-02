@@ -302,6 +302,27 @@ def summary_file():
     return os.environ.get("GITHUB_STEP_SUMMARY")
 
 
+# GitHub drops the whole summary of a step that holds more than 1 MiB ("$GITHUB_STEP_SUMMARY upload aborted, supports
+# content up to a size of 1024k"), so a summary is cut, at a line, below that
+SUMMARY_BYTES = 1000 * 1024
+
+
+def write_summary(target, text):
+    """Appends text to the step summary at target, cut at a line with a note when the summary would pass
+    SUMMARY_BYTES; the job log and the outcomes file keep every line."""
+    used = os.path.getsize(target) if os.path.exists(target) else 0
+    encoded = text.encode("utf-8")
+    if used + len(encoded) > SUMMARY_BYTES:
+        note = ("\n\n**The summary is cut here: a step summary holds at most 1 MiB. The job log and the uploaded "
+                "outcomes hold every line (%d bytes left out).**\n\n")
+        room = max(0, SUMMARY_BYTES - used - len((note % len(encoded)).encode("utf-8")))
+        cut = encoded[:room]
+        cut = cut[:cut.rfind(b"\n") + 1] if b"\n" in cut else b""
+        text = cut.decode("utf-8", errors="ignore") + note % (len(encoded) - len(cut))
+    with open(target, "a", encoding="utf-8") as file:
+        file.write(text)
+
+
 def escape(text):
     return text.replace("|", "\\|")
 
@@ -355,25 +376,26 @@ def check(arguments):
         print("::error::%s" % problem if os.environ.get("GITHUB_ACTIONS") else "error: " + problem)
     target = summary_file()
     if target:
-        with open(target, "a", encoding="utf-8") as file:
-            file.write("### Test accounting: %s\n\n%s\n\n" % (arguments.job, line))
-            if problems:
-                file.write("**%d problem(s):**\n\n" % len(problems.items))
-                for problem in problems.items:
-                    file.write("- %s\n" % escape(problem))
-                file.write("\n")
-            file.write("<details><summary>%d skipped test(s)</summary>\n\n| class | test | kind | reason |\n|---|---|---|---|\n"
-                       % len(skips))
-            for row in skips:
-                file.write("| %s | %s | %s | %s |\n" % (escape(row.cls), escape(row.name),
-                                                         "disabled" if row.outcome == SKIPPED else "assumption",
-                                                         escape(row.reason)))
-            file.write("\n</details>\n\n")
-            if reruns:
-                file.write("**%d rerun(s) inside tests:**\n\n" % len(reruns))
-                for cls, method, display, reason in reruns:
-                    file.write("- %s.%s %s: %s\n" % (escape(cls), escape(method), escape(display), escape(reason)))
-                file.write("\n")
+        # reruns and problems before the skips, so a summary cut at the limit keeps them
+        parts = ["### Test accounting: %s\n\n%s\n\n" % (arguments.job, line)]
+        if reruns:
+            parts.append("**%d rerun(s) inside tests:**\n\n" % len(reruns))
+            for cls, method, display, reason in reruns:
+                parts.append("- %s.%s %s: %s\n" % (escape(cls), escape(method), escape(display), escape(reason)))
+            parts.append("\n")
+        if problems:
+            parts.append("**%d problem(s):**\n\n" % len(problems.items))
+            for problem in problems.items:
+                parts.append("- %s\n" % escape(problem))
+            parts.append("\n")
+        parts.append("<details><summary>%d skipped test(s)</summary>\n\n| class | test | kind | reason |\n|---|---|---|---|\n"
+                     % len(skips))
+        for row in skips:
+            parts.append("| %s | %s | %s | %s |\n" % (escape(row.cls), escape(row.name),
+                                                       "disabled" if row.outcome == SKIPPED else "assumption",
+                                                       escape(row.reason)))
+        parts.append("\n</details>\n\n")
+        write_summary(target, "".join(parts))
     if arguments.out:
         os.makedirs(os.path.dirname(os.path.abspath(arguments.out)), exist_ok=True)
         with open(arguments.out, "w", encoding="utf-8", newline="\n") as file:
@@ -517,11 +539,8 @@ def cover(arguments):
         print("::error::%s" % problem if os.environ.get("GITHUB_ACTIONS") else "error: " + problem)
     target = summary_file()
     if target:
-        with open(target, "a", encoding="utf-8") as file:
-            file.write("### Skip coverage over %s\n\n" % ", ".join(sorted(jobs)))
-            for problem in problems.items:
-                file.write("- %s\n" % escape(problem))
-            file.write("\n")
+        write_summary(target, "### Skip coverage over %s\n\n" % ", ".join(sorted(jobs))
+                      + "".join("- %s\n" % escape(problem) for problem in problems.items) + "\n")
     if problems:
         sys.exit("skip coverage: %d problem(s)" % len(problems.items))
 
