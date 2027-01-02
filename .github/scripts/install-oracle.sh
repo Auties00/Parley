@@ -34,10 +34,12 @@ fetch() {
   local file=$1
   curl -fsSL --retry 3 -o "$file" "$source"
   local actual
+  # read from standard input: sha256sum escapes a name holding a backslash (a Windows runner's RUNNER_TEMP) by
+  # prefixing the digest with one
   if command -v sha256sum > /dev/null; then
-    actual=$(sha256sum "$file" | cut -d ' ' -f 1)
+    actual=$(sha256sum < "$file" | cut -d ' ' -f 1)
   else
-    actual=$(shasum -a 256 "$file" | cut -d ' ' -f 1)
+    actual=$(shasum -a 256 < "$file" | cut -d ' ' -f 1)
   fi
   if [ "$actual" != "$sha256" ]; then
     echo "install-oracle: $source has SHA-256 $actual, not the pinned $sha256" >&2

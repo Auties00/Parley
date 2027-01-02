@@ -11,10 +11,12 @@ out=${1:?usage: fetch-rfc-sources.sh <directory>}
 mkdir -p "$out"
 modules=src/test/resources/com/github/auties00/parley/harness/sdp/abnf
 
+# The file is read from standard input: sha256sum escapes a name holding a backslash (a Windows runner's
+# RUNNER_TEMP) by prefixing the digest with one
 if command -v sha256sum >/dev/null 2>&1; then
-    digest() { sha256sum "$1" | cut -d' ' -f1; }
+    digest() { sha256sum < "$1" | cut -d' ' -f1; }
 else
-    digest() { shasum -a 256 "$1" | cut -d' ' -f1; }
+    digest() { shasum -a 256 < "$1" | cut -d' ' -f1; }
 fi
 
 fetch() {
