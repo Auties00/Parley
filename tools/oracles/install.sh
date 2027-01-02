@@ -62,9 +62,10 @@ build() {
             make install
             ;;
         ffmpeg)
-            # what the SRTP matrix runs: the mulaw and SDP inputs, the RTP and mulaw outputs, SRTP over UDP
+            # what the SRTP matrix runs: the mulaw and SDP inputs, the RTP and mulaw outputs, SRTP over UDP; the raw
+            # mu-law format (-f mulaw) is the pcm_mulaw demuxer and muxer of configure
             ./configure --prefix="$prefix" --disable-everything --disable-autodetect --disable-doc --disable-x86asm \
-                --enable-protocol=file,udp,rtp,srtp --enable-demuxer=mulaw,sdp,rtp --enable-muxer=rtp,mulaw \
+                --enable-protocol=file,udp,rtp,srtp --enable-demuxer=pcm_mulaw,sdp,rtp --enable-muxer=rtp,pcm_mulaw \
                 --enable-decoder=pcm_mulaw --enable-encoder=pcm_mulaw
             make -j"$jobs"
             make install
