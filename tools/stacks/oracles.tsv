@@ -26,4 +26,4 @@ linux-x64	pion-dtls	v3.1.16	gomod	github.com/pion/dtls/v3	h1:xZgZsNO24nM3wNGHvmK
 linux-x64	python	3.13.18	setup	actions/setup-python	-	-
 linux-x64	aiortc	1.18.0	pip	aiortc	eefb33d21e05fb6e15de2bee021c68a8be25a425773725af745d4bfd68e7faa3	parley.stacks.aiortc,PARLEY_STACKS_AIORTC
 linux-x64	libdatachannel	0.25.0	git	https://github.com/paullouisageneau/libdatachannel.git	af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc	parley.stacks.libdatachannel,PARLEY_STACKS_LIBDATACHANNEL
-linux-x64	ubuntu	-	apt	build-essential cmake libevent-dev libssl-dev pkg-config	-	-
+linux-x64	ubuntu	-	apt	build-essential cmake libevent-dev libmicrohttpd-dev libssl-dev pkg-config	-	-
