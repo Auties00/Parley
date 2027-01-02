@@ -207,16 +207,26 @@ def fate_of(row):
     return None
 
 
+def method_container(row):
+    """Returns whether a container row is a test factory or template method rather than a class."""
+    return re.search(r"/\[(test-factory|test-template):[^\]]*\]$", row.id) is not None
+
+
 def cross_check(rows, cases, problems):
     """Matches every test case of the reports to an accounting row and back."""
     expected = collections.Counter()
     for row in rows:
         if row.kind == "container":
+            # a test factory or template that fails itself, after or outside its dynamic tests (a check of the
+            # watchdog at its end), is one test case named after its method, as surefire reports it
+            if row.outcome == FAILED and method_container(row):
+                expected[(row.cls, surefire_name(row.name), FAILED)] += 1
             continue
         fate = fate_of(row)
         if fate is not None:
             expected[(row.cls, surefire_name(row.name), fate)] += 1
-    failed_containers = collections.Counter(row.cls for row in rows if row.kind == "container" and row.outcome == FAILED)
+    failed_containers = collections.Counter(row.cls for row in rows if row.kind == "container" and row.outcome == FAILED
+                                            and not method_container(row))
     reported = collections.Counter()
     container_errors = collections.Counter()
     for cls, name, fate, _ in cases:

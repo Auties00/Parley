@@ -231,6 +231,34 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(["the accounting holds passed com.github.auties00.parley.fuzz.FuzzInputsTest.campaigns 1 "
                           "time(s) more than surefire reported"], errors(output))
 
+    FACTORY = ("[engine:junit-jupiter]/[class:com.github.auties00.parley.fuzz.FuzzInputsTest]/[test-factory:replay()]"
+               "\tcom.github.auties00.parley.fuzz.FuzzInputsTest\tcom.github.auties00.parley.fuzz.FuzzInputsTest"
+               "\treplay()\tcontainer\tfailed\t-1\tjava.lang.AssertionError: a check at the end of the factory\n")
+
+    def test_failed_factory_is_one_case_named_after_it(self):
+        # a test factory that fails itself (the watchdog's check at its end) is a container that surefire reports as
+        # one failed test case named after the method, not as a class error with an empty name
+        build = self.build()
+        build.write_rows(build.rows() + [self.FACTORY])
+        build.edit_report("fuzz.FuzzInputsTest", lambda text: text.replace(
+            '<testcase name="campaigns"', '<testcase name="replay" classname="com.github.auties00.parley.fuzz.'
+            'FuzzInputsTest" time="0.1"><failure message="a check at the end of the factory" type="java.lang.'
+            'AssertionError">a check at the end of the factory</failure></testcase><testcase name="campaigns"', 1)
+                          .replace('tests="3"', 'tests="4"').replace('failures="0"', 'failures="1"'))
+        code, output = build.check(log=False)
+        self.assertNotEqual(0, code)
+        self.assertEqual([], [error for error in errors(output) if "more than" in error or "container" in error])
+        self.assertTrue(any("FuzzInputsTest" in error and "replay" in error for error in errors(output)),
+                        errors(output))
+
+    def test_failed_factory_without_its_case_fails(self):
+        build = self.build()
+        build.write_rows(build.rows() + [self.FACTORY])
+        code, output = build.check(log=False)
+        self.assertNotEqual(0, code)
+        self.assertIn("the accounting holds failed com.github.auties00.parley.fuzz.FuzzInputsTest.replay 1 time(s) "
+                      "more than surefire reported", errors(output))
+
     def test_wrong_fate_fails(self):
         build = self.build()
         build.write_rows([row.replace("\tpassed\t", "\tfailed\t") if "\tcampaigns()\t" in row else row
