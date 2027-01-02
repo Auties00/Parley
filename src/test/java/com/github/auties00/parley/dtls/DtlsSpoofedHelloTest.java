@@ -657,6 +657,12 @@ class DtlsSpoofedHelloTest {
                 }
             }
         });
+        // a handshake can end in a few hundred milliseconds, before a loaded host first schedules the sprayer: start
+        // it only once the spray has begun, so the handshake always runs under it
+        var sprayStart = System.nanoTime();
+        while (sprayed.get() == 0 && System.nanoTime() - sprayStart < Duration.ofSeconds(30).toNanos()) {
+            Thread.onSpinWait();
+        }
         var config = (Function<DtlsCertificate, DtlsConfig>) certificate -> DtlsConfig.of(certificate)
                 .withVersions(Set.of(version)).withCookieExchange(true);
         var client = DtlsTransport.over(link.left, config.apply(CLIENT));
