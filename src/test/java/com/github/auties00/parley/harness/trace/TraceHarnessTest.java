@@ -171,6 +171,7 @@ class TraceHarnessTest {
         @DisplayName("a calm scenario impairs neither direction and runs only calm operations")
         void calm() {
             var subject = new Toy();
+            // seed: the harness's own unit test of calm scenarios: 200 fixed draws, not a campaign
             var random = new Random(17);
             var calm = List.of(subject.operations().indexOf("send"), subject.operations().indexOf("wait"));
             for (var i = 0; i < 200; i++) {
@@ -482,17 +483,22 @@ class TraceHarnessTest {
         @DisplayName("while the most hung runs are alive, a run fails at once as left behind, and runs again after")
         void leftBehind() throws Exception {
             awaitNoneLeftBehind();
+            // runs other classes of this JVM left behind (a deadlock never ends) count toward the cap too
+            var foreign = TraceRunner.leftBehind().size();
+            assertTrue(foreign < TraceRunner.MAX_LEFT_BEHIND, () -> "the cap is already reached by "
+                    + TraceRunner.leftBehind());
             var latch = new CountDownLatch(1);
             try {
                 var hang = new Scenario(16, Delivery.SCHEDULED, Impairment.NONE, Impairment.NONE,
                         List.of(new Scenario.Step(2, 0, 0)));
-                for (var i = 0; i < TraceRunner.MAX_LEFT_BEHIND; i++) {
+                for (var i = foreign; i < TraceRunner.MAX_LEFT_BEHIND; i++) {
                     var toy = new Toy();
                     toy.hang = latch;
                     assertEquals("watchdog.hang", TraceRunner.run(toy, hang, Duration.ofMillis(300)).failure()
                             .orElseThrow().check());
                 }
                 assertEquals(TraceRunner.MAX_LEFT_BEHIND, TraceRunner.leftBehind().size());
+                assertEquals(TraceRunner.MAX_LEFT_BEHIND - foreign, ownLeftBehind().size());
                 var started = System.nanoTime();
                 var refused = TraceRunner.run(new Toy(), hang, Duration.ofSeconds(60));
                 assertEquals("watchdog.left-behind", refused.failure().orElseThrow().check());
@@ -511,10 +517,15 @@ class TraceHarnessTest {
         /// Waits until the hung runs of this class's tests, released, have ended.
         private static void awaitNoneLeftBehind() throws InterruptedException {
             var deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
-            while (!TraceRunner.leftBehind().isEmpty() && System.nanoTime() < deadline) {
+            while (!ownLeftBehind().isEmpty() && System.nanoTime() < deadline) {
                 Thread.sleep(20);
             }
-            assertEquals(List.of(), TraceRunner.leftBehind(), "the released hung runs ended");
+            assertEquals(List.of(), ownLeftBehind(), "the released hung runs ended");
+        }
+
+        /// {@return the left-behind runs of this class's toy subject, whose threads are named after it}
+        private static List<String> ownLeftBehind() {
+            return TraceRunner.leftBehind().stream().filter(name -> name.startsWith("trace-toy-")).toList();
         }
 
         @Test

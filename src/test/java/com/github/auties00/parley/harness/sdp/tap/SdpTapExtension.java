@@ -16,11 +16,40 @@ import org.junit.jupiter.api.extension.ExtensionContext;
 /// [com.github.auties00.parley.harness.sdp.SdpDifferences#judge(String, java.util.List)] does. The classes of `harness.sdp`, which judge the lines
 /// they write themselves, are not judged twice. Each top-level class is a case of the account
 /// `target/harness/sdp-tap-<pid>.tsv` ([CaseLedger]), so a class that wrote nothing is still on record.
+///
+/// A class that starts while another top-level class is running (one a test runs through a launcher of its own, as the
+/// accounting's tests run their fixtures) is not a case of its own: what it writes belongs to the class that runs it,
+/// whose record it must not clear, and its end must not verify the account while that class is still running.
 public final class SdpTapExtension implements BeforeAllCallback, AfterAllCallback {
     private static final CaseLedger LEDGER = new CaseLedger("sdp-tap-" + ProcessHandle.current().pid());
 
     /// The classes the tap checked in this JVM.
     private static final java.util.concurrent.atomic.AtomicInteger RAN = new java.util.concurrent.atomic.AtomicInteger();
+
+    /// The top-level class the tap is checking, or `null` between classes; guarded by the class.
+    private static String running;
+
+    /// The store key that marks a class run inside another top-level class.
+    private static final String INSIDE = "sdp-tap-inside";
+
+    /// {@return whether `context` is the class the tap is checking; a class that starts inside it is marked}
+    private static synchronized boolean claim(ExtensionContext context) {
+        if (running != null) {
+            context.getStore(ExtensionContext.Namespace.GLOBAL).put(INSIDE + context.getUniqueId(), Boolean.TRUE);
+            return false;
+        }
+        running = context.getRequiredTestClass().getName();
+        return true;
+    }
+
+    /// {@return whether `context` is the class the tap is checking, releasing it}
+    private static synchronized boolean release(ExtensionContext context) {
+        if (context.getStore(ExtensionContext.Namespace.GLOBAL).remove(INSIDE + context.getUniqueId()) != null) {
+            return false;
+        }
+        running = null;
+        return true;
+    }
 
     private static boolean topLevel(ExtensionContext context) {
         var type = context.getRequiredTestClass();
@@ -29,7 +58,7 @@ public final class SdpTapExtension implements BeforeAllCallback, AfterAllCallbac
 
     @Override
     public void beforeAll(ExtensionContext context) {
-        if (!SdpTap.enabled() || !topLevel(context)) {
+        if (!SdpTap.enabled() || !topLevel(context) || !claim(context)) {
             return;
         }
         var problem = SdpTapAgent.install();
@@ -48,7 +77,7 @@ public final class SdpTapExtension implements BeforeAllCallback, AfterAllCallbac
 
     @Override
     public void afterAll(ExtensionContext context) throws Exception {
-        if (!SdpTap.enabled() || !topLevel(context)) {
+        if (!SdpTap.enabled() || !topLevel(context) || !release(context)) {
             return;
         }
         var name = context.getRequiredTestClass().getName();
