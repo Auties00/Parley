@@ -389,6 +389,7 @@ class IceWireMonitorTest {
         @Test
         @DisplayName("consent.randomized holds for 200 runs of eight intervals drawn uniformly from 4 to 6 s")
         void uniformDraws() {
+            // seed: the wire monitor's own unit test: fixed uniform draws check the rule's reading, not Parley
             var random = new java.util.SplittableRandom(0x5EED);
             for (var run = 0; run < 200; run++) {
                 var harness = new Harness();
@@ -609,6 +610,7 @@ class IceWireMonitorTest {
         @Test
         @DisplayName("consent.spread: 25 consent intervals randomized over 0.95 to 1.05 times 5 s")
         void narrowJitter() {
+            // seed: the wire monitor's own unit test: fixed uniform draws check the rule's reading, not Parley
             var random = new java.util.SplittableRandom(0x5EED);
             var harness = new Harness();
             connect(harness);
@@ -627,6 +629,7 @@ class IceWireMonitorTest {
         @Test
         @DisplayName("consent.spread holds for 200 runs of 20 intervals drawn uniformly from 4 to 6 s")
         void uniformSpread() {
+            // seed: the wire monitor's own unit test: fixed uniform draws check the rule's reading, not Parley
             var random = new java.util.SplittableRandom(0x5EED);
             for (var run = 0; run < 200; run++) {
                 var harness = new Harness();

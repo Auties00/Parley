@@ -100,6 +100,7 @@ class NackTrackerModelTest {
                 CHECK.compares(name, "unwrapped number of each wire number", "RFC 3550 A.1");
             }
             tests = Stream.concat(tests, CHECK.family(name, 0x4E41434BL + family.ordinal(),
+                    // seed: the case's seed, which ModelCheck draws from FuzzInputs for its family
                     (seed, trace) -> new Run(family, new Random(seed), trace).run()));
         }
         return tests;

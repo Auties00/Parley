@@ -89,6 +89,7 @@ class PacerModelTest {
                         + "transitions", "Pacer doc (Congestion window, implNote), setCongested doc")
                 .compares("congestion-toggles", "queued, dropped and sent packets, sent bytes", "Pacer doc");
         return Stream.of(Mode.values()).flatMap(mode -> CHECK.family(mode.family, mode.base,
+                // seed: the case's seed, which ModelCheck draws from FuzzInputs for its family
                 (seed, trace) -> new Run(mode, new Random(seed), seed, trace).run()));
     }
 
@@ -146,7 +147,9 @@ class PacerModelTest {
             });
             // The padding source returns what it was asked for, more by at most a packet, or nothing; the model draws
             // the same sizes from a source of its own seeded alike
+            // seed: derived from the case's seed, which ModelCheck draws from FuzzInputs for its family
             var sizes = new Random(seed ^ 0x5041444C);
+            // seed: derived from the case's seed, which ModelCheck draws from FuzzInputs for its family
             var model = new Model(rate, paceAudio, maxQueue, toggles, new Random(seed ^ 0x5041444C), trace);
             if (congested || toggles) {
                 pacer.setPaddingSource((bytes, probe) -> {

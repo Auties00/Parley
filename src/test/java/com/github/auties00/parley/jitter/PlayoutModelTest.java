@@ -129,9 +129,11 @@ class PlayoutModelTest {
         }
         var audio = Stream.of("audio-jitter", "audio-bursts", "audio-limit", "audio-dtx")
                 .flatMap(family -> CHECK.family(family, 0x41554449L + family.hashCode(),
+                        // seed: the case's seed, which ModelCheck draws from FuzzInputs for its family
                         (seed, trace) -> new AudioRun(family, new Random(seed), trace).run()));
         var video = Stream.of("video-nack", "video-no-nack")
                 .flatMap(family -> CHECK.family(family, 0x56494445L + family.hashCode(),
+                        // seed: the case's seed, which ModelCheck draws from FuzzInputs for its family
                         (seed, trace) -> new VideoRun(family, new Random(seed), trace).run()));
         return Stream.concat(audio, video);
     }

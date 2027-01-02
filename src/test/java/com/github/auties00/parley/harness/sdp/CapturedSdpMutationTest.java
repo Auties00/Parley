@@ -76,6 +76,7 @@ class CapturedSdpMutationTest {
                 var groups = new TreeMap<String, Map.Entry<Integer, String>>();
                 var differences = new ArrayList<SdpDifferences.Difference>();
                 for (var line : lines) {
+                    // seed: the campaign seed (parley.fuzz.seed), mixed with each line so a line names its mutants
                     var random = new SplittableRandom(seed ^ line.hashCode());
                     for (var i = 0; i < count; i++) {
                         var mutant = mutate(line, random);

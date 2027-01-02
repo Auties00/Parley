@@ -105,6 +105,7 @@ class RtcpIntervalModelTest {
                 CHECK.compares(name, "BYE interval", "RFC 3550 6.3.7");
             }
             tests = Stream.concat(tests, CHECK.family(name, 0x52544350L + family.ordinal(),
+                    // seed: the case's seed, which ModelCheck draws from FuzzInputs for its family
                     (seed, trace) -> new Run(family, new Random(seed), seed, trace).run()));
         }
         return tests;
@@ -141,8 +142,10 @@ class RtcpIntervalModelTest {
             var initialSize = random.nextInt(20, 400);
             var start = random.nextLong(0, 1L << 50);
             trace.op("create " + config + " initial size " + initialSize + " at " + start);
+            // seed: derived from the case's seed, which ModelCheck draws from FuzzInputs for its family
             parleyRandom = new Counted(new SplittableRandom(seed));
             scheduler = new RtcpScheduler(config, parleyRandom, start, initialSize);
+            // seed: derived from the case's seed, which ModelCheck draws from FuzzInputs for its family
             model = new Model(config, new Counted(new SplittableRandom(seed)), start, initialSize);
             compareTimes("first report time tn");
             if (family == Family.INITIAL_INTERVAL) {

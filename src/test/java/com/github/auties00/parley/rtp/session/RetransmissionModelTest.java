@@ -82,6 +82,7 @@ class RetransmissionModelTest {
                     .compares(family, "retention returned by followRoundTrip and setMaxAge", "RetransmissionPolicy doc")
                     .compares(family, "newest packets, newest first", "PacketHistory doc");
             tests = Stream.concat(tests, CHECK.family(family, 0x48495354L + family.hashCode(),
+                    // seed: the case's seed, which ModelCheck draws from FuzzInputs for its family
                     (seed, trace) -> new HistoryRun(family, new Random(seed), trace).run()));
         }
         return tests;
@@ -98,6 +99,7 @@ class RetransmissionModelTest {
                     .compares(family, "tryRetransmit verdict of the bucket model (regression)",
                             "regression: RetransmissionBudget's own bucket design, not an outside definition");
             tests = Stream.concat(tests, CHECK.family(family, 0x42554447L + family.hashCode(),
+                    // seed: the case's seed, which ModelCheck draws from FuzzInputs for its family
                     (seed, trace) -> new BudgetRun(family, new Random(seed), trace).run()));
         }
         return tests;
@@ -113,6 +115,7 @@ class RetransmissionModelTest {
                         "RetransmissionPolicy doc (budgetPercent over the history's window)")
                 .compares("nack-rtx", "RTX packet: SSRC, payload type, timestamp, OSN, payload, sequence",
                         "RFC 4588 section 4");
+        // seed: the case's seed, which ModelCheck draws from FuzzInputs for its family
         return CHECK.family("nack-rtx", 0x52545858L, (seed, trace) -> new RtxRun(new Random(seed), trace).run());
     }
 

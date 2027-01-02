@@ -120,6 +120,7 @@ class DataChannelModelTest {
         return Stream.of("queues", "unordered-loss", "ids", "channel-bound", "association-budget", "text-charge",
                         "budget-late-messages", "peer-protocol")
                 .flatMap(family -> CHECK.family(family, 0x44434D4FL + family.hashCode(),
+                        // seed: the case's seed, which ModelCheck draws from FuzzInputs for its family
                         (seed, trace) -> new Run(family, new Random(seed), trace).run()));
     }
 
